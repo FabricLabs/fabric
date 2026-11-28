@@ -159,11 +159,9 @@ describe('@fabric/core/types/machine', function () {
   });
 });
 
-const {
-  normalizeOpcodeAllowList,
-  opcodesFromGenesis,
-  assertStepsAllowed
-} = require('../functions/opcodeAllowList');
+const normalizeOpcodeAllowList = Machine.normalizeOpcodeAllowList;
+const opcodesFromGenesis = Machine.opcodesFromGenesis;
+const assertStepsAllowed = Machine.assertStepsAllowed;
 
 describe('opcodeAllowList', function () {
   it('normalizes and dedupes', function () {

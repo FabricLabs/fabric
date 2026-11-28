@@ -1504,7 +1504,7 @@ describe('@fabric/core operator env (seed hex + home admin token)', function () 
 });
 
 const SetupTui = require('../types/setup');
-const fabricSetup = require('../functions/fabricSetup');
+const fabricSetup = require('../types/setup');
 
 const TEST_PASSWORD = 'test-pass-ok!';
 

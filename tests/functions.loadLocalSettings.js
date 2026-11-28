@@ -36,7 +36,7 @@ function isSettingsLocalExample (request) {
 }
 
 describe('@fabric/core functions/loadLocalSettings', function () {
-  const { loadLocalSettings } = require('../functions/loadLocalSettings');
+  const { loadLocalSettings } = require('../types/cli');
 
   it('returns an object (local.js or packaged local.example.js)', function () {
     const settings = loadLocalSettings();

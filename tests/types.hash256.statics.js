@@ -4,7 +4,7 @@ const assert = require('assert');
 const { crypto: btcCrypto } = require('bitcoinjs-lib');
 const Hash256 = require('../types/hash256');
 const HKDF = require('../types/hkdf');
-const taggedHash = require('../functions/taggedHash');
+const taggedHash = Hash256.tagged;
 
 const hex = (s) => Buffer.from(s, 'hex');
 
@@ -17,8 +17,15 @@ describe('@fabric/core/types/hash256 statics', function () {
       }
     });
 
-    it('is what functions/taggedHash exports', function () {
+    it('is Hash256.tagged', function () {
       assert.strictEqual(taggedHash, Hash256.tagged);
+    });
+
+    it('throws without a tag or data', function () {
+      assert.throws(() => taggedHash('', Buffer.alloc(0)), /Tag is required/);
+      assert.throws(() => taggedHash('x', null), /Data is required/);
+      assert.throws(() => taggedHash(1, Buffer.alloc(0)), /Tag must be a string or Buffer/);
+      assert.throws(() => taggedHash('x', 'not-buffer'), /Data must be a Buffer/);
     });
 
     it('returns a fresh buffer each call', function () {

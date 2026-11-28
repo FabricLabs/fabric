@@ -12,7 +12,7 @@ const {
   fromWords,
   encodeSegwitAddress,
   decodeSegwitAddress
-} = require('../functions/bech32');
+} = require('../types/bech32').Codec;
 
 const { spawnSync } = require('child_process');
 const bitcoin = require('bitcoinjs-lib');
@@ -117,10 +117,10 @@ describe('functions/bech32', function () {
     if (!fs.existsSync(addonPath)) {
       this.skip();
     }
-    const bech32Path = path.join(__dirname, '..', 'functions', 'bech32.js');
+    const bech32Path = path.join(__dirname, '..', 'types', 'bech32.js');
     const script = `
       process.env.FABRIC_NATIVE_BECH32 = '1';
-      const b = require(${JSON.stringify(bech32Path)});
+      const b = require(${JSON.stringify(bech32Path)}).Codec;
       const program = Buffer.alloc(20, 0xab);
       const a = b.encodeSegwitAddress('bc', 0, program);
       if (!a) process.exit(2);

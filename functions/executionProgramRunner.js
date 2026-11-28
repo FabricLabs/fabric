@@ -10,10 +10,6 @@
  */
 
 const { jsonSafe } = require('./fabricCanonicalJson');
-const {
-  opcodesFromGenesis,
-  normalizeOpcodeAllowList
-} = require('./opcodeAllowList');
 
 const DEFAULT_MAX_STEPS = 256;
 const DEFAULT_MAX_STACK = 64;
@@ -180,9 +176,9 @@ function runExecutionProgramInProcess (program, options = {}) {
   }
 
   const Machine = require('../types/machine');
-  let allowList = normalizeOpcodeAllowList(options.allowedOpcodes || []);
+  let allowList = Machine.normalizeOpcodeAllowList(options.allowedOpcodes || []);
   if (!allowList.length && options.genesis) {
-    allowList = opcodesFromGenesis(options.genesis);
+    allowList = Machine.opcodesFromGenesis(options.genesis);
   }
   const machine = options.machine instanceof Machine
     ? options.machine

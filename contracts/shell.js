@@ -1,10 +1,7 @@
 'use strict';
 
-const { loadLocalSettings } = require('../functions/loadLocalSettings');
-const settings = loadLocalSettings();
-
-// Fabric Types
 const CLI = require('../types/cli');
+const settings = CLI.loadLocalSettings();
 
 // Program Definition
 async function OP_SHELL () {

@@ -14,18 +14,188 @@ const Actor = require('./actor');
 const State = require('./state');
 const Key = require('./key');
 
-// Fabric Functions
-const {
-  createDefaultOpcodeRegistry,
-  defineOpcode: defineOpcodeEntry,
-  resolveOpcodeContract
-} = require('../functions/opcodeRegistry');
-const {
-  normalizeOpcodeAllowList,
-  opcodesFromGenesis,
-  opcodeAllowed,
-  assertStepsAllowed
-} = require('../functions/opcodeAllowList');
+// Opcode registry and ARC allow-list. Callers use the Machine statics.
+const constants = require('../constants');
+
+const BITCOIN_PRIMITIVE_PREFIXES = Object.freeze([
+  'OP_'
+]);
+
+const FABRIC_OPCODE_PREFIXES = Object.freeze([
+  'P2P_',
+  'LIGHTNING_'
+]);
+
+const FABRIC_OPCODE_EXACT = Object.freeze([
+  'BITCOIN_BLOCK_TYPE',
+  'BITCOIN_BLOCK_HASH_TYPE',
+  'BITCOIN_TRANSACTION_TYPE',
+  'BITCOIN_TRANSACTION_HASH_TYPE',
+  'LOG_MESSAGE_TYPE',
+  'GENERIC_LIST_TYPE',
+  'DOCUMENT_PUBLISH_TYPE',
+  'DOCUMENT_REQUEST_TYPE',
+  'JSON_CALL_TYPE',
+  'PATCH_MESSAGE_TYPE',
+  'CONTRACT_PROPOSAL_TYPE',
+  'BLOCK_CANDIDATE',
+  'PEER_CANDIDATE',
+  'SESSION_START',
+  'CHAT_MESSAGE'
+]);
+
+function classifyConstantName (name) {
+  if (!name || typeof name !== 'string') return null;
+  if (BITCOIN_PRIMITIVE_PREFIXES.some((prefix) => name.startsWith(prefix))) return 'bitcoin';
+  if (FABRIC_OPCODE_PREFIXES.some((prefix) => name.startsWith(prefix))) return 'fabric';
+  if (FABRIC_OPCODE_EXACT.includes(name)) return 'fabric';
+  return null;
+}
+
+function normalizeOpcodeName (name) {
+  return String(name || '').trim().toUpperCase();
+}
+
+function normalizePubkeyHex (value) {
+  const raw = String(value || '').trim().toLowerCase().replace(/^0x/, '');
+  if (!raw) return '';
+  if (/^[0-9a-f]{64}$/.test(raw)) return raw;
+  if (/^(02|03)[0-9a-f]{64}$/.test(raw)) return raw.slice(2);
+  return '';
+}
+
+function createDefaultOpcodeRegistry () {
+  const registry = {};
+  for (const [name, value] of Object.entries(constants)) {
+    const family = classifyConstantName(name);
+    if (!family) continue;
+    registry[name] = {
+      name,
+      family,
+      enabled: true,
+      code: value
+    };
+  }
+  return registry;
+}
+
+function defineOpcode (registry, name, definition = {}) {
+  if (!registry || typeof registry !== 'object') throw new Error('Registry object is required.');
+  const opcode = normalizeOpcodeName(name);
+  if (!opcode) throw new Error('Opcode name is required.');
+
+  const next = Object.assign({
+    name: opcode,
+    family: definition.family || 'fabric',
+    enabled: definition.enabled !== false,
+    code: (typeof definition.code !== 'undefined') ? definition.code : null,
+    body: definition.body || null,
+    author: definition.author || null,
+    policy: definition.policy || null
+  }, definition, { name: opcode });
+
+  registry[opcode] = next;
+  return next;
+}
+
+function parseOpcodeContractBody (body = '') {
+  const text = String(body || '');
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'));
+}
+
+function resolveOpcodeContract (registry, body = '') {
+  const lines = parseOpcodeContractBody(body).map(normalizeOpcodeName);
+  const resolved = [];
+  const unknown = [];
+  for (const op of lines) {
+    if (registry && registry[op] && registry[op].enabled !== false) {
+      resolved.push(registry[op]);
+    } else {
+      unknown.push(op);
+    }
+  }
+
+  return { lines, resolved, unknown };
+}
+
+/**
+ * Normalize ARC / Program opcode allow-lists for {@link Machine}.
+ *
+ * @see docs/PROGRAM.md
+ * @see docs/CONTRACTS.md
+ */
+
+/**
+ * @param {Iterable<*>} [list]
+ * @returns {string[]}
+ */
+function normalizeOpcodeAllowList (list) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of list || []) {
+    const name = String(raw == null ? '' : raw).trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
+}
+
+/**
+ * Read `primitives.opcodes` (or top-level `opcodes`) from a genesis / ARC / Program bag.
+ * @param {object} [source]
+ * @returns {string[]} empty when unrestricted / absent
+ */
+function opcodesFromGenesis (source = {}) {
+  const src = source && typeof source === 'object' ? source : {};
+  const primitives = src.primitives && typeof src.primitives === 'object' ? src.primitives : {};
+  const fromPrim = Array.isArray(primitives.opcodes) ? primitives.opcodes : [];
+  const fromTop = Array.isArray(src.opcodes) ? src.opcodes : [];
+  const fromSettings = src.settings && Array.isArray(src.settings.opcodes)
+    ? src.settings.opcodes
+    : [];
+  const fromAllowed = Array.isArray(src.allowedOpcodes) ? src.allowedOpcodes : [];
+  if (fromPrim.length) return normalizeOpcodeAllowList(fromPrim);
+  if (fromTop.length) return normalizeOpcodeAllowList(fromTop);
+  if (fromSettings.length) return normalizeOpcodeAllowList(fromSettings);
+  if (fromAllowed.length) return normalizeOpcodeAllowList(fromAllowed);
+  return [];
+}
+
+/**
+ * @param {string[]} allowList
+ * @param {string} name
+ * @returns {boolean}
+ */
+function opcodeAllowed (allowList, name) {
+  if (!allowList || !allowList.length) return true;
+  return allowList.includes(String(name || ''));
+}
+
+/**
+ * @param {string[]} allowList
+ * @param {Iterable<*>} steps
+ * @returns {{ ok: true }|{ ok: false, error: string, unknown: string[] }}
+ */
+function assertStepsAllowed (allowList, steps) {
+  if (!allowList || !allowList.length) return { ok: true };
+  const unknown = [];
+  for (const step of steps || []) {
+    const name = String(step == null ? '' : step).trim();
+    if (!name) continue;
+    if (!opcodeAllowed(allowList, name)) unknown.push(name);
+  }
+  if (!unknown.length) return { ok: true };
+  return {
+    ok: false,
+    error: `opcode(s) not in primitives.opcodes allow-list: ${unknown.join(', ')}`,
+    unknown
+  };
+}
+
 const {
   DEFAULT_MAX_STEPS,
   DEFAULT_MAX_STACK
@@ -330,7 +500,7 @@ class Machine extends Actor {
       throw new Error(`define requires a function for opcode: ${opName}`);
     }
     this.known[opName] = op.bind(this.state);
-    defineOpcodeEntry(this.opcodes, opName, Object.assign({}, definition, {
+    defineOpcode(this.opcodes, opName, Object.assign({}, definition, {
       implementation: true
     }));
     return this.known[opName];
@@ -878,7 +1048,6 @@ class Machine extends Actor {
     if (options.maxStack != null) childOptions.maxStack = options.maxStack;
     if (options.maxDepth != null) childOptions.maxDepth = options.maxDepth;
     if (options.maxTrace != null) childOptions.maxTrace = options.maxTrace;
-    const { opcodesFromGenesis, normalizeOpcodeAllowList } = require('../functions/opcodeAllowList');
     let allow = Array.isArray(options.allowedOpcodes) ? normalizeOpcodeAllowList(options.allowedOpcodes) : [];
     if (!allow.length && options.genesis) allow = opcodesFromGenesis(options.genesis);
     if (allow.length) childOptions.allowedOpcodes = allow;
@@ -1105,6 +1274,16 @@ class Machine extends Actor {
 }
 
 Machine.ISOLATE_TIMEOUT_MS = 1000;
+Machine.createDefaultOpcodeRegistry = createDefaultOpcodeRegistry;
+Machine.defineOpcode = defineOpcode;
+Machine.parseOpcodeContractBody = parseOpcodeContractBody;
+Machine.resolveOpcodeContract = resolveOpcodeContract;
+Machine.normalizeOpcodeName = normalizeOpcodeName;
+Machine.normalizePubkeyHex = normalizePubkeyHex;
+Machine.normalizeOpcodeAllowList = normalizeOpcodeAllowList;
+Machine.opcodesFromGenesis = opcodesFromGenesis;
+Machine.opcodeAllowed = opcodeAllowed;
+Machine.assertStepsAllowed = assertStepsAllowed;
 
 module.exports = Machine;
 

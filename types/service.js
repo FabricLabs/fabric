@@ -27,12 +27,11 @@ const Message = require('./message');
 const Resource = require('./resource');
 const Store = require('./store');
 const { MAX_MESSAGE_SIZE, SERVICE_COMMIT_HISTORY_MAX } = require('../constants');
-const {
-  createDefaultOpcodeRegistry,
-  defineOpcode: defineOpcodeEntry,
-  resolveOpcodeContract,
-  normalizePubkeyHex
-} = require('../functions/opcodeRegistry');
+const Machine = require('./machine');
+const createDefaultOpcodeRegistry = Machine.createDefaultOpcodeRegistry;
+const defineOpcodeEntry = Machine.defineOpcode;
+const resolveOpcodeContract = Machine.resolveOpcodeContract;
+const normalizePubkeyHex = Machine.normalizePubkeyHex;
 
 /**
  * @classdesc Long-lived application surface extending {@link Actor}. Integrates external systems and the Fabric

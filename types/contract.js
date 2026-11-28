@@ -16,6 +16,7 @@ const Actor = require('./actor');
 const Key = require('./key');
 const Message = require('./message');
 const Policy = require('./policy');
+const { sortPubkeysBip67 } = Policy;
 const Program = require('./program');
 const Service = require('./service');
 const Token = require('./token');
@@ -25,7 +26,6 @@ const { LOG_TYPES, CONTRACT_BODY_TYPES, OUTER, isKnownContractBodyType } = requi
 const { HEADER_SIZE, MAX_MESSAGE_SIZE } = require('../constants');
 const { fabricCanonicalJson } = require('../functions/fabricCanonicalJson');
 const { pubkeyXOnly, pubkeyCompressed, normalizePeerPubkeyHex } = require('./key');
-const { sortPubkeysBip67 } = require('../functions/bip67');
 const SIGNING_TAGS = require('./key').TAGS;
 
 // @private

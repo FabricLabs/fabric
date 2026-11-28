@@ -501,7 +501,7 @@ const Hash256 = require('../types/hash256');
 const Identity = require('../types/identity');
 const Wallet = require('../types/wallet');
 const { fabricIdentityIdFromPubkeyHex } = require('../functions/fabricIdentitySchnorr');
-const { snapshotEnvironment } = require('../functions/fabricSetup');
+const { snapshotEnvironment } = require('../types/setup');
 const { offlinePeerSettings } = require('./helpers/peer');
 
 const IDENTITY_ENV_KEYS = [

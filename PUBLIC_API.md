@@ -37,7 +37,7 @@ decisions), not Yao GC/OT. New blinded-execution publishes set
 | Publish envelope | `@fabric/core/functions/publishedDocumentEnvelope` | DocumentPublish binding |
 | Payment hash | `@fabric/core/functions/documentPaymentHash` | `contentHashHex` |
 | Onion forward | `@fabric/core/functions/fabricOnion` | `P2P_FORWARD` wrap / decode; `Peer#sendOnion` |
-| Gossip catalog | `@fabric/core/functions/gossipNetwork` | Public flood vs directed/session; `gossipRelayPeerSettings` (ambient stub `functions/gossipNetwork.d.ts`) |
+| Gossip catalog | `@fabric/core/functions/gossipNetwork` | Public flood vs directed/session; `gossipRelayPeerSettings` |
 | AMP parent | `@fabric/core/types/message` | `Message.ZERO_PARENT`, `normalizeParent`, `setMessageParent`, … for header `parent` (previous `Message.id` or genesis zeros) |
 | Programs | `@fabric/core/types/program` | Multi-language artifact |
 | Local VM | `@fabric/core/types/machine` | Opcode runner (host-defined ops) |
@@ -54,8 +54,7 @@ decisions), not Yao GC/OT. New blinded-execution publishes set
 requires; do not rely on `Fabric.*` statics in production.
 
 Password-sealed JSON and in-memory lock sessions (CLI / setup wallets):
-`@fabric/core/functions/sealedBlob`, `@fabric/core/functions/identityLock`
-(ambient stubs `functions/sealedBlob.d.ts` / `functions/identityLock.d.ts`).
+`@fabric/core/functions/sealedBlob`, `@fabric/core/functions/identityLock`.
 New seals use 600000 PBKDF2 iterations; `needsReseal` flags older envelopes
 (which still open) so callers seal them again on unlock.
 
@@ -115,9 +114,8 @@ with `Peer#seedDocument`. These market surfaces are experimental.
 
 ## TypeScript
 
-`package.json` `"types"` points at `types/fabric.d.ts` (facade). Leaf modules ship
-ambient stubs under `types/*.d.ts` and `functions/*.d.ts` for the canonical set
-above; **runtime `.js` files remain authoritative**.
+`package.json` `"types"` points at `types/fabric.d.ts` (facade). Per-module
+`.d.ts` stubs are not shipped. **Runtime `.js` files remain authoritative**.
 
 ## Packaging
 

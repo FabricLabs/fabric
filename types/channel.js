@@ -23,8 +23,7 @@ const Witness = require('./witness');
 const Resolutions = require('./contract').Resolutions;
 
 // Functions
-const { taprootPsbtInputFields } = require('../functions/bip371');
-const { BIP125_SEQUENCE_LOCKTIME_ONLY } = require('../functions/bip125');
+const { taprootPsbtInputFields, BIP125_SEQUENCE_LOCKTIME_ONLY } = require('./policy');
 const Htlc = require('./htlc');
 const { buildInclusion } = require('./block');
 const ecc = require('./ecc');

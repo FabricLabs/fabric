@@ -31,7 +31,7 @@ const {
 } = require('./policy');
 const { assertTestNetwork } = require('./channel');
 const { stableStringify, jsonSafe } = require('../functions/fabricCanonicalJson');
-const { BIP125_SEQUENCE_LOCKTIME_ONLY } = require('../functions/bip125');
+const { BIP125_SEQUENCE_LOCKTIME_ONLY } = require('./policy');
 
 bitcoin.initEccLib(ecc);
 

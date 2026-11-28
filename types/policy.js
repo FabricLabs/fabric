@@ -36,11 +36,193 @@ const ecc = require('./ecc');
 const bip341 = require('bitcoinjs-lib/src/payments/bip341');
 const { payments, networks, script, Psbt } = bitcoin;
 const psbtutils = require('bitcoinjs-lib/src/psbt/psbtutils');
-const { sortPubkeysBip67 } = require('../functions/bip67');
-const { taprootPsbtInputFields } = require('../functions/bip371');
-const { BIP125_SEQUENCE_FINAL, BIP125_SEQUENCE_LOCKTIME_ONLY } = require('../functions/bip125');
+const { toBuffer } = require('../functions/bytes');
 const { aggregateXonly } = require('../functions/musig2');
 const Program = require('./program');
+
+/**
+ * BIP-67 lexicographic compressed-pubkey ordering for deterministic multisig
+ * redeem scripts (and the same byte order used by Fabric Taproot k-of-n leaves).
+ *
+ * BIP-67 pubkey sort.
+ */
+
+/**
+ * Parse a 33-byte compressed secp256k1 public key (format check only, not
+ * curve membership). Shared by BIP-49 payments and BIP-67 sorting.
+ *
+ * @param {Buffer|Uint8Array|string} key Buffer, Uint8Array, or (0x-)hex
+ * @returns {Buffer}
+ */
+function asCompressedPubkey (key) {
+  let buf;
+  if (Buffer.isBuffer(key)) buf = key;
+  else if (key instanceof Uint8Array) buf = Buffer.from(key);
+  else if (typeof key === 'string') {
+    const hex = String(key).trim().toLowerCase().replace(/^0x/, '');
+    if (!/^(02|03)[0-9a-f]{64}$/.test(hex)) {
+      throw new Error('pubkey must be 33-byte compressed hex');
+    }
+    buf = Buffer.from(hex, 'hex');
+  } else {
+    throw new TypeError('pubkey must be Buffer, Uint8Array, or hex string');
+  }
+  if (buf.length !== 33 || (buf[0] !== 0x02 && buf[0] !== 0x03)) {
+    throw new Error('pubkey must be a 33-byte compressed secp256k1 key');
+  }
+  return buf;
+}
+
+/**
+ * @param {Buffer|Uint8Array|string} a
+ * @param {Buffer|Uint8Array|string} b
+ * @returns {number}
+ */
+function comparePubkeysBip67 (a, b) {
+  return Buffer.compare(asCompressedPubkey(a), asCompressedPubkey(b));
+}
+
+/**
+ * Return a new array of compressed pubkey Buffers in BIP-67 order.
+ *
+ * @param {Array<Buffer|Uint8Array|string>} keys
+ * @returns {Array<Buffer>}
+ */
+function sortPubkeysBip67 (keys) {
+  if (!Array.isArray(keys)) throw new TypeError('keys must be an array');
+  return keys.map(asCompressedPubkey).sort(comparePubkeysBip67);
+}
+
+/**
+ * BIP-125 opt-in full replace-by-fee signaling via nSequence.
+ *
+ * A transaction opts in if **any** input has nSequence &lt; 0xffffffff − 1.
+ * `0xfffffffe` is non-final (enables nLockTime / CLTV) but does **not**
+ * signal RBF. Wallets that want both typically use `0xfffffffd` (MAX − 2).
+ *
+ * BIP-125 RBF nSequence helpers.
+ */
+
+/** nSequence / nLockTime maximum (2^32 − 1). */
+const SEQUENCE_MAX = (2 ** 32) - 1;
+/** Final sequence (does not enable nLockTime; does not signal BIP-125 RBF). */
+const BIP125_SEQUENCE_FINAL = SEQUENCE_MAX;
+/**
+ * Non-final for nLockTime / CLTV, does **not** opt in to BIP-125 RBF.
+ * Used by inventory HTLC refund spends.
+ */
+const BIP125_SEQUENCE_LOCKTIME_ONLY = SEQUENCE_MAX - 1;
+/** Common wallet RBF sequence (MAX − 2). */
+const BIP125_SEQUENCE_RBF = SEQUENCE_MAX - 2;
+
+/**
+ * BIP-125: nSequence &lt; 0xfffffffe opts this input into replace-by-fee.
+ *
+ * @param {number} nSequence
+ * @returns {boolean}
+ */
+function sequenceSignalsOptInRbf (nSequence) {
+  const n = Number(nSequence);
+  if (!Number.isInteger(n) || n < 0 || n > SEQUENCE_MAX) return false;
+  return n < BIP125_SEQUENCE_LOCKTIME_ONLY;
+}
+
+/**
+ * True when any input's nSequence signals BIP-125 RBF.
+ *
+ * @param {Array<{sequence: (number|undefined), nSequence: (number|undefined)}>} inputs
+ * @returns {boolean}
+ */
+function transactionSignalsOptInRbf (inputs) {
+  if (!Array.isArray(inputs) || !inputs.length) return false;
+  for (const inp of inputs) {
+    const seq = inp && (inp.sequence != null ? inp.sequence : inp.nSequence);
+    if (sequenceSignalsOptInRbf(seq)) return true;
+  }
+  return false;
+}
+
+/**
+ * BIP-371 Taproot fields for PSBT inputs (`PSBT_IN_TAP_INTERNAL_KEY`,
+ * `PSBT_IN_TAP_LEAF_SCRIPT`, optional `PSBT_IN_TAP_MERKLE_ROOT`).
+ *
+ * Inventory HTLC and contract-vault leaf spends already populate these bags;
+ * this helper is the named construction so hardware / collaborative signers
+ * see one shape.
+ *
+ * @fileoverview BIP-371 taproot PSBT input fields.
+ * BIP-371 taproot PSBT input fields.
+ */
+
+/** BIP-341 leaf version for tapscript (0xc0). */
+const LEAF_VERSION_TAPSCRIPT = 0xc0;
+
+/**
+ * One `PSBT_IN_TAP_LEAF_SCRIPT` entry (script + control block + leaf version).
+ *
+ * @param {Object} opts
+ * @param {Buffer|Uint8Array|string} opts.script
+ * @param {Buffer|Uint8Array|string} opts.controlBlock
+ * @param {number} [opts.leafVersion]
+ * @returns {{ leafVersion: number, script: Buffer, controlBlock: Buffer }}
+ */
+function tapLeafScriptEntry (opts = {}) {
+  const script = toBuffer(opts.script, 'BIP371 tapLeafScript script');
+  const controlBlock = toBuffer(opts.controlBlock, 'BIP371 controlBlock');
+  if (!script.length) {
+    throw new Error('BIP371 tapLeafScript requires script bytes');
+  }
+  if (controlBlock.length < 33 ||
+      controlBlock.length > 33 + (32 * 128) ||
+      ((controlBlock.length - 33) % 32) !== 0) {
+    throw new Error('BIP371 controlBlock length must be 33 + 32*m bytes');
+  }
+  const leafVersion = opts.leafVersion != null
+    ? Number(opts.leafVersion)
+    : LEAF_VERSION_TAPSCRIPT;
+  if (!Number.isInteger(leafVersion) || leafVersion < 0 || leafVersion > 255) {
+    throw new Error('BIP371 leafVersion must be an 8-bit integer');
+  }
+  if ((leafVersion & 1) !== 0) {
+    throw new Error('BIP371 leafVersion must be even (BIP-341 leaf version + parity bit)');
+  }
+  if ((controlBlock[0] & 0xfe) !== leafVersion) {
+    throw new Error('BIP371 leafVersion must match the control block');
+  }
+  return { leafVersion, script, controlBlock };
+}
+
+/**
+ * Taproot PSBT input fields for a script-path spend.
+ *
+ * Spread onto `Psbt#addInput` alongside `hash` / `index` / `witnessUtxo`.
+ *
+ * @param {Object} opts
+ * @param {Buffer|Uint8Array|string} opts.tapInternalKey 32-byte x-only internal key
+ * @param {Buffer|Uint8Array|string} opts.script tapscript for this leaf
+ * @param {Buffer|Uint8Array|string} opts.controlBlock BIP-341 control block
+ * @param {number} [opts.leafVersion]
+ * @param {Buffer|Uint8Array|string} [opts.tapMerkleRoot] optional 32-byte merkle root
+ * @returns {Object} `tapInternalKey`, `tapLeafScript`; `tapMerkleRoot` when provided
+ */
+function taprootPsbtInputFields (opts = {}) {
+  const tapInternalKey = toBuffer(opts.tapInternalKey, 'BIP371 tapInternalKey');
+  if (tapInternalKey.length !== 32) {
+    throw new Error('BIP371 tapInternalKey must be 32 bytes (x-only)');
+  }
+  const fields = {
+    tapInternalKey,
+    tapLeafScript: [tapLeafScriptEntry(opts)]
+  };
+  if (opts.tapMerkleRoot != null && opts.tapMerkleRoot !== '') {
+    const tapMerkleRoot = toBuffer(opts.tapMerkleRoot, 'BIP371 tapMerkleRoot');
+    if (tapMerkleRoot.length !== 32) {
+      throw new Error('BIP371 tapMerkleRoot must be 32 bytes');
+    }
+    fields.tapMerkleRoot = tapMerkleRoot;
+  }
+  return fields;
+}
 
 bitcoin.initEccLib(ecc);
 
@@ -2067,7 +2249,19 @@ Object.assign(Policy, {
   tierWhenPath,
   TIER_WHEN_OPS,
   hashlockFromProgramRun,
-  withRunHashlock: composePolicyWithRunHashlock
+  withRunHashlock: composePolicyWithRunHashlock,
+  asCompressedPubkey,
+  comparePubkeysBip67,
+  sortPubkeysBip67,
+  SEQUENCE_MAX,
+  BIP125_SEQUENCE_FINAL,
+  BIP125_SEQUENCE_LOCKTIME_ONLY,
+  BIP125_SEQUENCE_RBF,
+  sequenceSignalsOptInRbf,
+  transactionSignalsOptInRbf,
+  LEAF_VERSION_TAPSCRIPT,
+  tapLeafScriptEntry,
+  taprootPsbtInputFields
 });
 
 module.exports = Policy;

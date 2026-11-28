@@ -274,7 +274,6 @@ const keyMaterial = {
 const bip32Module = require('../functions/bip32');
 const BIP32 = bip32Module.default;
 const BIP32_DEFAULT_NETWORK = bip32Module.DEFAULT_NETWORK;
-const bip49 = require('../functions/bip49');
 const bip85 = require('../functions/bip85');
 /**
  * secp256k1 public key hex forms: compressed (`02`/`03` || x, 66 hex) and
@@ -407,8 +406,23 @@ const SIGNING_TAGS = Object.freeze({
   FEDERATION_INVITE: 'Fabric/FederationInvite'
 });
 const { payments } = require('bitcoinjs-lib');
-const { p2shP2wpkhPayment } = bip49;
-const { encodeSegwitAddress } = require('../functions/bech32');
+
+function p2shP2wpkhPayment (opts = {}) {
+  const bitcoin = require('bitcoinjs-lib');
+  const { asCompressedPubkey } = require('./policy');
+  const pubkey = asCompressedPubkey(opts.pubkey);
+  const network = opts.network || bitcoin.networks.bitcoin;
+  const redeem = bitcoin.payments.p2wpkh({ pubkey, network });
+  return bitcoin.payments.p2sh({ redeem, network });
+}
+
+function p2shP2wpkhAddress (opts = {}) {
+  const pay = p2shP2wpkhPayment(opts);
+  if (!pay.address) throw new Error('BIP49 address derivation failed');
+  return pay.address;
+}
+
+const { encodeSegwitAddress } = require('./bech32');
 
 // Fabric Dependencies
 const Actor = require('./actor');
@@ -1163,7 +1177,7 @@ Key.Mnemonic.toEntropy = bip39.mnemonicToEntropy;
 Key.Mnemonic.toSeed = bip39.mnemonicToSeed;
 Key.Mnemonic.toSeedSync = bip39.mnemonicToSeedSync;
 
-Key.BIP49 = bip49;
+Key.BIP49 = { p2shP2wpkhPayment, p2shP2wpkhAddress };
 Key.BIP85 = bip85;
 Key.Base58 = base58;
 
@@ -1920,3 +1934,41 @@ function resolveFabricOperatorKeySettings (env = process.env, opts = {}) {
 })();
 Key.Operator = operatorIdentity;
 Object.assign(Key, operatorIdentity);
+
+function loadIdentityFromWalletFile (opts = {}) {
+  const os = require('os');
+  const path = require('path');
+  const Environment = require('./environment');
+  const home = opts.home || process.env.HOME || os.homedir();
+  const store = opts.store || path.join(home, '.fabric');
+  const walletPath = opts.walletPath || path.join(store, 'wallet.json');
+  const environment = new Environment({
+    home,
+    path: walletPath,
+    store
+  });
+  try {
+    environment.loadWallet({
+      password: opts.password || environment.readVariable('FABRIC_PASSWORD'),
+      fromFile: true
+    });
+  } catch (_) {
+    return null;
+  }
+  if (!environment.wallet || !environment.wallet.key || !environment.wallet.key.xprv) {
+    return null;
+  }
+  const walletKey = environment.wallet.key;
+  const seedRaw = walletKey.seed ? String(walletKey.seed) : '';
+  const classified = Key.Material.classifyFabricKeyMaterial(seedRaw);
+  return {
+    mnemonic: classified.kind === 'mnemonic'
+      ? classified.mnemonic
+      : (walletKey.mnemonic ? String(walletKey.mnemonic) : null),
+    seed: classified.kind === 'seedHex' ? classified.seed : (classified.kind === 'mnemonic' ? null : (seedRaw || null)),
+    xprv: walletKey.xprv,
+    xpub: walletKey.xpub || null
+  };
+}
+Key.loadIdentityFromWalletFile = loadIdentityFromWalletFile;
+

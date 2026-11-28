@@ -62,6 +62,28 @@ const blessed = require('blessed');
  * Provides a Command Line Interface (CLI) for interacting with
  * the Fabric network using a terminal emulator.
  */
+
+function loadLocalSettings () {
+  try {
+    return require('../settings/local');
+  } catch (error) {
+    if (error && error.code !== 'MODULE_NOT_FOUND') throw error;
+  }
+  try {
+    return require('../settings/local.example');
+  } catch (error) {
+    if (error && error.code !== 'MODULE_NOT_FOUND') throw error;
+  }
+  return {};
+}
+
+function oxfordJoin (list) {
+  if (!Array.isArray(list) || list.length === 0) return '';
+  if (list.length === 1) return list[0];
+  if (list.length === 2) return list.join(' and ');
+  return list.slice(0, -1).join(', ') + ', and ' + list.slice(-1);
+}
+
 class CLI extends FabricShell {
   /**
    * Create a terminal-based interface for a {@link User}.
@@ -4318,5 +4340,8 @@ function redactHistoryInput (raw) {
 }
 
 CLI.redactHistoryInput = redactHistoryInput;
+
+CLI.loadLocalSettings = loadLocalSettings;
+CLI.oxfordJoin = oxfordJoin;
 
 module.exports = CLI;

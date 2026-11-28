@@ -392,7 +392,7 @@ const {
   bitcoinBip48P2wshChangeDerivationPath
 } = require('../constants');
 const bip86 = require('../types/wallet').BIP86;
-const { decodeSegwitAddress } = require('../functions/bech32');
+const { decodeSegwitAddress } = require('../types/bech32');
 
 describe('@fabric/core Bitcoin derivation path templates', function () {
   it('puts default funds on BIP-84', function () {

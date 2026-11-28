@@ -1,6 +1,9 @@
 # `@fabric/core` Changelog
 Recent changes to Fabric Core.
 
+## 2026-11-28
+- **Small helpers now live on the type that uses them (breaking for those paths).** Deleted `functions/bech32`, `fabricPaymentBech32` (`Bech32.Codec`, `Bech32.Payment`), `bip125`, `bip67`, `bip371` (`Policy`), `bip49` (`Key.BIP49`), `opcodeAllowList`, `opcodeRegistry` (`Machine`), `taggedHash` (`Hash256.tagged`), `oxfordJoin` and `loadLocalSettings` (`CLI`), `lightningBolt12` and `bolt12Semantics` (`Lightning.Bolt12`, `Lightning.Bolt12Semantics`), and `fabricSetup` (statics on `types/setup`). Per-module `.d.ts` stubs are gone; `types/fabric.d.ts` is the package types entry. `functions/executionRunBridge`, `fabricProgramManifest`, `beaconContractDefinition`, and `fabricWalletIdentity` remain as shims over `Program`, `Beacon`, and `Key`.
+
 ## 2026-11-27
 - **CLI startup is quieter about actors.** Registering an actor on a service no longer prints the actor record. A one-line id is emitted as debug (`debug` or verbosity 4+).
 - **CLI startup status is one line each.** The console shows the listen address, each peer as connected or why it failed, and Bitcoin and Lightning ready. Peer lifecycle, chain-sync hashes, header-refresh notes, and service JSON stay on debug (verbosity 4+).

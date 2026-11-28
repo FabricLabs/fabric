@@ -37,10 +37,9 @@ const {
   composeTaprootTree,
   buildControlBlockForLeaf
 } = require('./policy');
-const { taprootPsbtInputFields } = require('../functions/bip371');
+const { taprootPsbtInputFields, BIP125_SEQUENCE_LOCKTIME_ONLY } = require('./policy');
 const { toBuffer } = require('../functions/bytes');
 const { encodeBitcoinUri } = require('../functions/bip21');
-const { BIP125_SEQUENCE_LOCKTIME_ONLY } = require('../functions/bip125');
 const {
   HTLC_MINIMUM_SATS,
   HTLC_CLAIM_MEASURED_VBYTES,

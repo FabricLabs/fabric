@@ -22,8 +22,7 @@ const CANONICAL_REQUIRES = [
   '@fabric/core/types/program',
   '@fabric/core/types/machine',
   '@fabric/core/functions/sidechainState',
-  '@fabric/core/functions/fabricProgramManifest',
-  '@fabric/core/functions/loadLocalSettings'
+  '@fabric/core/functions/fabricProgramManifest'
 ];
 
 function resolvePackageExport (subpath) {
@@ -65,21 +64,9 @@ describe('@fabric/core public API surface (0.1 RC)', function () {
     }
   });
 
-  it('leaf .d.ts stubs exist for typed canonical imports', function () {
+  it('the package types entry is types/fabric.d.ts', function () {
     const stubs = [
-      'types/fabric.d.ts',
-      'types/peer.d.ts',
-      'types/message.d.ts',
-      'types/store.d.ts',
-      'types/resource.d.ts',
-      'types/key.d.ts',
-      'types/program.d.ts',
-      'types/machine.d.ts',
-      'functions/cliDocumentExchange.d.ts',
-      'types/htlc.d.ts',
-      'functions/documentSealedExchange.d.ts',
-      'functions/sidechainState.d.ts',
-      'functions/loadLocalSettings.d.ts'
+      'types/fabric.d.ts'
     ];
     for (const rel of stubs) {
       assert.ok(fs.existsSync(path.join(ROOT, rel)), `missing ${rel}`);

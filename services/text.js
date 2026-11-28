@@ -2,12 +2,11 @@
 
 const Service = require('../types/service');
 const truncateMiddle = require('../functions/truncateMiddle');
-const oxfordJoin = require('../functions/oxfordJoin');
 
 /**
  * Text-oriented {@link Service} stub (legacy name was <code>TXT</code>).
  * Static helpers for common text formatting (tokenize, middle truncation,
- * relative time strings) and core helpers ({@link module:functions/oxfordJoin}).
+ * relative time strings). {@link CLI.oxfordJoin} is the same join.
  * @class Text
  * @extends Service
  */
@@ -65,12 +64,12 @@ class Text extends Service {
   }
 
   /**
-   * Join a list with an Oxford comma (delegates to {@link module:functions/oxfordJoin}).
+   * Join a list with an Oxford comma ({@link CLI.oxfordJoin}).
    * @param {string[]} list
    * @returns {string}
    */
   static oxfordJoin (list) {
-    return oxfordJoin(list);
+    return require('../types/cli').oxfordJoin(list);
   }
 }
 
