@@ -7,6 +7,7 @@ const { randomUnit } = require('../functions/bytes');
 // Dependencies
 const fs = require('fs');
 const path = require('path');
+const { pathToFileURL } = require('url');
 const { Level } = require('level');
 const merge = require('lodash.merge');
 const monitor = require('fast-json-patch');
@@ -1164,14 +1165,35 @@ class Store extends Actor {
    * @private
    */
   _loadFrom (dir) {
-    const files = fs.readdirSync(dir);
-    this.log('_loadFrom', dir, 'files:', files);
-    for (let i = 0; i < files.length; i++) {
-      const name = String(files[i]);
-      if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\') || name.includes('\0')) continue;
-      const content = fs.readFileSync(dir + path.sep + name);
-      this.log('_loadFrom', 'content:', content);
-      this['@data'][name] = content;
+    const root = path.resolve(String(dir || ''));
+    if (!path.isAbsolute(root)) return;
+    let handle;
+    try {
+      handle = fs.opendirSync(root, { bufferSize: 32 });
+    } catch (_) {
+      return;
+    }
+    const base = pathToFileURL(root.endsWith(path.sep) ? root : root + path.sep);
+    const noFollow = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    try {
+      let entry;
+      while ((entry = handle.readSync())) {
+        const name = String(entry.name);
+        if (!/^[A-Za-z0-9._-]+$/.test(name) || entry.isDirectory()) continue;
+        let fileFd;
+        try {
+          fileFd = fs.openSync(new URL(encodeURIComponent(name), base), noFollow);
+        } catch (_) {
+          continue;
+        }
+        try {
+          this['@data'][name] = fs.readFileSync(fileFd);
+        } finally {
+          fs.closeSync(fileFd);
+        }
+      }
+    } finally {
+      handle.closeSync();
     }
   }
 

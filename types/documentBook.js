@@ -2131,15 +2131,21 @@ class DocumentBlobTransferBook extends Book {
       this._drop(exp.key);
       return;
     }
-    if (!checkParts || !exp.expectedHashes) return;
+    if (!checkParts) return;
+    const hashes = exp.expectedHashes;
+    const pays = exp.expectedPaymentHashes;
+    if (!hashes && !pays) return;
     for (const [index, bytes] of row.parts) {
-      const pin = exp.expectedHashes[index];
-      if (pin && !Document.verifyBlob(bytes, pin)) {
-        row.parts.delete(index);
-        row.leaves.delete(index);
-        row.bytes -= bytes.length;
-        this._pendingBytes -= bytes.length;
-      }
+      const pin = hashes && hashes[index];
+      const wantPay = pays && pays[index];
+      const held = row.leaves.get(index);
+      const hashMiss = !!(pin && !Document.verifyBlob(bytes, pin));
+      const payMiss = !!(wantPay && (!held || held.paymentHashHex !== wantPay));
+      if (!hashMiss && !payMiss) continue;
+      row.parts.delete(index);
+      row.leaves.delete(index);
+      row.bytes -= bytes.length;
+      this._pendingBytes -= bytes.length;
     }
   }
 
@@ -2212,6 +2218,7 @@ class DocumentBlobTransferBook extends Book {
       if (row.pinned && this._expectations.has(k)) continue;
       if (now - (row.updated || row.created) > this.ttlMs) this._drop(k);
     }
+    this._evictOldestIfOverCap();
   }
 
   /**

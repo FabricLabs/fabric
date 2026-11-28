@@ -15,6 +15,39 @@ const Key = require('./key');
 const Store = require('./store');
 const Tree = require('./tree');
 
+// Event records live beside user content so a key named documents stays the
+// caller's value. Older STATE files stored them on the content object.
+const EVENT_ENVELOPE = 'fabricEvents';
+
+function isEventMap (value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const names = Object.keys(value);
+  if (!names.length) return false;
+  for (let i = 0; i < names.length; i++) {
+    const row = value[names[i]];
+    if (!row || typeof row !== 'object' || Array.isArray(row) || typeof row.type !== 'string') return false;
+  }
+  return true;
+}
+
+function liftFilesystemEvents (loaded) {
+  const content = Object.assign({}, loaded);
+  let documents = null;
+  let log = null;
+  const envelope = content[EVENT_ENVELOPE];
+  if (envelope && typeof envelope === 'object' && !Array.isArray(envelope)) {
+    if (isEventMap(envelope.documents)) documents = envelope.documents;
+    if (Array.isArray(envelope.log)) log = envelope.log.slice();
+    delete content[EVENT_ENVELOPE];
+  } else if (Array.isArray(content.log) && isEventMap(content.documents)) {
+    documents = content.documents;
+    log = content.log.slice();
+    delete content.documents;
+    delete content.log;
+  }
+  return { content, documents, log };
+}
+
 /**
  * A {@link Store} whose engine is a directory. Level stays closed.
  * Path containment, publish, and the <code>.fabric</code> STATE file stay here.
@@ -308,8 +341,15 @@ class Filesystem extends Store {
               const stateStr = stateBuffer.toString('utf8');
               if (stateStr.length > 0) {
                 const pr = tryParsePersistedJson(stateStr);
-                if (pr.ok) this._state.content = pr.value;
-                else throw pr.error;
+                if (!pr.ok) throw pr.error;
+                if (pr.value && typeof pr.value === 'object' && !Array.isArray(pr.value)) {
+                  const lifted = liftFilesystemEvents(pr.value);
+                  this._state.content = lifted.content;
+                  if (lifted.documents) this._state.documents = lifted.documents;
+                  if (lifted.log) this._log = lifted.log;
+                } else {
+                  this._state.content = pr.value;
+                }
               }
             } catch (parseErr) {
               // STATE file is empty, truncated, or corrupted; use default state
@@ -321,6 +361,9 @@ class Filesystem extends Store {
         }
 
         const files = fs.readdirSync(this.path);
+        if (!this._state.content || typeof this._state.content !== 'object' || Array.isArray(this._state.content)) {
+          this._state.content = {};
+        }
         this._state.content.files = files.filter(file => file !== '.fabric');
         this.commit();
 
@@ -453,9 +496,16 @@ class Filesystem extends Store {
 
   commit () {
     const content = Object.assign({}, this._state.content || {});
+    delete content[EVENT_ENVELOPE];
     const documents = this._state.documents;
-    if (documents && Object.keys(documents).length) content.documents = documents;
-    if (Array.isArray(this._log) && this._log.length) content.log = this._log.slice();
+    const log = Array.isArray(this._log) ? this._log.slice() : [];
+    const hasEvents = (documents && Object.keys(documents).length) || log.length;
+    if (hasEvents) {
+      content[EVENT_ENVELOPE] = {
+        documents: documents || {},
+        log
+      };
+    }
     const serialized = JSON.stringify(content);
 
     // Write state to STATE file using absolute path

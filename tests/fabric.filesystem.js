@@ -319,8 +319,9 @@ describe('@fabric/core/types/filesystem', function () {
       filesystem._log = ['evt'];
       filesystem.commit();
       const saved = JSON.parse(fs.readFileSync(path.join(testDir, '.fabric', 'STATE.json'), 'utf8'));
-      assert.strictEqual(saved.documents.evt.type, 'HistoryEvent');
-      assert.deepStrictEqual(saved.log, ['evt']);
+      assert.strictEqual(saved.fabricEvents.documents.evt.type, 'HistoryEvent');
+      assert.deepStrictEqual(saved.fabricEvents.log, ['evt']);
+      assert.strictEqual(saved.documents, undefined);
 
       const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'history-'));
       const history = new History({ path: dir });
@@ -345,6 +346,31 @@ describe('@fabric/core/types/filesystem', function () {
       const datastore = new Datastore({ persistent: false });
       assert.ok(datastore.ledger);
       assert.ok(datastore.ping());
+    });
+
+    it('reopens event history and leaves a user documents value in place', async function () {
+      const legacyDir = path.join(testDir, '.fabric');
+      fs.mkdirSync(legacyDir, { recursive: true });
+      const legacy = {
+        files: [],
+        documents: { A: { type: 'HistoryEvent', object: { content: 'a' } } },
+        log: ['A']
+      };
+      fs.writeFileSync(path.join(legacyDir, 'STATE'), Buffer.from(JSON.stringify(legacy)).toString('hex'));
+      await filesystem.start();
+      assert.strictEqual(filesystem._state.documents.A.type, 'HistoryEvent');
+      assert.deepStrictEqual(filesystem._log, ['A']);
+      assert.strictEqual(filesystem._state.content.documents, undefined);
+      filesystem._state.content.documents = { title: 'x' };
+      await filesystem.acceptEvent('b');
+      assert.strictEqual(filesystem._state.documents.A.type, 'HistoryEvent');
+      assert.strictEqual(filesystem._log.length, 2);
+      filesystem.commit();
+      const again = new Filesystem({ path: testDir });
+      await again.start();
+      assert.strictEqual(again._state.documents.A.type, 'HistoryEvent');
+      assert.strictEqual(again._log.length, 2);
+      assert.strictEqual(again._state.content.documents.title, 'x');
     });
   });
 });

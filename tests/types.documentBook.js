@@ -969,6 +969,46 @@ describe('DocumentBlobTransferBook', function () {
       assert.strictEqual(book.ingest(frame({ blobIndex: 1 }), { origin: 'seller' }).status, 'complete');
     });
 
+    it('replacing pins drops a held part whose payment hash conflicts', function () {
+      const pay = 'aa'.repeat(32);
+      const other = 'bb'.repeat(32);
+      const book = new DocumentBlobTransferBook();
+      book.expectTransfer({ documentId: 'doc', merkleRootHex: root, total: 2 });
+      assert.strictEqual(book.ingest(frame({ paymentHashHex: pay }), { origin: 'seller' }).status, 'need_more');
+      book.expectTransfer({
+        documentId: 'doc',
+        merkleRootHex: root,
+        total: 2,
+        blobHashHexes: [blobHashHex, blobHashHex],
+        paymentHashHexes: [other, null]
+      });
+      assert.strictEqual(book.pendingBytes, 0, 'the stale payment hash was dropped');
+      book.expectTransfer({ documentId: 'doc', merkleRootHex: root, total: 2 });
+      assert.strictEqual(book.ingest(frame({ paymentHashHex: pay }), { origin: 'seller' }).status, 'need_more');
+      book.expectTransfer({
+        documentId: 'doc',
+        merkleRootHex: root,
+        total: 2,
+        paymentHashHexes: [pay, null]
+      });
+      assert.strictEqual(book.pendingBytes, 100, 'a matching payment hash stays without ciphertext pins');
+    });
+
+    it('expiry unpin brings unsolicited rows back under the pending cap', function () {
+      const book = new DocumentBlobTransferBook({ maxPending: 1, maxExpectations: 4, ttlMs: 60000 });
+      book.expectTransfer({ documentId: 'a', merkleRootHex: root, total: 2, ttlMs: 60000 });
+      book.expectTransfer({ documentId: 'b', merkleRootHex: root, total: 2, ttlMs: 60000 });
+      assert.strictEqual(book.ingest(frame({ documentId: 'a' })).status, 'need_more');
+      assert.strictEqual(book.ingest(frame({ documentId: 'b' })).status, 'need_more');
+      assert.strictEqual(book.ingest(frame({ documentId: 'c' })).status, 'need_more');
+      const now = Date.now();
+      book._expectations.get(`a|${root}`).expiresAt = now - 1;
+      book._expectations.get(`b|${root}`).expiresAt = now - 1;
+      book._purgeExpired();
+      assert.strictEqual(book._pending.size, 1);
+      assert.ok(book._pending.has(`c|${root}`));
+    });
+
     it('replacing pins drops held parts that contradict the new hashes', function () {
       const junk = Buffer.alloc(100, 9);
       const junkHash = crypto.createHash('sha256').update(junk).digest('hex');
