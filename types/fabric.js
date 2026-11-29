@@ -149,7 +149,7 @@ class Fabric extends Service {
 
   /**
    * @deprecated Not a Fabric type. Use {@link Machine}, {@link Program},
-   * `functions/beaconFederationSigning`, and `functions/fabricCanonicalJson`.
+   * `Beacon` epoch signing, and `functions/fabricCanonicalJson`.
    * @returns {object}
    */
   static get DistributedExecution () { return require('./distributedExecution'); }

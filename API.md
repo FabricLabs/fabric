@@ -163,6 +163,11 @@ must refuse underpaid ones.</p>
 up to <code>creditLimitSats</code> outstanding per channel (<a href="#ChannelBook+extendCredit">extendCredit</a>);
 the buyer pays with a balance transfer (<a href="#ChannelBook+transfer">transfer</a>) whose
 <code>ref</code> names the credit. No HTLC, so no HTLC minimum.</p>
+<p><strong>One channel per peer.</strong> A remote pubkey maps to one channel id. A second
+id is refused. Coins move between that channel and Bitcoin with
+<a href="#ChannelBook+swapIn">swapIn</a> and <a href="#ChannelBook+swapOut">swapOut</a>: one on-chain
+HTLC and one channel HTLC share a fresh preimage. The preimage is not a
+document content key.</p>
 <p>Events: <code>htlcCommitted</code> (a received HTLC is irrevocably committed),
 <code>htlcFulfilled</code> (a counterparty revealed a preimage to us), <code>htlcSettled</code>
 (any HTLC left the channel; <code>outcome</code> is <code>fulfilled</code> or <code>failed</code>),
@@ -217,6 +222,9 @@ and hold a relay queue of opaque bytes.</p>
 </dd>
 <dt><a href="#Datastore">Datastore</a></dt>
 <dd></dd>
+<dt><a href="#Directory">Directory</a></dt>
+<dd><p>A market-tree directory. Constructing checks the root against the children.</p>
+</dd>
 <dt><a href="#Disk">Disk</a></dt>
 <dd></dd>
 <dt><a href="#Document">Document</a></dt>
@@ -611,6 +619,9 @@ when allowed by primitives). Apps override via genesis
 <dd><p>A <a href="#Store">Store</a> with a <a href="#Ledger">Ledger</a>. The ledger, route, and ping behavior
 live on Store; this name is the datastore path and <code>ledger: true</code>.</p>
 </dd>
+<dt><a href="#DISCOVERY_PREFIX">DISCOVERY_PREFIX</a></dt>
+<dd><p>Prefix on a bid or ask <code>document</code> string whose selectors are sealed.</p>
+</dd>
 <dt><a href="#Hash256">Hash256</a></dt>
 <dd><p>A disk <a href="#Store">Store</a> that records events in arrival order.
 <a href="#Store+acceptEvent">acceptEvent</a> and <a href="#Store+replay">replay</a> are the log.</p>
@@ -828,6 +839,111 @@ ingest does not need meta.genesis on every call (first write wins).</p>
 <dt><a href="#fallbackContentHash">fallbackContentHash(buffer)</a> ⇒ <code>string</code></dt>
 <dd><p>SHA-256 of buffer when Message parse is unavailable (diagnostics only).
 Prefer <a href="messageHashHex">messageHashHex</a> on a parsed Message for queue identity.</p>
+</dd>
+<dt><a href="#convergentKey">convergentKey(plaintext, [secret])</a> ⇒ <code>Buffer</code></dt>
+<dd><p>Content-derived key for one chunk. A leading mode byte keeps the public
+and secret-scoped namespaces disjoint.</p>
+</dd>
+<dt><a href="#convergentIv">convergentIv(key32)</a> ⇒ <code>Buffer</code></dt>
+<dd><p>IV for a convergent key (a key is only ever used for one plaintext).</p>
+</dd>
+<dt><a href="#isConvergentKey">isConvergentKey(plaintext, keyHex, [opts])</a> ⇒ <code>boolean</code></dt>
+<dd><p>True when <code>keyHex</code> (and <code>iv</code>, when given) are the convergent derivation of
+<code>plaintext</code> — the chunk is the canonical one for its content.</p>
+</dd>
+<dt><a href="#sealPlaintext">sealPlaintext(plaintext, [opts])</a> ⇒ <code>Object</code></dt>
+<dd></dd>
+<dt><a href="#openCiphertext">openCiphertext(ciphertextWithTag, key32, iv)</a> ⇒ <code>Buffer</code></dt>
+<dd></dd>
+<dt><a href="#paymentHashHexFromKey">paymentHashHexFromKey(key32)</a> ⇒ <code>string</code></dt>
+<dd></dd>
+<dt><a href="#isSealedDocument">isSealedDocument(doc)</a> ⇒ <code>boolean</code></dt>
+<dd></dd>
+<dt><a href="#contentKeyStorePath">contentKeyStorePath(documentId)</a> ⇒ <code>string</code></dt>
+<dd><p>Hub filesystem path for the content key (never published).</p>
+</dd>
+<dt><a href="#readContentKey">readContentKey(fs, documentId)</a> ⇒ <code>Buffer</code> | <code>null</code></dt>
+<dd></dd>
+<dt><a href="#writeContentKey">writeContentKey(fs, documentId, key32)</a> ⇒ <code>Promise.&lt;void&gt;</code></dt>
+<dd></dd>
+<dt><a href="#prepareSealedSale">prepareSealedSale(plaintext)</a> ⇒ <code>Object</code></dt>
+<dd></dd>
+<dt><a href="#advertiseSealedDocument">advertiseSealedDocument(sale, [opts])</a></dt>
+<dd><p>Inventory + blob advertisement over <strong>ciphertext</strong> with HTLC hash = SHA256(K).</p>
+</dd>
+<dt><a href="#wrapBlobKey">wrapBlobKey(opts)</a> ⇒ <code>string</code></dt>
+<dd><p>Wrap <code>K_i</code> under a per-buyer secret <code>s</code> (see the file overview).</p>
+</dd>
+<dt><a href="#unwrapBlobKey">unwrapBlobKey(opts)</a> ⇒ <code>Object</code></dt>
+<dd><p>Recover <code>K_i</code> from a wrapped key once <code>s</code> is known.</p>
+</dd>
+<dt><a href="#sealDiscovery">sealDiscovery(opts)</a> ⇒ <code>Object</code></dt>
+<dd><p>Seal a bid or ask&#39;s document selectors to one recipient. The token carries
+both compressed pubkeys and the ciphertext. The document id, tree, and leaf
+are only inside the ciphertext.</p>
+</dd>
+<dt><a href="#openDiscovery">openDiscovery(opts)</a> ⇒ <code>Object</code></dt>
+<dd><p>Open a discovery seal. Either party can open: the private key is matched
+to the sender or recipient pubkey embedded in the token.</p>
+</dd>
+<dt><a href="#sealKeyForBuyer">sealKeyForBuyer(opts)</a> ⇒ <code>Object</code></dt>
+<dd><p>Seal <code>K</code> to one buyer. The cleartext package carries the seller pubkey, the
+IV, the ciphertext, and the opaque ref used as AES-GCM additional data.
+The document id and <code>K</code> are only inside the ciphertext.</p>
+</dd>
+<dt><a href="#openKeyForBuyer">openKeyForBuyer(opts)</a> ⇒ <code>Object</code></dt>
+<dd><p>Open a buyer-sealed content key and check it against the chunk the buyer
+already holds. <code>ref</code> is the additional data; a different ref fails the tag.</p>
+</dd>
+<dt><a href="#privateChunkPayment">privateChunkPayment(opts)</a> ⇒ <code>Object</code></dt>
+<dd><p>One private chunk payment: an opaque channel transfer plus <code>K</code> sealed to the
+buyer. Does not build an HTLC and does not put <code>K</code> or the document id on the
+transfer. The buyer opens the package and checks the chunk before proposing
+the transfer.</p>
+</dd>
+<dt><a href="#createBlobQuote">createBlobQuote(opts)</a> ⇒ <code>Object</code></dt>
+<dd><p>Seller side: a per-buyer quote for one sealed blob. Keep <code>secretHex</code>
+private (it is the HTLC preimage); send only <code>quote</code> to the buyer, over a
+signed message so a bad <code>wrappedKeyHex</code> is attributable.</p>
+</dd>
+<dt><a href="#createBlobBatch">createBlobBatch(opts)</a> ⇒ <code>Object</code></dt>
+<dd><p>One L1 preimage <code>S</code> wraps every key in a consecutive blob range.
+<code>K_i</code> is recovered with <a href="#unwrapBlobKey">unwrapBlobKey</a> once <code>S</code> is revealed.
+The wraps travel only on this object, which is sent to the buyer, not
+placed on a public inventory item.</p>
+</dd>
+<dt><a href="#isWellFormedBlobBatch">isWellFormedBlobBatch(batch)</a> ⇒ <code>boolean</code></dt>
+<dd></dd>
+<dt><a href="#openBlobBatch">openBlobBatch(opts)</a> ⇒ <code>Object</code></dt>
+<dd><p>Recover one chunk key from a batch once <code>S</code> is known.</p>
+</dd>
+<dt><a href="#checkBlobQuote">checkBlobQuote(opts)</a> ⇒ <code>Object</code></dt>
+<dd><p>Buyer side, after payment: recover <code>K_i</code> from a quote with the revealed
+preimage <code>s</code>. <code>ok: false</code> with <code>fraud: true</code> means <code>s</code> is the paid
+preimage but the quote&#39;s wrapped key does not open to <code>keyHashHex</code> — the
+signed quote plus <code>s</code> prove the seller cheated.</p>
+</dd>
+<dt><a href="#buildKeyRevealMessage">buildKeyRevealMessage(opts)</a> ⇒ <code>object</code></dt>
+<dd></dd>
+<dt><a href="#isWellFormedKeyReveal">isWellFormedKeyReveal(reveal)</a> ⇒ <code>boolean</code></dt>
+<dd><p>True when a DocumentContentKeyReveal object carries a 32-byte key that is the
+SHA-256 preimage of its declared <code>paymentHashHex</code>. Public inventory hashes
+alone must not occupy logical-register slots or reverse-relay paths.</p>
+</dd>
+<dt><a href="#openSealedDelivery">openSealedDelivery(reveal, ciphertext)</a> ⇒ <code>Object</code></dt>
+<dd></dd>
+<dt><a href="#requestMatchesPaymentHash">requestMatchesPaymentHash(parsed, paymentHashHex)</a></dt>
+<dd><p>True when a DocumentRequest carries the advertised payment hash (catalog match only).
+This is <strong>not</strong> payment proof — <code>paymentHashHex</code> is public in inventory.</p>
+</dd>
+<dt><a href="#requestUnlocksContentKey">requestUnlocksContentKey(parsed, paymentHashHex, [opts])</a></dt>
+<dd><p>True when a DocumentRequest may unlock the AES content key.
+Requires a matching payment hash <strong>and</strong> verified settlement authorization
+(<code>opts.settlementVerified</code>). Echoing the public inventory hash alone must never
+reveal <code>K</code>.</p>
+</dd>
+<dt><a href="#openWithClaimPreimage">openWithClaimPreimage(opts)</a> ⇒ <code>Object</code></dt>
+<dd><p>Apply an on-chain (or Fabric) revealed preimage to open sealed ciphertext.</p>
 </dd>
 <dt><a href="#normalizeOpcodeAllowList">normalizeOpcodeAllowList([list])</a> ⇒ <code>Array.&lt;string&gt;</code></dt>
 <dd></dd>
@@ -2768,6 +2884,8 @@ arbitrary app string hash. <strong>Wire traffic</strong> — see [Message](#Mess
         * [.fromAny(input)](#Actor.fromAny) ⇒ [<code>Actor</code>](#Actor)
         * [.randomBytes([count])](#Actor.randomBytes) ⇒ <code>Buffer</code>
         * [.contentDigest(clock, content)](#Actor.contentDigest) ⇒ <code>String</code>
+        * [.assertContractClock([opts])](#Actor.assertContractClock)
+        * [.assertBitcoinHeightLock(height)](#Actor.assertBitcoinHeightLock) ⇒ <code>number</code>
 
 <a name="new_Actor_new"></a>
 
@@ -2980,6 +3098,31 @@ Digest of a sidechain document <code>{ version, clock, content }</code>.
 | --- | --- | --- |
 | clock | <code>Number</code> | Sidechain clock covered by the digest. |
 | content | <code>Object</code> | Document content. |
+
+<a name="Actor.assertContractClock"></a>
+
+### Actor.assertContractClock([opts])
+The contract clock counts Machine steps. That integer is the channel
+state number. Bitcoin restrictions are block heights, not step counts.
+
+**Kind**: static method of [<code>Actor</code>](#Actor)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| [opts] | <code>Object</code> |  |
+| opts.machineClock | <code>number</code> | steps the Machine has taken |
+| opts.channelNumber | <code>number</code> | channel state number for that step |
+
+<a name="Actor.assertBitcoinHeightLock"></a>
+
+### Actor.assertBitcoinHeightLock(height) ⇒ <code>number</code>
+A Bitcoin lock is a block height. Unix-time locktimes are not a contract step.
+
+**Kind**: static method of [<code>Actor</code>](#Actor)  
+
+| Param | Type |
+| --- | --- |
+| height | <code>\*</code> | 
 
 <a name="Actor"></a>
 
@@ -3009,6 +3152,8 @@ Digest of a sidechain document <code>{ version, clock, content }</code>.
         * [.fromAny(input)](#Actor.fromAny) ⇒ [<code>Actor</code>](#Actor)
         * [.randomBytes([count])](#Actor.randomBytes) ⇒ <code>Buffer</code>
         * [.contentDigest(clock, content)](#Actor.contentDigest) ⇒ <code>String</code>
+        * [.assertContractClock([opts])](#Actor.assertContractClock)
+        * [.assertBitcoinHeightLock(height)](#Actor.assertBitcoinHeightLock) ⇒ <code>number</code>
 
 <a name="new_Actor_new"></a>
 
@@ -3222,6 +3367,31 @@ Digest of a sidechain document <code>{ version, clock, content }</code>.
 | clock | <code>Number</code> | Sidechain clock covered by the digest. |
 | content | <code>Object</code> | Document content. |
 
+<a name="Actor.assertContractClock"></a>
+
+### Actor.assertContractClock([opts])
+The contract clock counts Machine steps. That integer is the channel
+state number. Bitcoin restrictions are block heights, not step counts.
+
+**Kind**: static method of [<code>Actor</code>](#Actor)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| [opts] | <code>Object</code> |  |
+| opts.machineClock | <code>number</code> | steps the Machine has taken |
+| opts.channelNumber | <code>number</code> | channel state number for that step |
+
+<a name="Actor.assertBitcoinHeightLock"></a>
+
+### Actor.assertBitcoinHeightLock(height) ⇒ <code>number</code>
+A Bitcoin lock is a block height. Unix-time locktimes are not a contract step.
+
+**Kind**: static method of [<code>Actor</code>](#Actor)  
+
+| Param | Type |
+| --- | --- |
+| height | <code>\*</code> | 
+
 <a name="Beacon"></a>
 
 ## Beacon
@@ -3241,6 +3411,14 @@ Digest of a sidechain document <code>{ version, clock, content }</code>.
         * [.start()](#Beacon+start) ⇒ [<code>Promise.&lt;Beacon&gt;</code>](#Beacon)
         * [.stop()](#Beacon+stop) ⇒ [<code>Promise.&lt;Beacon&gt;</code>](#Beacon)
     * _static_
+        * [.canonicalEpochForFederation(epochPayload)](#Beacon.canonicalEpochForFederation) ⇒ <code>object</code>
+        * [.signingStringForBeaconEpoch(epochPayload)](#Beacon.signingStringForBeaconEpoch) ⇒ <code>string</code>
+        * [.epochCommitmentDigestHex(epochPayload)](#Beacon.epochCommitmentDigestHex) ⇒ <code>string</code>
+        * [.verifyFederationWitnessOnMessage(messageBuffer, witness, validatorPubkeys, [threshold], [scheme], [tag])](#Beacon.verifyFederationWitnessOnMessage) ⇒ <code>boolean</code>
+        * [.persistPendingDoc(fs, doc)](#Beacon.persistPendingDoc) ⇒ <code>Promise.&lt;void&gt;</code>
+        * [.roundMeetsThreshold(round)](#Beacon.roundMeetsThreshold) ⇒ <code>boolean</code>
+        * [.createRound(epochPayload, [policy], [initialWitness])](#Beacon.createRound) ⇒ <code>object</code>
+        * [.addSignature(round, pubkey, signatureHex)](#Beacon.addSignature) ⇒ <code>Object</code>
         * [.FederationRoundAdoption](#Beacon.FederationRoundAdoption) : <code>Object</code>
         * [.FederationRoundSignature](#Beacon.FederationRoundSignature) : <code>Object</code>
 
@@ -3364,6 +3542,108 @@ Idempotent while running.
 Stop mining and block following, drain queued blocks, and persist the epoch chain.
 
 **Kind**: instance method of [<code>Beacon</code>](#Beacon)  
+<a name="Beacon.canonicalEpochForFederation"></a>
+
+### Beacon.canonicalEpochForFederation(epochPayload) ⇒ <code>object</code>
+Deterministic epoch fields every federation validator can recompute from
+local L1 tip + gossiped contract / sidechain digests.
+Omits node-local wallet balance and wall-clock timestamps so independent
+observers seal the same commitment.
+
+**Kind**: static method of [<code>Beacon</code>](#Beacon)  
+
+| Param | Type |
+| --- | --- |
+| epochPayload | <code>object</code> | 
+
+<a name="Beacon.signingStringForBeaconEpoch"></a>
+
+### Beacon.signingStringForBeaconEpoch(epochPayload) ⇒ <code>string</code>
+UTF-8 string that federation members sign for a beacon epoch.
+
+**Kind**: static method of [<code>Beacon</code>](#Beacon)  
+
+| Param | Type |
+| --- | --- |
+| epochPayload | <code>object</code> | 
+
+<a name="Beacon.epochCommitmentDigestHex"></a>
+
+### Beacon.epochCommitmentDigestHex(epochPayload) ⇒ <code>string</code>
+SHA-256 hex digest of [signingStringForBeaconEpoch](#Beacon.signingStringForBeaconEpoch).
+
+**Kind**: static method of [<code>Beacon</code>](#Beacon)  
+
+| Param | Type |
+| --- | --- |
+| epochPayload | <code>object</code> | 
+
+<a name="Beacon.verifyFederationWitnessOnMessage"></a>
+
+### Beacon.verifyFederationWitnessOnMessage(messageBuffer, witness, validatorPubkeys, [threshold], [scheme], [tag]) ⇒ <code>boolean</code>
+Verify a threshold witness over the same message buffer used when signing.
+Missing `witness.scheme` is BIP340 Schnorr. `scheme: 'bls'` checks BLS12-381 bundles.
+
+**Kind**: static method of [<code>Beacon</code>](#Beacon)  
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| messageBuffer | <code>Buffer</code> |  |  |
+| witness | <code>object</code> |  |  |
+| validatorPubkeys | <code>Array.&lt;string&gt;</code> |  |  |
+| [threshold] | <code>number</code> | <code>1</code> |  |
+| [scheme] | <code>string</code> |  | overrides `witness.scheme` when set |
+| [tag] | <code>string</code> |  | Schnorr tag the witness signed under |
+
+<a name="Beacon.persistPendingDoc"></a>
+
+### Beacon.persistPendingDoc(fs, doc) ⇒ <code>Promise.&lt;void&gt;</code>
+Persist pending rounds; no-op without a Filesystem.
+
+**Kind**: static method of [<code>Beacon</code>](#Beacon)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| fs | <code>Object</code> | Fabric Filesystem |
+| doc | <code>Object</code> | `{ rounds }` keyed by commitment digest |
+
+<a name="Beacon.roundMeetsThreshold"></a>
+
+### Beacon.roundMeetsThreshold(round) ⇒ <code>boolean</code>
+Whether the round's witness meets its threshold.
+
+**Kind**: static method of [<code>Beacon</code>](#Beacon)  
+
+| Param | Type |
+| --- | --- |
+| round | <code>object</code> | 
+
+<a name="Beacon.createRound"></a>
+
+### Beacon.createRound(epochPayload, [policy], [initialWitness]) ⇒ <code>object</code>
+Open a pending federation signing round for one epoch.
+
+**Kind**: static method of [<code>Beacon</code>](#Beacon)  
+
+| Param | Type |
+| --- | --- |
+| epochPayload | <code>object</code> | 
+| [policy] | <code>Object</code> | 
+| [initialWitness] | <code>Object</code> \| <code>null</code> | 
+
+<a name="Beacon.addSignature"></a>
+
+### Beacon.addSignature(round, pubkey, signatureHex) ⇒ <code>Object</code>
+Add / replace one validator signature; verify before accepting.
+
+**Kind**: static method of [<code>Beacon</code>](#Beacon)  
+
+| Param | Type |
+| --- | --- |
+| round | <code>object</code> | 
+| pubkey | <code>string</code> | 
+| signatureHex | <code>string</code> \| <code>object</code> | 
+
 <a name="Beacon.FederationRoundAdoption"></a>
 
 ### Beacon.FederationRoundAdoption : <code>Object</code>
@@ -5187,9 +5467,10 @@ given (must pay the channel address), else the single output that does.
 <a name="Channel.buildFunding"></a>
 
 ### Channel.buildFunding(opts) ⇒ <code>object</code>
-P2TR funding output: `cooperative` 2-of-2 leaf (every commitment and the
-cooperative close spend through it) plus a `refund` leaf for the funder
-after `expireAfter` (block height) so funds never strand.
+P2TR funding output. The key path is the MuSig2 aggregate of the two
+channel keys, so one signature is indistinguishable from two. The
+`cooperative` 2-of-2 leaf and the funder's `refund` leaf stay for the
+script-path spends commitments already use. `expireAfter` is a block height.
 
 **Kind**: static method of [<code>Channel</code>](#Channel)  
 **Returns**: <code>object</code> - `ChannelFunding` record (`_leaves` carries scripts; drop before gossip)  
@@ -5948,9 +6229,10 @@ given (must pay the channel address), else the single output that does.
 <a name="Channel.buildFunding"></a>
 
 ### Channel.buildFunding(opts) ⇒ <code>object</code>
-P2TR funding output: `cooperative` 2-of-2 leaf (every commitment and the
-cooperative close spend through it) plus a `refund` leaf for the funder
-after `expireAfter` (block height) so funds never strand.
+P2TR funding output. The key path is the MuSig2 aggregate of the two
+channel keys, so one signature is indistinguishable from two. The
+`cooperative` 2-of-2 leaf and the funder's `refund` leaf stay for the
+script-path spends commitments already use. `expireAfter` is a block height.
 
 **Kind**: static method of [<code>Channel</code>](#Channel)  
 **Returns**: <code>object</code> - `ChannelFunding` record (`_leaves` carries scripts; drop before gossip)  
@@ -7091,6 +7373,12 @@ up to `creditLimitSats` outstanding per channel ([extendCredit](#ChannelBook+ext
 the buyer pays with a balance transfer ([transfer](#ChannelBook+transfer)) whose
 `ref` names the credit. No HTLC, so no HTLC minimum.
 
+**One channel per peer.** A remote pubkey maps to one channel id. A second
+id is refused. Coins move between that channel and Bitcoin with
+[swapIn](#ChannelBook+swapIn) and [swapOut](#ChannelBook+swapOut): one on-chain
+HTLC and one channel HTLC share a fresh preimage. The preimage is not a
+document content key.
+
 Events: `htlcCommitted` (a received HTLC is irrevocably committed),
 `htlcFulfilled` (a counterparty revealed a preimage to us), `htlcSettled`
 (any HTLC left the channel; `outcome` is `fulfilled` or `failed`),
@@ -7121,6 +7409,8 @@ blobHashHex, amountSats, direction, preimageHex?, outcome?, reason? }`.
     * [.extendCredit(opts)](#ChannelBook+extendCredit) ⇒ <code>Object</code>
     * [.listCredits([channelId])](#ChannelBook+listCredits) ⇒ <code>Array.&lt;object&gt;</code>
     * [.transfer(counterparty, amountSats, [ref], [pubkeyHex])](#ChannelBook+transfer) ⇒ <code>object</code>
+    * [.swapIn(opts)](#ChannelBook+swapIn) ⇒ <code>Object</code>
+    * [.swapOut(opts)](#ChannelBook+swapOut) ⇒ <code>Object</code>
     * [.forward(upstream, upstreamHtlcId, downstream, [policy])](#ChannelBook+forward) ⇒ <code>object</code>
     * [.tick()](#ChannelBook+tick) ⇒ <code>Object</code>
     * [.reestablish([channelId])](#ChannelBook+reestablish) ⇒ <code>Array.&lt;object&gt;</code>
@@ -7210,8 +7500,9 @@ on this book has learned are a fallback.
 ### channelBook.add(session, [aliases]) ⇒ [<code>ChannelSession</code>](#ChannelSession)
 Register a session under a channel id plus any peer aliases (Fabric id,
 `pubkey@host:port`, connection name) used by offers. Refuses to replace
-a different session already registered under that channel id, and a new
-channel when the book is full (a session holds funds: never evicted).
+a different session already registered under that channel id, a second
+channel for a remote pubkey that already has one, and a new channel when
+the book is full (a session holds funds: never evicted).
 
 **Kind**: instance method of [<code>ChannelBook</code>](#ChannelBook)  
 
@@ -7338,6 +7629,46 @@ Buyer side: pay a counterparty `amountSats` from our channel balance
 | amountSats | <code>number</code> |  |  |
 | [ref] | <code>string</code> | <code>null</code> | the credit being paid |
 | [pubkeyHex] | <code>string</code> \| <code>null</code> | <code>null</code> |  |
+
+<a name="ChannelBook+swapIn"></a>
+
+### channelBook.swapIn(opts) ⇒ <code>Object</code>
+Swap on-chain coins into the counterparty's channel balance. This node
+offers the channel HTLC and can claim the on-chain output once the
+counterparty fulfills it. The counterparty holds the preimage and funds
+the on-chain HTLC (they are the refund key). Does not broadcast.
+
+**Kind**: instance method of [<code>ChannelBook</code>](#ChannelBook)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> |  |
+| opts.counterparty | <code>string</code> | compressed pubkey |
+| opts.amountSats | <code>number</code> |  |
+| opts.paymentHashHex | <code>string</code> | SHA256 of the counterparty's preimage |
+| opts.channelExpireAfter | <code>number</code> |  |
+| opts.refundLockHeight | <code>number</code> |  |
+| [opts.contractClock] | <code>number</code> | Machine step this channel state must equal |
+
+<a name="ChannelBook+swapOut"></a>
+
+### channelBook.swapOut(opts) ⇒ <code>Object</code>
+Swap this node's channel balance out to an on-chain output. This node
+offers the channel HTLC, holds the preimage, and claims the on-chain
+HTLC the counterparty funds. `preimageHex` stays off the published body.
+Does not broadcast.
+
+**Kind**: instance method of [<code>ChannelBook</code>](#ChannelBook)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> |  |
+| opts.counterparty | <code>string</code> | compressed pubkey |
+| opts.amountSats | <code>number</code> |  |
+| opts.channelExpireAfter | <code>number</code> |  |
+| opts.refundLockHeight | <code>number</code> |  |
+| [opts.preimage] | <code>Buffer</code> \| <code>string</code> | 32 bytes; fresh when omitted |
+| [opts.contractClock] | <code>number</code> | Machine step this channel state must equal |
 
 <a name="ChannelBook+forward"></a>
 
@@ -7463,6 +7794,8 @@ Raw transactions for the watchdog actions `onBlock` returned.
     * [.extendCredit(opts)](#ChannelBook+extendCredit) ⇒ <code>Object</code>
     * [.listCredits([channelId])](#ChannelBook+listCredits) ⇒ <code>Array.&lt;object&gt;</code>
     * [.transfer(counterparty, amountSats, [ref], [pubkeyHex])](#ChannelBook+transfer) ⇒ <code>object</code>
+    * [.swapIn(opts)](#ChannelBook+swapIn) ⇒ <code>Object</code>
+    * [.swapOut(opts)](#ChannelBook+swapOut) ⇒ <code>Object</code>
     * [.forward(upstream, upstreamHtlcId, downstream, [policy])](#ChannelBook+forward) ⇒ <code>object</code>
     * [.tick()](#ChannelBook+tick) ⇒ <code>Object</code>
     * [.reestablish([channelId])](#ChannelBook+reestablish) ⇒ <code>Array.&lt;object&gt;</code>
@@ -7552,8 +7885,9 @@ on this book has learned are a fallback.
 ### channelBook.add(session, [aliases]) ⇒ [<code>ChannelSession</code>](#ChannelSession)
 Register a session under a channel id plus any peer aliases (Fabric id,
 `pubkey@host:port`, connection name) used by offers. Refuses to replace
-a different session already registered under that channel id, and a new
-channel when the book is full (a session holds funds: never evicted).
+a different session already registered under that channel id, a second
+channel for a remote pubkey that already has one, and a new channel when
+the book is full (a session holds funds: never evicted).
 
 **Kind**: instance method of [<code>ChannelBook</code>](#ChannelBook)  
 
@@ -7680,6 +8014,46 @@ Buyer side: pay a counterparty `amountSats` from our channel balance
 | amountSats | <code>number</code> |  |  |
 | [ref] | <code>string</code> | <code>null</code> | the credit being paid |
 | [pubkeyHex] | <code>string</code> \| <code>null</code> | <code>null</code> |  |
+
+<a name="ChannelBook+swapIn"></a>
+
+### channelBook.swapIn(opts) ⇒ <code>Object</code>
+Swap on-chain coins into the counterparty's channel balance. This node
+offers the channel HTLC and can claim the on-chain output once the
+counterparty fulfills it. The counterparty holds the preimage and funds
+the on-chain HTLC (they are the refund key). Does not broadcast.
+
+**Kind**: instance method of [<code>ChannelBook</code>](#ChannelBook)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> |  |
+| opts.counterparty | <code>string</code> | compressed pubkey |
+| opts.amountSats | <code>number</code> |  |
+| opts.paymentHashHex | <code>string</code> | SHA256 of the counterparty's preimage |
+| opts.channelExpireAfter | <code>number</code> |  |
+| opts.refundLockHeight | <code>number</code> |  |
+| [opts.contractClock] | <code>number</code> | Machine step this channel state must equal |
+
+<a name="ChannelBook+swapOut"></a>
+
+### channelBook.swapOut(opts) ⇒ <code>Object</code>
+Swap this node's channel balance out to an on-chain output. This node
+offers the channel HTLC, holds the preimage, and claims the on-chain
+HTLC the counterparty funds. `preimageHex` stays off the published body.
+Does not broadcast.
+
+**Kind**: instance method of [<code>ChannelBook</code>](#ChannelBook)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> |  |
+| opts.counterparty | <code>string</code> | compressed pubkey |
+| opts.amountSats | <code>number</code> |  |
+| opts.channelExpireAfter | <code>number</code> |  |
+| opts.refundLockHeight | <code>number</code> |  |
+| [opts.preimage] | <code>Buffer</code> \| <code>string</code> | 32 bytes; fresh when omitted |
+| [opts.contractClock] | <code>number</code> | Machine step this channel state must equal |
 
 <a name="ChannelBook+forward"></a>
 
@@ -10130,6 +10504,52 @@ and hold a relay queue of opaque bytes.
 | --- | --- |
 | [state] | <code>Object</code> | 
 
+<a name="Directory"></a>
+
+## Directory
+A market-tree directory. Constructing checks the root against the children.
+
+**Kind**: global class  
+
+* [Directory](#Directory)
+    * [new Directory([record])](#new_Directory_new)
+    * [.commit([opts])](#Directory.commit) ⇒ <code>object</code>
+    * [.verify(record)](#Directory.verify) ⇒ <code>object</code>
+
+<a name="new_Directory_new"></a>
+
+### new Directory([record])
+
+| Param | Type |
+| --- | --- |
+| [record] | <code>object</code> | 
+
+<a name="Directory.commit"></a>
+
+### Directory.commit([opts]) ⇒ <code>object</code>
+Commit children into a directory root.
+An empty directory has one well-known leaf so the tree still binds a count.
+
+**Kind**: static method of [<code>Directory</code>](#Directory)  
+
+| Param | Type |
+| --- | --- |
+| [opts] | <code>object</code> | 
+| opts.name | <code>string</code> | 
+| [opts.children] | <code>Array.&lt;object&gt;</code> | 
+
+<a name="Directory.verify"></a>
+
+### Directory.verify(record) ⇒ <code>object</code>
+Recompute the root. Throws when the record does not match its children.
+
+**Kind**: static method of [<code>Directory</code>](#Directory)  
+**Returns**: <code>object</code> - canonical record  
+
+| Param | Type |
+| --- | --- |
+| record | <code>object</code> | 
+
 <a name="Disk"></a>
 
 ## Disk
@@ -10743,6 +11163,7 @@ Per-blob payment commitment (distinct from whole-doc purchaseContentHashHex).
         * [.recordDelivery(sellerId, outcome)](#DocumentBook+recordDelivery)
         * [.recordRefund(sellerId)](#DocumentBook+recordRefund)
         * [.recordPenalty(sellerId, [proof])](#DocumentBook+recordPenalty)
+        * [.gossipPenalty(body, [ctx], penaltyTxHex)](#DocumentBook+gossipPenalty) ⇒ <code>Object</code>
         * [.ingestFraudProof(body, [ctx])](#DocumentBook+ingestFraudProof) ⇒ <code>Object</code>
         * [.keyPenalties(pubkey)](#DocumentBook+keyPenalties) ⇒ <code>number</code>
         * [.scoreFor(sellerId)](#DocumentBook+scoreFor) ⇒ <code>number</code>
@@ -10864,6 +11285,23 @@ Record a verified fraud proof against this provider.
 | sellerId | <code>string</code> |  |
 | [proof] | <code>Object</code> | `{ kind }` from `types/witness` FraudProof |
 
+<a name="DocumentBook+gossipPenalty"></a>
+
+### documentBook.gossipPenalty(body, [ctx], penaltyTxHex) ⇒ <code>Object</code>
+Verify a `FraudProof` body (`types/witness`) and penalize the offender
+locally, then returns a gossip body any peer may broadcast. The body names
+the offender and carries the signed penalty transaction. It does not carry
+the proof's artifacts, so a content key in the evidence stays out of the
+flood. The first confirmed broadcast of `penaltyTxHex` spends the output.
+
+**Kind**: instance method of [<code>DocumentBook</code>](#DocumentBook)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| body | <code>Object</code> | `CONTRACT_MESSAGE` body |
+| [ctx] | <code>Object</code> | chain view / epoch for the proof kind |
+| penaltyTxHex | <code>string</code> | signed penalty transaction |
+
 <a name="DocumentBook+ingestFraudProof"></a>
 
 ### documentBook.ingestFraudProof(body, [ctx]) ⇒ <code>Object</code>
@@ -10873,8 +11311,8 @@ seller whose offers carry that key as their verified AMP signer
 (`ampSignerPubkey`, from `signerPubkeyHex` at ingest) scores with it, now
 and on later ingests. Self-asserted `sellerPubkey` / `sellerId` never
 route a penalty. Each evidence id counts once; verdicts that name no
-offender (`reputational: false`) penalize nobody. Reputation stays local
-(decision 4).
+offender (`reputational: false`) penalize nobody. Gossip of a proven
+penalty is [gossipPenalty](#DocumentBook+gossipPenalty).
 
 **Kind**: instance method of [<code>DocumentBook</code>](#DocumentBook)  
 
@@ -11140,7 +11578,8 @@ is signed by a fresh key, so bids do not link to the buyer's Peer identity.
 | [opts.blobHashHex] | <code>string</code> |  | only a chunk with this leaf hash |
 | [opts.ttlSeconds] | <code>number</code> | <code>600</code> | at most `DOCUMENT_BID_MAX_TTL_SECONDS` |
 | [opts.now] | <code>number</code> |  | unix seconds |
-| [opts.key] | [<code>Key</code>](#Key) |  | signer |
+| [opts.key] | [<code>Key</code>](#Key) |  | signer. Also the recipient when `recipientPubkey` is omitted, so only the signer can read the selectors. |
+| [opts.recipientPubkey] | <code>string</code> |  | compressed or x-only pubkey the selectors are sealed to |
 
 <a name="DocumentBook.readBid"></a>
 
@@ -11155,6 +11594,7 @@ Read and check a bid. Pure apart from the clock.
 | [opts] | <code>Object</code> |  |  |
 | [opts.now] | <code>number</code> |  | unix seconds |
 | [opts.verify] | <code>boolean</code> | <code>true</code> | check the author signature (Peer already has) |
+| [opts.key] | [<code>Key</code>](#Key) \| <code>Buffer</code> \| <code>string</code> |  | open the sealed selectors when this key is a party |
 
 <a name="DocumentBook.createAsk"></a>
 
@@ -11191,6 +11631,7 @@ the bid, and expiring no later than it.
 | [opts.bid] | <code>object</code> |  | from [readBid](#DocumentBook.readBid) |
 | [opts.now] | <code>number</code> |  | unix seconds |
 | [opts.verify] | <code>boolean</code> | <code>true</code> | check the author signature (Peer already has) |
+| [opts.key] | [<code>Key</code>](#Key) \| <code>Buffer</code> \| <code>string</code> |  | open the sealed selectors when this key is a party |
 
 <a name="DocumentBlobTransferBook"></a>
 
@@ -12167,7 +12608,7 @@ EventEmitter-only instruction handle; use [State](#State) / [Machine](#Machine) 
 
 ### ~~Fabric.DistributedExecution ⇒ <code>object</code>~~
 ***Not a Fabric type. Use [Machine](#Machine), [Program](#Program),
-`functions/beaconFederationSigning`, and `functions/fabricCanonicalJson`.***
+`Beacon` epoch signing, and `functions/fabricCanonicalJson`.***
 
 **Kind**: static property of [<code>Fabric</code>](#Fabric)  
 <a name="Fabric"></a>
@@ -12691,7 +13132,7 @@ EventEmitter-only instruction handle; use [State](#State) / [Machine](#Machine) 
 
 ### ~~Fabric.DistributedExecution ⇒ <code>object</code>~~
 ***Not a Fabric type. Use [Machine](#Machine), [Program](#Program),
-`functions/beaconFederationSigning`, and `functions/fabricCanonicalJson`.***
+`Beacon` epoch signing, and `functions/fabricCanonicalJson`.***
 
 **Kind**: static property of [<code>Fabric</code>](#Fabric)  
 <a name="Federation"></a>
@@ -17416,6 +17857,7 @@ see [Message](#Message) wire vs friendly names and <code>constants</code> opcode
     * [._announceLocalDocumentsToPeer(peerAddress)](#Peer+_announceLocalDocumentsToPeer)
     * [.retainLocalDocument(id, bytes)](#Peer+retainLocalDocument) ⇒ <code>boolean</code>
     * [._publishDocument(documentId, [content], [rateSats])](#Peer+_publishDocument)
+    * [.publishLibrary(library)](#Peer+publishLibrary) ⇒ <code>Object</code>
     * [.bidForDocumentChunk(opts)](#Peer+bidForDocumentChunk) ⇒ <code>object</code>
     * [.askDocumentBid(bidId, [opts])](#Peer+askDocumentBid) ⇒ <code>Object</code>
     * [._handleDocumentRequestWire(message, origin, socket, [options])](#Peer+_handleDocumentRequestWire)
@@ -18369,7 +18811,7 @@ returned preimage until the HTLC settles or fails.
 
 ### peer.quoteSealedBlob(opts) ⇒ <code>Object</code>
 Seller: issue a per-buyer quote for one blob (see
-`functions/documentSealedExchange.js` `createBlobQuote`). The buyer funds
+`Document.createBlobQuote`). The buyer funds
 an HTLC to `quote.paymentHashHex`; fulfilling it reveals `s`, which
 unwraps `K_i` only for the holder of `quote.wrappedKeyHex`. Quotes live
 in a bounded private map until `expiresAt`.
@@ -18785,6 +19227,20 @@ Store a document locally and gossip to peers.
 | documentId | <code>String</code> |  | Catalog key (e.g. CLI document name). |
 | [content] | <code>String</code> | <code>&#x27;&#x27;</code> | UTF-8 body stored under [Peer#state](Peer#state).documents. |
 | [rateSats] | <code>Number</code> | <code>0</code> | Ask price in satoshis (gossip only; not part of canonical hash). |
+
+<a name="Peer+publishLibrary"></a>
+
+### peer.publishLibrary(library) ⇒ <code>Object</code>
+Publish a Directory library. Directory records are the market tree (JSON
+buyers fetch and check). File chunks stay on disk and are sold by their
+document root; the price is sats per chunk, paid over Bitcoin, and is not
+the BitTorrent infohash the bytes may have arrived with.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| library | <code>object</code> | from [module:functions/documentLibrary.indexPath](module:functions/documentLibrary.indexPath) |
 
 <a name="Peer+bidForDocumentChunk"></a>
 
@@ -19522,6 +19978,7 @@ Parse an Object into a corresponding Fabric state.
     * [._announceLocalDocumentsToPeer(peerAddress)](#Peer+_announceLocalDocumentsToPeer)
     * [.retainLocalDocument(id, bytes)](#Peer+retainLocalDocument) ⇒ <code>boolean</code>
     * [._publishDocument(documentId, [content], [rateSats])](#Peer+_publishDocument)
+    * [.publishLibrary(library)](#Peer+publishLibrary) ⇒ <code>Object</code>
     * [.bidForDocumentChunk(opts)](#Peer+bidForDocumentChunk) ⇒ <code>object</code>
     * [.askDocumentBid(bidId, [opts])](#Peer+askDocumentBid) ⇒ <code>Object</code>
     * [._handleDocumentRequestWire(message, origin, socket, [options])](#Peer+_handleDocumentRequestWire)
@@ -20475,7 +20932,7 @@ returned preimage until the HTLC settles or fails.
 
 ### peer.quoteSealedBlob(opts) ⇒ <code>Object</code>
 Seller: issue a per-buyer quote for one blob (see
-`functions/documentSealedExchange.js` `createBlobQuote`). The buyer funds
+`Document.createBlobQuote`). The buyer funds
 an HTLC to `quote.paymentHashHex`; fulfilling it reveals `s`, which
 unwraps `K_i` only for the holder of `quote.wrappedKeyHex`. Quotes live
 in a bounded private map until `expiresAt`.
@@ -20891,6 +21348,20 @@ Store a document locally and gossip to peers.
 | documentId | <code>String</code> |  | Catalog key (e.g. CLI document name). |
 | [content] | <code>String</code> | <code>&#x27;&#x27;</code> | UTF-8 body stored under [Peer#state](Peer#state).documents. |
 | [rateSats] | <code>Number</code> | <code>0</code> | Ask price in satoshis (gossip only; not part of canonical hash). |
+
+<a name="Peer+publishLibrary"></a>
+
+### peer.publishLibrary(library) ⇒ <code>Object</code>
+Publish a Directory library. Directory records are the market tree (JSON
+buyers fetch and check). File chunks stay on disk and are sold by their
+document root; the price is sats per chunk, paid over Bitcoin, and is not
+the BitTorrent infohash the bytes may have arrived with.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| library | <code>object</code> | from [module:functions/documentLibrary.indexPath](module:functions/documentLibrary.indexPath) |
 
 <a name="Peer+bidForDocumentChunk"></a>
 
@@ -29495,6 +29966,12 @@ Settings object for a [Store](#Store) with [Codec](Codec) at-rest encryption
 | --- | --- | --- |
 | [settings] | <code>Object</code> | <code>{}</code> | 
 
+<a name="DISCOVERY_PREFIX"></a>
+
+## DISCOVERY\_PREFIX
+Prefix on a bid or ask `document` string whose selectors are sealed.
+
+**Kind**: global constant  
 <a name="Hash256"></a>
 
 ## Hash256
@@ -30864,6 +31341,425 @@ Prefer [messageHashHex](messageHashHex) on a parsed Message for queue identity.
 | Param | Type |
 | --- | --- |
 | buffer | <code>Buffer</code> | 
+
+<a name="convergentKey"></a>
+
+## convergentKey(plaintext, [secret]) ⇒ <code>Buffer</code>
+Content-derived key for one chunk. A leading mode byte keeps the public
+and secret-scoped namespaces disjoint.
+
+**Kind**: global function  
+**Returns**: <code>Buffer</code> - 32-byte key  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| plaintext | <code>Buffer</code> \| <code>string</code> |  |
+| [secret] | <code>Buffer</code> \| <code>string</code> | convergence secret (community scope) |
+
+<a name="convergentIv"></a>
+
+## convergentIv(key32) ⇒ <code>Buffer</code>
+IV for a convergent key (a key is only ever used for one plaintext).
+
+**Kind**: global function  
+**Returns**: <code>Buffer</code> - 12-byte IV  
+
+| Param | Type |
+| --- | --- |
+| key32 | <code>Buffer</code> \| <code>string</code> | 
+
+<a name="isConvergentKey"></a>
+
+## isConvergentKey(plaintext, keyHex, [opts]) ⇒ <code>boolean</code>
+True when `keyHex` (and `iv`, when given) are the convergent derivation of
+`plaintext` — the chunk is the canonical one for its content.
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| plaintext | <code>Buffer</code> |  |
+| keyHex | <code>Buffer</code> \| <code>string</code> |  |
+| [opts] | <code>Object</code> |  |
+| [opts.iv] | <code>Buffer</code> \| <code>string</code> | base64 or Buffer |
+| [opts.secret] | <code>Buffer</code> \| <code>string</code> |  |
+
+<a name="sealPlaintext"></a>
+
+## sealPlaintext(plaintext, [opts]) ⇒ <code>Object</code>
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| plaintext | <code>Buffer</code> |  |
+| [opts] | <code>Object</code> |  |
+| [opts.convergent] | <code>boolean</code> | derive key and IV from the content |
+| [opts.secret] | <code>Buffer</code> \| <code>string</code> | convergence secret (with `convergent`) |
+
+<a name="openCiphertext"></a>
+
+## openCiphertext(ciphertextWithTag, key32, iv) ⇒ <code>Buffer</code>
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| ciphertextWithTag | <code>Buffer</code> |  |
+| key32 | <code>Buffer</code> |  |
+| iv | <code>Buffer</code> \| <code>string</code> | 12-byte Buffer or base64 string |
+
+<a name="paymentHashHexFromKey"></a>
+
+## paymentHashHexFromKey(key32) ⇒ <code>string</code>
+**Kind**: global function  
+**Returns**: <code>string</code> - lowercase hex SHA-256(K)  
+
+| Param | Type |
+| --- | --- |
+| key32 | <code>Buffer</code> \| <code>string</code> | 
+
+<a name="isSealedDocument"></a>
+
+## isSealedDocument(doc) ⇒ <code>boolean</code>
+**Kind**: global function  
+
+| Param | Type |
+| --- | --- |
+| doc | <code>object</code> \| <code>null</code> \| <code>undefined</code> | 
+
+<a name="contentKeyStorePath"></a>
+
+## contentKeyStorePath(documentId) ⇒ <code>string</code>
+Hub filesystem path for the content key (never published).
+
+**Kind**: global function  
+
+| Param | Type |
+| --- | --- |
+| documentId | <code>string</code> | 
+
+<a name="readContentKey"></a>
+
+## readContentKey(fs, documentId) ⇒ <code>Buffer</code> \| <code>null</code>
+**Kind**: global function  
+
+| Param | Type |
+| --- | --- |
+| fs | <code>Object</code> | 
+| documentId | <code>string</code> | 
+
+<a name="writeContentKey"></a>
+
+## writeContentKey(fs, documentId, key32) ⇒ <code>Promise.&lt;void&gt;</code>
+**Kind**: global function  
+
+| Param | Type |
+| --- | --- |
+| fs | <code>Object</code> | 
+| documentId | <code>string</code> | 
+| key32 | <code>Buffer</code> | 
+
+<a name="prepareSealedSale"></a>
+
+## prepareSealedSale(plaintext) ⇒ <code>Object</code>
+**Kind**: global function  
+
+| Param | Type |
+| --- | --- |
+| plaintext | <code>Buffer</code> \| <code>string</code> | 
+
+<a name="advertiseSealedDocument"></a>
+
+## advertiseSealedDocument(sale, [opts])
+Inventory + blob advertisement over **ciphertext** with HTLC hash = SHA256(K).
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| sale | <code>object</code> | from [prepareSealedSale](#prepareSealedSale) |
+| [opts] | <code>object</code> |  |
+
+<a name="wrapBlobKey"></a>
+
+## wrapBlobKey(opts) ⇒ <code>string</code>
+Wrap `K_i` under a per-buyer secret `s` (see the file overview).
+
+**Kind**: global function  
+**Returns**: <code>string</code> - wrapped key (64 hex)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> |  |
+| opts.keyHex | <code>string</code> | `K_i` |
+| opts.secretHex | <code>string</code> | `s` (the HTLC preimage) |
+| opts.documentId | <code>string</code> |  |
+| [opts.merkleRootHex] | <code>string</code> |  |
+| opts.blobIndex | <code>number</code> |  |
+
+<a name="unwrapBlobKey"></a>
+
+## unwrapBlobKey(opts) ⇒ <code>Object</code>
+Recover `K_i` from a wrapped key once `s` is known.
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> | `{ wrappedKeyHex, secretHex, documentId, merkleRootHex?, blobIndex, keyHashHex? }` |
+
+<a name="sealDiscovery"></a>
+
+## sealDiscovery(opts) ⇒ <code>Object</code>
+Seal a bid or ask's document selectors to one recipient. The token carries
+both compressed pubkeys and the ciphertext. The document id, tree, and leaf
+are only inside the ciphertext.
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> |  |
+| opts.senderPrivateKey | <code>string</code> \| <code>Buffer</code> |  |
+| opts.recipientPubkey | <code>string</code> | compressed secp256k1 |
+| opts.documentId | <code>string</code> |  |
+| [opts.merkleRootHex] | <code>string</code> \| <code>null</code> |  |
+| [opts.blobHashHex] | <code>string</code> \| <code>null</code> |  |
+| opts.blobIndex | <code>number</code> |  |
+
+<a name="openDiscovery"></a>
+
+## openDiscovery(opts) ⇒ <code>Object</code>
+Open a discovery seal. Either party can open: the private key is matched
+to the sender or recipient pubkey embedded in the token.
+
+**Kind**: global function  
+
+| Param | Type |
+| --- | --- |
+| opts | <code>Object</code> | 
+| opts.token | <code>string</code> | 
+| opts.privateKey | <code>string</code> \| <code>Buffer</code> | 
+
+<a name="sealKeyForBuyer"></a>
+
+## sealKeyForBuyer(opts) ⇒ <code>Object</code>
+Seal `K` to one buyer. The cleartext package carries the seller pubkey, the
+IV, the ciphertext, and the opaque ref used as AES-GCM additional data.
+The document id and `K` are only inside the ciphertext.
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> |  |
+| opts.keyHex | <code>string</code> \| <code>Buffer</code> |  |
+| opts.documentId | <code>string</code> |  |
+| [opts.merkleRootHex] | <code>string</code> |  |
+| opts.blobIndex | <code>number</code> |  |
+| opts.buyerPubkey | <code>string</code> | compressed secp256k1 |
+| opts.sellerPrivateKey | <code>string</code> \| <code>Buffer</code> |  |
+| opts.ref | <code>string</code> | opaque transfer ref (additional data) |
+
+<a name="openKeyForBuyer"></a>
+
+## openKeyForBuyer(opts) ⇒ <code>Object</code>
+Open a buyer-sealed content key and check it against the chunk the buyer
+already holds. `ref` is the additional data; a different ref fails the tag.
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> |  |
+| opts.sealed | <code>Object</code> |  |
+| opts.buyerPrivateKey | <code>string</code> \| <code>Buffer</code> |  |
+| [opts.ref] | <code>string</code> | defaults to `sealed.ref` |
+| opts.ciphertext | <code>Buffer</code> \| <code>string</code> | held chunk |
+| opts.iv | <code>Buffer</code> \| <code>string</code> | chunk IV |
+| [opts.blobHashHex] | <code>string</code> | SHA-256 of the held ciphertext |
+
+<a name="privateChunkPayment"></a>
+
+## privateChunkPayment(opts) ⇒ <code>Object</code>
+One private chunk payment: an opaque channel transfer plus `K` sealed to the
+buyer. Does not build an HTLC and does not put `K` or the document id on the
+transfer. The buyer opens the package and checks the chunk before proposing
+the transfer.
+
+**Kind**: global function  
+
+| Param | Type |
+| --- | --- |
+| opts | <code>Object</code> | 
+| opts.amountSats | <code>number</code> | 
+| opts.keyHex | <code>string</code> \| <code>Buffer</code> | 
+| opts.documentId | <code>string</code> | 
+| [opts.merkleRootHex] | <code>string</code> | 
+| opts.blobIndex | <code>number</code> | 
+| opts.buyerPubkey | <code>string</code> | 
+| opts.sellerPrivateKey | <code>string</code> \| <code>Buffer</code> | 
+
+<a name="createBlobQuote"></a>
+
+## createBlobQuote(opts) ⇒ <code>Object</code>
+Seller side: a per-buyer quote for one sealed blob. Keep `secretHex`
+private (it is the HTLC preimage); send only `quote` to the buyer, over a
+signed message so a bad `wrappedKeyHex` is attributable.
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> |  |
+| opts.documentId | <code>string</code> |  |
+| [opts.merkleRootHex] | <code>string</code> |  |
+| opts.blobIndex | <code>number</code> |  |
+| [opts.blobHashHex] | <code>string</code> |  |
+| opts.keyHex | <code>string</code> | `K_i` |
+| [opts.amountSats] | <code>number</code> |  |
+| [opts.expiresAt] | <code>number</code> | epoch ms |
+| [opts.secretHex] | <code>string</code> | fixed `s` (tests); random by default |
+
+<a name="createBlobBatch"></a>
+
+## createBlobBatch(opts) ⇒ <code>Object</code>
+One L1 preimage `S` wraps every key in a consecutive blob range.
+`K_i` is recovered with [unwrapBlobKey](#unwrapBlobKey) once `S` is revealed.
+The wraps travel only on this object, which is sent to the buyer, not
+placed on a public inventory item.
+
+**Kind**: global function  
+
+| Param | Type |
+| --- | --- |
+| opts | <code>Object</code> | 
+| opts.documentId | <code>string</code> | 
+| [opts.merkleRootHex] | <code>string</code> | 
+| opts.blobs | <code>Array.&lt;{blobIndex: number, blobHashHex: string, keyHex: string}&gt;</code> | 
+| [opts.amountSats] | <code>number</code> | 
+| [opts.expiresAt] | <code>number</code> | 
+| [opts.secretHex] | <code>string</code> | 
+
+<a name="isWellFormedBlobBatch"></a>
+
+## isWellFormedBlobBatch(batch) ⇒ <code>boolean</code>
+**Kind**: global function  
+
+| Param | Type |
+| --- | --- |
+| batch | <code>Object</code> | 
+
+<a name="openBlobBatch"></a>
+
+## openBlobBatch(opts) ⇒ <code>Object</code>
+Recover one chunk key from a batch once `S` is known.
+
+**Kind**: global function  
+
+| Param | Type |
+| --- | --- |
+| opts | <code>Object</code> | 
+| opts.batch | <code>Object</code> | 
+| opts.preimageHex | <code>string</code> | 
+| opts.blobIndex | <code>number</code> | 
+
+<a name="checkBlobQuote"></a>
+
+## checkBlobQuote(opts) ⇒ <code>Object</code>
+Buyer side, after payment: recover `K_i` from a quote with the revealed
+preimage `s`. `ok: false` with `fraud: true` means `s` is the paid
+preimage but the quote's wrapped key does not open to `keyHashHex` — the
+signed quote plus `s` prove the seller cheated.
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> |  |
+| opts.quote | <code>Object</code> | from [createBlobQuote](#createBlobQuote) |
+| opts.preimageHex | <code>string</code> | `s` |
+| [opts.keyHashHex] | <code>string</code> | committed `SHA256(K_i)` (defaults to `quote.keyHashHex`) |
+
+<a name="buildKeyRevealMessage"></a>
+
+## buildKeyRevealMessage(opts) ⇒ <code>object</code>
+**Kind**: global function  
+**Returns**: <code>object</code> - GenericMessage-shaped body  
+
+| Param | Type |
+| --- | --- |
+| opts | <code>object</code> | 
+
+<a name="isWellFormedKeyReveal"></a>
+
+## isWellFormedKeyReveal(reveal) ⇒ <code>boolean</code>
+True when a DocumentContentKeyReveal object carries a 32-byte key that is the
+SHA-256 preimage of its declared `paymentHashHex`. Public inventory hashes
+alone must not occupy logical-register slots or reverse-relay paths.
+
+**Kind**: global function  
+
+| Param | Type |
+| --- | --- |
+| reveal | <code>object</code> \| <code>null</code> \| <code>undefined</code> | 
+
+<a name="openSealedDelivery"></a>
+
+## openSealedDelivery(reveal, ciphertext) ⇒ <code>Object</code>
+**Kind**: global function  
+**Returns**: <code>Object</code> - `ok`, `plaintext` when the seal opens, and `error` when it does not  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| reveal | <code>object</code> | object from DocumentContentKeyReveal |
+| ciphertext | <code>Buffer</code> \| <code>string</code> |  |
+
+<a name="requestMatchesPaymentHash"></a>
+
+## requestMatchesPaymentHash(parsed, paymentHashHex)
+True when a DocumentRequest carries the advertised payment hash (catalog match only).
+This is **not** payment proof — `paymentHashHex` is public in inventory.
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| parsed | <code>object</code> | request body |
+| paymentHashHex | <code>string</code> | seller's SHA256(K) |
+
+<a name="requestUnlocksContentKey"></a>
+
+## requestUnlocksContentKey(parsed, paymentHashHex, [opts])
+True when a DocumentRequest may unlock the AES content key.
+Requires a matching payment hash **and** verified settlement authorization
+(`opts.settlementVerified`). Echoing the public inventory hash alone must never
+reveal `K`.
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| parsed | <code>object</code> | request body |
+| paymentHashHex | <code>string</code> | seller's SHA256(K) |
+| [opts] | <code>Object</code> |  |
+| [opts.settlementVerified] | <code>boolean</code> | settlement has been verified; the public hash alone does not unlock |
+
+<a name="openWithClaimPreimage"></a>
+
+## openWithClaimPreimage(opts) ⇒ <code>Object</code>
+Apply an on-chain (or Fabric) revealed preimage to open sealed ciphertext.
+
+**Kind**: global function  
+**Returns**: <code>Object</code> - `ok`, `plaintext` and `keyHex` when the seal opens, and `error` when it does not  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>object</code> |  |
+| opts.ciphertext | <code>Buffer</code> \| <code>string</code> |  |
+| opts.preimageHex | <code>string</code> | 32-byte key as hex (HTLC claim witness) |
+| opts.paymentHashHex | <code>string</code> |  |
+| [opts.iv] | <code>string</code> |  |
+| [opts.plaintextSha256] | <code>string</code> |  |
 
 <a name="normalizeOpcodeAllowList"></a>
 

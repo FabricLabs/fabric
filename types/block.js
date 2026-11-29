@@ -19,10 +19,9 @@ const {
   jsonSafe,
   stableStringify
 } = fabricCanonicalJson;
-const {
-  signingStringForBeaconEpoch,
-  verifyFederationWitnessOnMessage
-} = require('../functions/beaconFederationSigning');
+function beaconSigning () {
+  return require('./beacon');
+}
 
 const CONSENSUS_POW = 'pow';
 const CONSENSUS_FEDERATION = 'federation';
@@ -436,10 +435,10 @@ class Block extends Actor {
       const thr = Math.max(1, Number(opts.threshold) || 1);
       if (this.blockType === 'BEACON_EPOCH' && this.data) {
         const buf = Buffer.from(
-          signingStringForBeaconEpoch(this.data),
+          beaconSigning().signingStringForBeaconEpoch(this.data),
           'utf8'
         );
-        const ok = verifyFederationWitnessOnMessage(
+        const ok = beaconSigning().verifyFederationWitnessOnMessage(
           buf,
           this.federationWitness,
           pubs,
@@ -449,7 +448,7 @@ class Block extends Actor {
         return { ok: true };
       }
       const buf = Buffer.from(this.signingString(), 'utf8');
-      const ok = verifyFederationWitnessOnMessage(
+      const ok = beaconSigning().verifyFederationWitnessOnMessage(
         buf,
         this.federationWitness,
         pubs,

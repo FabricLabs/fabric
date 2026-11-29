@@ -1660,7 +1660,7 @@ class FraudProof {
     const ivBase64 = typeof d.offer.iv === 'string' && d.offer.iv ? d.offer.iv : (typeof d.body.iv === 'string' ? d.body.iv : '');
     const iv = Buffer.from(ivBase64, 'base64');
     if (iv.length !== 12) return fail('no 12-byte IV in the signed offer or frame');
-    const { openCiphertext } = require('../functions/documentSealedExchange');
+    const { openCiphertext } = require('../types/document');
     let plaintext;
     try {
       plaintext = openCiphertext(d.bytes, Buffer.from(d.preimage, 'hex'), iv.toString('base64'));

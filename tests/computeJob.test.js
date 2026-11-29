@@ -99,6 +99,32 @@ describe('compute jobs', function () {
       workerPubkey: worker.xOnly
     });
     assert.strictEqual(job.type, 'ComputeOffer');
+    assert.strictEqual(job.priceSats, 20000);
+    assert.strictEqual(job.verifierSats, undefined);
+    assert.strictEqual(job.verifierFeeSats, undefined);
+    assert.strictEqual(job.verifierPubkey, undefined);
+    assert.throws(() => offer({
+      program,
+      input: { n: 1 },
+      priceSats: 20000,
+      bondSats: 30000,
+      challengeWindowBlocks: 12,
+      verifierSats: 1
+    }), /verifier is not paid/);
+    assert.throws(() => offer({
+      program,
+      priceSats: 1,
+      bondSats: 1,
+      challengeWindowBlocks: 1,
+      verifierFeeSats: 1
+    }), /verifier is not paid/);
+    assert.throws(() => offer({
+      program,
+      priceSats: 1,
+      bondSats: 1,
+      challengeWindowBlocks: 1,
+      verifierPubkey: worker.xOnly
+    }), /verifier is not paid/);
     const honest = rerun(program, { n: 1 });
     assert.strictEqual(honest.ok, true, honest.error);
     assert.strictEqual(honest.inputCommitment, job.inputCommitment);
@@ -122,6 +148,7 @@ describe('compute jobs', function () {
       refundAfter: 500 + job.challengeWindowBlocks,
       epoch: 1
     });
+    assert.deepStrictEqual(bounty.providerPubkeys, [worker.pub.toLowerCase()]);
     const fundedBounty = fundingFor(bounty.outputs[0].address);
     const dest = bitcoin.payments.p2wpkh({
       pubkey: Buffer.from(worker.pub, 'hex'),

@@ -10,7 +10,7 @@ const Peer = require('../types/peer');
 const Message = require('../types/message');
 const DocumentBook = require('../types/documentBook');
 const { HTLC_MINIMUM_SATS } = require('../constants');
-const { createBlobQuote } = require('../functions/documentSealedExchange');
+const { createBlobQuote } = require('../types/document');
 const bitcoin = require('bitcoinjs-lib');
 const { secp256k1, schnorr } = require('@noble/curves/secp256k1.js');
 const Bond = require('../types/bond');
@@ -42,7 +42,7 @@ function buildMarket (opts = {}) {
   let documentId = null;
 
   for (const name of ['alpha', 'beta']) {
-    const seller = new Peer({ listen: false, sealPricedDocuments: true });
+    const seller = new Peer({ listen: false, sealPricedDocuments: true, sealedBlobPaymentMode: 'static' });
     const pub = seller.publishSealedDocument(doc, { rateSats: opts.rateSats != null ? opts.rateSats : 0, documentId: documentId || undefined });
     documentId = pub.documentId;
     sellers[name] = seller;

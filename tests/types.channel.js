@@ -6,10 +6,12 @@ const bitcoin = require('bitcoinjs-lib');
 const Channel = require('../types/channel');
 const ChannelBook = require('../types/channelBook');
 const Witness = require('../types/witness');
+const Htlc = require('../types/htlc');
 const { signerFromPriv32 } = require('../types/htlc');
 const { HTLC_MINIMUM_SATS } = require('../constants');
 const Bitcoin = require('../services/bitcoin');
 const { finalizeSpendPsbt } = require('../types/policy');
+const { aggregateXonly } = require('../functions/musig2');
 const { isolatedManagedRegtestSettings } = require('./helpers/bitcoinRegtest');
 
 const NET = bitcoin.networks.regtest;
@@ -42,6 +44,8 @@ function pair (capacity = 100000, fee = 500, extra = {}) {
   const fundingB = Channel.buildFunding({ network: 'regtest', localPubkey: b.pub, remotePubkey: a.pub, expireAfter: 5000, capacitySats: capacity, funder: 'remote', toSelfDelay });
   assert.strictEqual(fundingA.address, fundingB.address);
   assert.strictEqual(fundingA.channelId, fundingB.channelId);
+  assert.strictEqual(fundingA.internalKeyMode, 'musig2');
+  assert.strictEqual(fundingA.internalPubkeyHex, aggregateXonly([a.pub, b.pub]).toString('hex'));
   const fundedTxHex = fundingTx(fundingA.address, capacity);
   const open = capacity - fee - ANCHORS;
   // Short test delays: the non-funder must opt in below the 144-block floor.
@@ -540,6 +544,208 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
     assert.throws(() => B.book.ingest(forged, { sellerId: 'peer-a' }));
     assert.strictEqual(B.book.size, 0);
     assert.strictEqual(B.book.sessionFor('peer-a'), null);
+  });
+
+  function openPair (tip = 10) {
+    const { out, pump } = books(2, { tipHeight: () => tip });
+    const [A, B] = out;
+    const funding = Channel.buildFunding({ network: 'regtest', localPubkey: A.p.pub, remotePubkey: B.p.pub, expireAfter: 5000 });
+    const opened = A.book.open({
+      remotePubkey: B.p.pub,
+      fundedTxHex: fundingTx(funding.address, 20000),
+      capacitySats: 20000,
+      expireAfter: 5000,
+      feeSats: 500,
+      localAddress: A.p.address,
+      remoteAddress: B.p.address
+    });
+    pump();
+    return { A, B, pump, session: opened.session };
+  }
+
+  function fundOutput (htlc, sats) {
+    const tx = new bitcoin.Transaction();
+    tx.version = 2;
+    tx.addInput(crypto.randomBytes(32), 0);
+    tx.addOutput(htlc.output, BigInt(sats));
+    return tx.toHex();
+  }
+
+  function spendsFunding (txHex, fundedHex) {
+    const spent = bitcoin.Transaction.fromHex(txHex);
+    const funded = bitcoin.Transaction.fromHex(fundedHex);
+    return Buffer.from(spent.ins[0].hash).reverse().toString('hex') === funded.getId();
+  }
+
+  it('refuses a second channel with the same peer', function () {
+    const { A, B, session } = openPair();
+    const funding = Channel.buildFunding({ network: 'regtest', localPubkey: A.p.pub, remotePubkey: B.p.pub, expireAfter: 6000, capacitySats: 30000 });
+    assert.throws(() => A.book.open({
+      remotePubkey: B.p.pub,
+      fundedTxHex: fundingTx(funding.address, 30000),
+      capacitySats: 30000,
+      expireAfter: 6000,
+      feeSats: 500,
+      localAddress: A.p.address,
+      remoteAddress: B.p.address
+    }), /use sessionFor/);
+    assert.strictEqual(A.book.sessionFor(B.p.pub), session);
+    assert.strictEqual(A.book.size, 1);
+  });
+
+  it('ignores a second inbound open from the same peer', function () {
+    const { A, B, session } = openPair();
+    const funding = Channel.buildFunding({ network: 'regtest', localPubkey: A.p.pub, remotePubkey: B.p.pub, expireAfter: 6000, capacitySats: 30000 });
+    const stray = new Channel.Session({
+      funding,
+      fundedTxHex: fundingTx(funding.address, 30000),
+      localPrivateKey: A.p.priv,
+      localSats: 30000 - 500 - ANCHORS,
+      remoteSats: 0,
+      localAddress: A.p.address,
+      remoteAddress: B.p.address,
+      feeSats: 500,
+      tipHeight: () => 10,
+      fundingConfirmed: true,
+      confirmations: () => 6
+    });
+    const opening = stray.open();
+    assert.notStrictEqual(opening.channelId, session.channelId);
+    assert.strictEqual(B.book.ingest(opening), null);
+    assert.strictEqual(B.book.size, 1);
+    assert.strictEqual(B.book.sessionFor(A.p.pub).channelId, session.channelId);
+  });
+
+  it('opens one channel each with two different peers', function () {
+    const { out, pump } = books(3, { tipHeight: () => 10 });
+    const [A, B, C] = out;
+    for (const peer of [B, C]) {
+      const funding = Channel.buildFunding({ network: 'regtest', localPubkey: A.p.pub, remotePubkey: peer.p.pub, expireAfter: 5000 });
+      A.book.open({
+        remotePubkey: peer.p.pub,
+        fundedTxHex: fundingTx(funding.address, 20000),
+        capacitySats: 20000,
+        expireAfter: 5000,
+        feeSats: 500,
+        localAddress: A.p.address,
+        remoteAddress: peer.p.address
+      });
+    }
+    pump();
+    assert.strictEqual(A.book.size, 2);
+    assert.notStrictEqual(A.book.sessionFor(B.p.pub).channelId, A.book.sessionFor(C.p.pub).channelId);
+    assert.strictEqual(B.book.sessionFor(A.p.pub).status, 'open');
+    assert.strictEqual(C.book.sessionFor(A.p.pub).status, 'open');
+  });
+
+  it('swaps on-chain coins into the caller channel balance', function () {
+    const { A, B, pump } = openPair();
+    const preimage = crypto.randomBytes(32);
+    const paymentHashHex = hashOf(preimage.toString('hex'));
+    const amount = HTLC_MINIMUM_SATS;
+    assert.throws(() => new ChannelBook({ localPrivateKey: A.p.priv, network: 'regtest' }).swapIn({
+      counterparty: B.p.pub,
+      amountSats: amount,
+      paymentHashHex,
+      channelExpireAfter: 2000,
+      refundLockHeight: 4000
+    }), /use open/);
+    const caller = B.book.sessionFor(A.p.pub);
+    const before = caller.balances.localSats;
+    const swap = A.book.swapIn({
+      counterparty: B.p.pub,
+      amountSats: amount,
+      paymentHashHex,
+      channelExpireAfter: 2000,
+      refundLockHeight: 4000
+    });
+    assert.strictEqual(swap.htlc.amountSats, amount);
+    assert.strictEqual(swap.htlc.paymentHashHex, paymentHashHex);
+    assert.strictEqual(swap.htlc.refundLockHeight, 4000);
+    pump();
+    const fulfill = caller.fulfillHtlc(caller.state.htlcs[0].id, preimage.toString('hex'));
+    B.book.publish(fulfill, caller);
+    pump();
+    assert.strictEqual(caller.balances.localSats, before + amount);
+    const fundedHex = fundOutput(swap.onchain, amount + 2000);
+    const claim = Htlc.signClaim(swap.onchain.prepareClaim({
+      fundedTxHex: fundedHex,
+      preimage,
+      destinationAddress: A.p.address,
+      feeSats: 500
+    }), A.p.priv);
+    assert.strictEqual(spendsFunding(claim.txHex, fundedHex), true);
+  });
+
+  it('swaps channel balance out to an on-chain output', function () {
+    const { A, B, pump } = openPair();
+    const amount = HTLC_MINIMUM_SATS;
+    const caller = A.book.sessionFor(B.p.pub);
+    const before = caller.balances.localSats;
+    const swap = A.book.swapOut({
+      counterparty: B.p.pub,
+      amountSats: amount,
+      channelExpireAfter: 2000,
+      refundLockHeight: 4000
+    });
+    assert.strictEqual(swap.htlc.paymentHashHex, hashOf(swap.preimageHex));
+    assert.ok(!JSON.stringify(swap.body).includes(swap.preimageHex));
+    pump();
+    const fundedHex = fundOutput(swap.onchain, amount + 2000);
+    const claim = Htlc.signClaim(swap.onchain.prepareClaim({
+      fundedTxHex: fundedHex,
+      preimage: swap.preimageHex,
+      destinationAddress: A.p.address,
+      feeSats: 500
+    }), A.p.priv);
+    assert.strictEqual(spendsFunding(claim.txHex, fundedHex), true);
+    const peer = B.book.sessionFor(A.p.pub);
+    const fulfill = peer.fulfillHtlc(peer.state.htlcs[0].id, swap.preimageHex);
+    B.book.publish(fulfill, peer);
+    pump();
+    assert.strictEqual(caller.balances.localSats, before - amount);
+  });
+
+  it('refunds an unclaimed submarine HTLC to its funder after the height lock', function () {
+    const { A, B } = openPair();
+    const preimage = crypto.randomBytes(32);
+    const swap = A.book.swapIn({
+      counterparty: B.p.pub,
+      amountSats: HTLC_MINIMUM_SATS,
+      paymentHashHex: hashOf(preimage.toString('hex')),
+      channelExpireAfter: 2000,
+      refundLockHeight: 4000
+    });
+    const fundedHex = fundOutput(swap.onchain, HTLC_MINIMUM_SATS + 2000);
+    const refund = Htlc.signRefund(swap.onchain.prepareRefund({
+      fundedTxHex: fundedHex,
+      destinationAddress: B.p.address,
+      feeSats: 500
+    }), B.p.priv);
+    const tx = bitcoin.Transaction.fromHex(refund.txHex);
+    assert.strictEqual(tx.locktime, 4000);
+    assert.strictEqual(spendsFunding(refund.txHex, fundedHex), true);
+    assert.ok(!refund.txHex.includes(preimage.toString('hex')));
+  });
+
+  it('a swap state must equal the contract clock', function () {
+    const { A, B } = openPair();
+    const amount = HTLC_MINIMUM_SATS;
+    assert.throws(() => A.book.swapOut({
+      counterparty: B.p.pub,
+      amountSats: amount,
+      channelExpireAfter: 2000,
+      refundLockHeight: 4000,
+      contractClock: 9
+    }), /does not match channel state/);
+    const swap = A.book.swapOut({
+      counterparty: B.p.pub,
+      amountSats: amount,
+      channelExpireAfter: 2000,
+      refundLockHeight: 4000,
+      contractClock: 1
+    });
+    assert.strictEqual(swap.body.number, 1);
   });
 });
 

@@ -17,6 +17,8 @@ const Script = require('./script');
 const Hash256 = require('./hash256');
 const fabricCanonicalJson = require('../functions/fabricCanonicalJson');
 const { jsonSafe } = fabricCanonicalJson;
+const { canonicalOpcodeProgram, parseScript } = require('../functions/scriptSource');
+const { compileSteps } = require('../functions/scriptBitcoin');
 
 const EXECUTION_RUN_KIND = 'ExecutionRun';
 const FABRIC_PROGRAM_RUN_KIND = 'FabricProgramRun';
@@ -438,6 +440,16 @@ class Program extends Circuit {
    * @returns {string} 64-char hex
    */
   hash () {
+    if (this.language === 'fabric-opcodes') {
+      const reduced = canonicalOpcodeProgram(this.settings.source, this.steps.slice());
+      if (reduced.ok) {
+        const parsed = parseScript(reduced.source);
+        if (parsed.ok) {
+          const compiled = compileSteps(parsed.steps);
+          return Hash256.compute(Buffer.from(compiled.hex, 'hex'));
+        }
+      }
+    }
     const body = fabricCanonicalJson({
       language: this.language,
       source: this.settings.source != null ? jsonSafe(this.settings.source) : null,
@@ -469,15 +481,20 @@ class Program extends Circuit {
     }
 
     if (lang === 'fabric-opcodes') {
-      let steps = this.steps.slice();
-      if (!steps.length && typeof this.settings.source === 'string') {
-        steps = this.settings.source.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      } else if (!steps.length && Array.isArray(this.settings.source)) {
-        steps = this.settings.source.map(String);
+      const reduced = canonicalOpcodeProgram(this.settings.source, this.steps.slice());
+      if (!reduced.ok) return { ok: false, error: reduced.error };
+      const parsed = parseScript(reduced.source);
+      if (!parsed.ok) return { ok: false, error: parsed.error };
+      let hex = '';
+      try {
+        hex = compileSteps(parsed.steps).hex;
+      } catch (err) {
+        return { ok: false, error: err && err.message ? err.message : 'script compile failed' };
       }
-      this.settings.steps = steps;
-      this.settings.bytecode = steps.slice();
-      this.settings.instructions = steps.slice();
+      this.settings.source = reduced.source;
+      this.settings.steps = reduced.steps;
+      this.settings.bytecode = hex;
+      this.settings.instructions = reduced.steps.slice();
       return { ok: true, program: this };
     }
 
@@ -732,7 +749,7 @@ function buildFederationWitnessForExecutionRun (opts) {
   if (!signKey || typeof signKey.signSchnorr !== 'function') return null;
   if (!keyHasPrivateSigningMaterial(signKey)) return null;
   const msgBuf = Buffer.from(signingStringForExecutionRun(opts), 'utf8');
-  const sigHex = signKey.signSchnorr(msgBuf, require('../functions/beaconFederationSigning').FEDERATION_WITNESS_TAG).toString('hex');
+  const sigHex = signKey.signSchnorr(msgBuf, require('./beacon').FEDERATION_WITNESS_TAG).toString('hex');
   const pk = signKey.pubkey != null ? String(signKey.pubkey) : '';
   if (!pk) return null;
   const witness = { version: 1, signatures: { [pk]: sigHex } };
@@ -756,7 +773,7 @@ function buildFederationWitnessForExecutionRun (opts) {
  */
 function verifyExecutionRunFederationWitness (run, federationWitness, validators, threshold) {
   const msgBuf = Buffer.from(signingStringForExecutionRun(run), 'utf8');
-  return require('../functions/beaconFederationSigning').verifyFederationWitnessOnMessage(msgBuf, federationWitness, validators, threshold);
+  return require('./beacon').verifyFederationWitnessOnMessage(msgBuf, federationWitness, validators, threshold);
 }
   return {
     EXECUTION_RUN_SIGNING_KIND,

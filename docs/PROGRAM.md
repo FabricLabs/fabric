@@ -6,10 +6,9 @@ distributed-execution helper family.
 
 There is **no** `DistributedExecution` type and **no** `Statechain` type.
 Protocol helpers live under `functions/` (`fabricCanonicalJson`,
-`beaconFederationSigning`, `fabricProgramManifest`, `sidechainState`).
+`fabricProgramManifest`, `sidechainState`). Epoch signing lives on `Beacon`.
 
 ## Languages
-
 | Language | Status |
 |----------|--------|
 | `fabric-opcodes` | Runnable on Machine (define / opcode registry) |
@@ -43,10 +42,10 @@ Unknown steps throw, including when no allow-list is set (`runProgram` returns `
 A bonded job is a `ComputeOffer` `CONTRACT_MESSAGE`
 (`functions/computeJob.js`). The known program is `Program.programHash`. The
 worker stakes a `Bond.buildDeposit` whose answer leaf commits to the claimed
-run (`answerHashForRun`). Any peer reruns the program. A matching rerun pays
-the worker from a bounty after the challenge window: the preimage is the
-`runCommitmentHex`. A mismatch is a `wrong-run` fraud proof, and
-`preparePenaltySpend` moves the deposit.
+run (`answerHashForRun`). Any peer reruns the program and is not paid for
+that check. A matching rerun pays the worker from a bounty after the
+challenge window: the preimage is the `runCommitmentHex`. A mismatch is a
+`wrong-run` fraud proof, and `preparePenaltySpend` moves the deposit.
 
 Only deterministic `fabric-opcodes` and `fabric-execution` runs of at most
 256 steps can be bonded. `javascript` and `trusted: true` are refused before
@@ -147,10 +146,43 @@ Do **not** confuse gossip Blocks or raw SC events with redeem authority. Hub
 `Program.runCommitmentHex` (legacy `executionRunCommitmentHex` retained).
 
 ## Manifest
-
 `Machine.parseManifest(raw)` (also `functions/fabricProgramManifest`) validates
 `programId` / `programHash` + allowed message types + optional federation /
 `sidechainPolicy`. HTTP routes that expose this remain in `@fabric/http`
 (`distributedExecutionHttp` binder — service surface only).
 
 Related: [CHAIN.md](./CHAIN.md), [DISTRIBUTED_EXECUTION.md](./DISTRIBUTED_EXECUTION.md), [FEDERATED_SETTLEMENT.md](./FEDERATED_SETTLEMENT.md).
+
+## CLI
+The CLI is the `fabric` binary. It is interactive (`fabric setup`). The TUI is the terminal interface, including the setup screen and the shell. Only `fabric run` streams.
+
+`fabric run <file.script>` loads a `.script` ARC definition and runs it on stdin. With no stdin it runs that file once. Stdout is the human-readable Fabric Message log. It does not load a wallet and it does not open the TUI.
+
+```text
+echo "OP_CHECKSIG <pubkey>" | fabric run examples/localVerifier.script
+```
+
+`.script` ignores indentation and blank lines. A newline and a space are the same separator, and `#` starts a comment. A bare value is `OP_PUSH`. Before hashing, that line is compiled to Bitcoin script bytes. Shared opcodes use Bitcoin's bytes (`OP_IF` is `63`, `OP_CHECKSIG` is `ac`). `OP_PUSH` is only syntax: `OP_TRUE`, `OP_PUSH 1`, and `OP_1` are all the byte `51`. `OP_VERIFY_MESSAGE` is Fabric's extension at `ba`, the first byte after tapscript `OP_NOP10`. `Program.programHash` is the hash of those raw bytes, so two layouts that compile to the same script are one program.
+
+```text
+OP_IF 1 OP_PUSH a OP_ELSE OP_PUSH b OP_ENDIF OP_CHECKSIG
+```
+
+That line is the same program as:
+
+```text
+OP_IF 1
+  OP_PUSH a
+OP_ELSE
+  OP_PUSH b
+OP_ENDIF
+OP_CHECKSIG
+```
+
+`OP_PUSH <value>` is an explicit push. `OP_IF` with an argument tests that immediate; with no argument it pops the stack. `OP_IF` / `OP_ELSE` / `OP_ENDIF` is the conditional, and a missing `OP_ENDIF` is a parse error.
+
+The stdlib (`functions/machineStackOpcodes.js`) is `OP_PUSH`, `OP_IF`, `OP_ELSE`, `OP_ENDIF`, `OP_TRUE`, `OP_FALSE`, `OP_DUP`, `OP_DROP`, `OP_EQUAL`, `OP_EQUALVERIFY`, `OP_SHA256`, `OP_HASH160`, `OP_VERIFY`, `OP_CHECKSIG`, and `OP_VERIFY_MESSAGE`. Stack items are Bitcoin byte vectors. `CastToBool` treats the empty vector and negative zero as false. `OP_PUSH` of an even-length hex token is a raw push; a single digit or a signed decimal is a script number. `examples/localVerifier.script` is `OP_VERIFY_MESSAGE`: it checks the frame body hash, then runs a `FabricScript` body. `OP_CHECKSIG <pubkey>` records `pubkeyOk` and `signature: 'absent'`. A bare `OP_CHECKSIG` pops the pubkey and then the signature, and an empty signature pushes false. A signature is checked with `Key#verifySchnorr` under the tag `Fabric/Message`.
+
+Common programs (P2PK, P2PKH, SHA256 and HASH160 locks, `OP_IF` / `OP_ELSE`, and the hashlock claim and refund branches) live in [fixtures/scripts](../fixtures/scripts) and are checked against Bitcoin script bytecode.
+
+This is a local operator runner. It is not the bonded isolate, and it is not a consensus script interpreter. One run stops at 256 steps and a stack of 64.

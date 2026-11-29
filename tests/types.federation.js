@@ -815,7 +815,7 @@ describe('@fabric/core/functions/musig2EpochAggregate (explicit stub)', function
     assert.strictEqual(status.supported, false);
     assert.strictEqual(status.incomplete, true);
     assert.strictEqual(status.mode, 'threshold-schnorr-accumulate');
-    assert.match(String(status.message), /beaconFederationSigning/i);
+    assert.match(String(status.message), /Beacon\.addSignature/);
   });
 
   it('tryAggregateEpochWitness never seals a round (always null)', function () {

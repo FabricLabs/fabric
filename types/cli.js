@@ -958,7 +958,8 @@ class CLI extends FabricShell {
 
   /**
    * Load enabled CLI contracts and register their slash-commands.
-   * @param {{ reset?: boolean }} [opts]
+   * @param {Object} [opts]
+   * @param {boolean} [opts.reset] drop previously registered commands before loading
    */
   _loadCliContracts (opts = {}) {
     if (opts.reset) {
@@ -1366,7 +1367,7 @@ class CLI extends FabricShell {
 
   /**
    * Apply a headless {@link CliDocumentExchange} result to the Blessed log.
-   * @param {{ ok: boolean, error?: string, message?: string }} result
+   * @param {Object} result `ok`, and `error` or `message` when the exchange did not succeed
    */
   _applyExchangeResult (result) {
     if (!result) return;

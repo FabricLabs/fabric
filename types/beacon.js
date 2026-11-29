@@ -17,13 +17,15 @@
  * signatures for them are refused.
  */
 
+const crypto = require('crypto');
 const merge = require('lodash.merge');
 
 const Actor = require('./actor');
 const Hash256 = require('./hash256');
 const Chain = require('./chain');
+const Key = require('./key');
 const fabricCanonicalJson = require('../functions/fabricCanonicalJson');
-const beaconFederationSigning = require('../functions/beaconFederationSigning');
+const { jsonSafe } = fabricCanonicalJson;
 const bls = require('./witness').BLS;
 const Federation = require('./federation');
 
@@ -308,7 +310,7 @@ class Beacon extends Actor {
       }
     }
     if (this._federationValidators.length) {
-      return beaconFederationSigning.canonicalEpochForFederation(out);
+      return Beacon.canonicalEpochForFederation(out);
     }
     return out;
   }
@@ -319,7 +321,7 @@ class Beacon extends Actor {
     const pk = this._compressedPubkeyHex();
     const member = pk ? Federation.findValidatorEntry(this._federationValidators, pk) : null;
     if (!member) return null;
-    const msg = Buffer.from(beaconFederationSigning.signingStringForBeaconEpoch(epochPayload), 'utf8');
+    const msg = Buffer.from(Beacon.signingStringForBeaconEpoch(epochPayload), 'utf8');
     if (this._federationSignatureScheme === bls.SCHEME_BLS) {
       try {
         const bundle = bls.createFederationBlsBundle(msg, this.key);
@@ -334,7 +336,7 @@ class Beacon extends Actor {
     }
     let sig;
     try {
-      sig = this.key.signSchnorr(msg, beaconFederationSigning.FEDERATION_WITNESS_TAG);
+      sig = this.key.signSchnorr(msg, Beacon.FEDERATION_WITNESS_TAG);
     } catch (_) {
       return null;
     }
@@ -463,7 +465,7 @@ class Beacon extends Actor {
       this._pendingEpochRounds.delete(digest);
       cancelled.set(digest, round);
     }
-    const doc = beaconFederationSigning.loadPendingDoc(this.fs);
+    const doc = Beacon.loadPendingDoc(this.fs);
     let changed = false;
     for (const digest of Object.keys(doc.rounds)) {
       if (!cancelled.has(digest)) {
@@ -474,7 +476,7 @@ class Beacon extends Actor {
       changed = true;
     }
     if (changed) {
-      beaconFederationSigning.persistPendingDoc(this.fs, doc).catch((err) => {
+      Beacon.persistPendingDoc(this.fs, doc).catch((err) => {
         this.emit('warning', '[BEACON] Failed to persist cancelled epoch rounds:', err && err.message ? err.message : err);
       });
     }
@@ -587,7 +589,7 @@ class Beacon extends Actor {
     }
     let round = this._pendingEpochRounds.get(digest) || null;
     if (!round) {
-      const doc = beaconFederationSigning.loadPendingDoc(this.fs);
+      const doc = Beacon.loadPendingDoc(this.fs);
       round = doc.rounds[digest] || null;
       if (!round) return { round: null };
       this._pendingEpochRounds.set(digest, round);
@@ -639,7 +641,7 @@ class Beacon extends Actor {
     }
 
     const localWitness = this._makeFederationWitnessForEpoch(fullEpoch);
-    const round = beaconFederationSigning.createRound(
+    const round = Beacon.createRound(
       fullEpoch,
       {
         validators: this._federationValidators,
@@ -658,14 +660,14 @@ class Beacon extends Actor {
     this._cancelledEpochRounds.delete(round.commitmentDigest);
     this._pendingEpochRounds.set(round.commitmentDigest, round);
     try {
-      const doc = beaconFederationSigning.loadPendingDoc(this.fs);
+      const doc = Beacon.loadPendingDoc(this.fs);
       doc.rounds[round.commitmentDigest] = round;
-      await beaconFederationSigning.persistPendingDoc(this.fs, doc);
+      await Beacon.persistPendingDoc(this.fs, doc);
     } catch (err) {
       this.emit('warning', '[BEACON] Failed to persist pending epoch round:', err && err.message ? err.message : err);
     }
 
-    const signRequest = beaconFederationSigning.encodeSignRequest(round);
+    const signRequest = Beacon.encodeSignRequest(round);
     this.emit('federation:sign-request', signRequest);
     return {
       pending: true,
@@ -694,7 +696,7 @@ class Beacon extends Actor {
       return this._finalizeReadyFederationRound(digest, round);
     }
 
-    const added = beaconFederationSigning.addSignature(round, pubkey, signatureHex);
+    const added = Beacon.addSignature(round, pubkey, signatureHex);
     if (!added.ok) {
       if (added.error === 'round not open') {
         const again = this._pendingEpochRounds.get(digest);
@@ -710,9 +712,9 @@ class Beacon extends Actor {
 
     this._pendingEpochRounds.set(digest, round);
     try {
-      const doc = beaconFederationSigning.loadPendingDoc(this.fs);
+      const doc = Beacon.loadPendingDoc(this.fs);
       doc.rounds[digest] = round;
-      await beaconFederationSigning.persistPendingDoc(this.fs, doc);
+      await Beacon.persistPendingDoc(this.fs, doc);
     } catch (_) { /* ignore */ }
 
     if (!added.sealed) {
@@ -740,9 +742,9 @@ class Beacon extends Actor {
   _recoveredRoundWitnessOk (digest, round) {
     if (this._epochAlreadySealed(digest, round)) return true;
     if (!this._federationValidators.length) return false;
-    if (!beaconFederationSigning.roundMeetsThreshold(round)) return false;
-    return beaconFederationSigning.verifyFederationWitnessOnMessage(
-      beaconFederationSigning.messageBufferForPayload(round.payload),
+    if (!Beacon.roundMeetsThreshold(round)) return false;
+    return Beacon.verifyFederationWitnessOnMessage(
+      Beacon.messageBufferForPayload(round.payload),
       round.witness,
       this._federationValidators,
       this._federationThreshold
@@ -768,9 +770,9 @@ class Beacon extends Actor {
     }
     this._pendingEpochRounds.delete(digest);
     try {
-      const doc = beaconFederationSigning.loadPendingDoc(this.fs);
+      const doc = Beacon.loadPendingDoc(this.fs);
       delete doc.rounds[digest];
-      await beaconFederationSigning.persistPendingDoc(this.fs, doc);
+      await Beacon.persistPendingDoc(this.fs, doc);
     } catch (_) { /* ignore */ }
     return {
       status: 'success',
@@ -852,9 +854,9 @@ class Beacon extends Actor {
 
     this._pendingEpochRounds.delete(digest);
     try {
-      const doc = beaconFederationSigning.loadPendingDoc(this.fs);
+      const doc = Beacon.loadPendingDoc(this.fs);
       delete doc.rounds[digest];
-      await beaconFederationSigning.persistPendingDoc(this.fs, doc);
+      await Beacon.persistPendingDoc(this.fs, doc);
     } catch (_) { /* ignore */ }
 
     this.emit('epoch', entry.payload);
@@ -906,7 +908,7 @@ class Beacon extends Actor {
         // The digest commits to the clock, so only same-clock epochs can match.
         if (clock != null && Number(e.payload.clock) !== Number(clock)) return false;
         try {
-          return beaconFederationSigning.epochCommitmentDigestHex(e.payload) === digest;
+          return Beacon.epochCommitmentDigestHex(e.payload) === digest;
         } catch (_) {
           return clock != null && e.payload.clock === clock;
         }
@@ -963,7 +965,7 @@ class Beacon extends Actor {
     }
     const digest = String(signRequest.commitmentDigest || '').trim();
     if (!digest) return { ok: false, error: 'commitmentDigest required' };
-    const computed = beaconFederationSigning.epochCommitmentDigestHex(epoch);
+    const computed = Beacon.epochCommitmentDigestHex(epoch);
     if (computed !== digest) {
       return { ok: false, error: 'commitmentDigest mismatch' };
     }
@@ -980,7 +982,7 @@ class Beacon extends Actor {
       return { ok: true, round: found.round, created: false };
     }
 
-    const canonical = beaconFederationSigning.canonicalEpochForFederation(epoch);
+    const canonical = Beacon.canonicalEpochForFederation(epoch);
     if (this._roundCancelReason(digest, { commitmentDigest: digest, payload: canonical }) === 'stale') {
       return { ok: false, error: 'epoch is not above the sealed tip' };
     }
@@ -988,16 +990,16 @@ class Beacon extends Actor {
     const validators = this._federationValidators.slice();
     const threshold = this._federationThreshold;
 
-    const round = beaconFederationSigning.createRound(epoch, {
+    const round = Beacon.createRound(epoch, {
       validators,
       threshold,
       signatureScheme: this._federationSignatureScheme
     });
     this._pendingEpochRounds.set(digest, round);
     try {
-      const doc = beaconFederationSigning.loadPendingDoc(this.fs);
+      const doc = Beacon.loadPendingDoc(this.fs);
       doc.rounds[digest] = round;
-      await beaconFederationSigning.persistPendingDoc(this.fs, doc);
+      await Beacon.persistPendingDoc(this.fs, doc);
     } catch (err) {
       this.emit('warning', '[BEACON] Failed to persist adopted epoch round:', err && err.message ? err.message : err);
     }
@@ -1031,7 +1033,7 @@ class Beacon extends Actor {
     const round = found.round;
     if (!round) return { ok: false, error: 'unknown pending epoch round' };
 
-    const msg = beaconFederationSigning.messageBufferForPayload(round.payload);
+    const msg = Beacon.messageBufferForPayload(round.payload);
     const scheme = bls.normalizeSignatureScheme(
       round.signatureScheme || (round.witness && round.witness.scheme) || this._federationSignatureScheme
     );
@@ -1043,13 +1045,13 @@ class Beacon extends Actor {
       if (scheme === bls.SCHEME_BLS) {
         signatureHex = JSON.stringify(bls.createFederationBlsBundle(msg, this.key));
       } else {
-        const sig = this.key.signSchnorr(msg, beaconFederationSigning.FEDERATION_WITNESS_TAG);
+        const sig = this.key.signSchnorr(msg, Beacon.FEDERATION_WITNESS_TAG);
         signatureHex = Buffer.isBuffer(sig) ? sig.toString('hex') : String(sig);
       }
     } catch (err) {
       return { ok: false, error: err && err.message ? err.message : 'sign failed' };
     }
-    const response = beaconFederationSigning.encodeSignResponse(digest, pk, signatureHex);
+    const response = Beacon.encodeSignResponse(digest, pk, signatureHex);
     const submit = await this.submitFederationEpochSignature(digest, pk, signatureHex);
     return { ok: true, response, submit };
   }
@@ -1102,7 +1104,7 @@ class Beacon extends Actor {
    * @private
    */
   async _loadPendingRoundsFromFilesystem () {
-    const doc = beaconFederationSigning.loadPendingDoc(this.fs);
+    const doc = Beacon.loadPendingDoc(this.fs);
     let changed = false;
     for (const digest of Object.keys(doc.rounds)) {
       if (this._pendingEpochRounds.has(digest)) continue;
@@ -1116,7 +1118,7 @@ class Beacon extends Actor {
     }
     if (changed) {
       try {
-        await beaconFederationSigning.persistPendingDoc(this.fs, doc);
+        await Beacon.persistPendingDoc(this.fs, doc);
       } catch (err) {
         this.emit('warning', '[BEACON] Failed to persist pending epoch rounds:', err && err.message ? err.message : err);
       }
@@ -1654,6 +1656,296 @@ Beacon.beaconContractDefinition = beaconContractDefinition;
 Beacon.beaconContractId = beaconContractId;
 Beacon.beaconRedeploySteps = beaconRedeploySteps;
 
+Beacon.BEACON_EPOCH_SIGNING_KIND = 'BeaconEpoch';
+Beacon.FEDERATION_WITNESS_TAG = Key.TAGS.FEDERATION_WITNESS;
+Beacon.FEDERATION_SIGN_REQUEST = 'FederationSignRequest';
+Beacon.FEDERATION_SIGN_RESPONSE = 'FederationSignResponse';
+Beacon.PENDING_STORE_PATH = 'beacon/PENDING_EPOCH_ROUNDS';
+
+/**
+ * Deterministic epoch fields every federation validator can recompute from
+ * local L1 tip + gossiped contract / sidechain digests.
+ * Omits node-local wallet balance and wall-clock timestamps so independent
+ * observers seal the same commitment.
+ * @param {object} epochPayload
+ * @returns {object}
+ */
+Beacon.canonicalEpochForFederation = function canonicalEpochForFederation (epochPayload) {
+  const e = epochPayload && typeof epochPayload === 'object' ? epochPayload : {};
+  const out = {
+    clock: Number(e.clock) || 0,
+    blockHash: e.blockHash != null ? String(e.blockHash) : null,
+    height: Number(e.height) || 0
+  };
+  if (e.sidechain && typeof e.sidechain === 'object') {
+    out.sidechain = {
+      clock: Number(e.sidechain.clock) || 0,
+      stateDigest: e.sidechain.stateDigest != null ? String(e.sidechain.stateDigest) : null
+    };
+  }
+  if (e.contracts && typeof e.contracts === 'object') {
+    out.contracts = {
+      clock: Number(e.contracts.clock) || 0,
+      stateDigest: e.contracts.stateDigest != null ? String(e.contracts.stateDigest) : null,
+      kind: e.contracts.kind || 'TrackedApplicationContracts'
+    };
+    if (e.contracts.merkleRoot != null) {
+      out.contracts.merkleRoot = String(e.contracts.merkleRoot);
+    }
+    if (Number.isFinite(e.contracts.acceptedCount)) {
+      out.contracts.acceptedCount = Number(e.contracts.acceptedCount);
+    }
+  }
+  return out;
+};
+
+/**
+ * UTF-8 string that federation members sign for a beacon epoch.
+ * @param {object} epochPayload
+ * @returns {string}
+ */
+Beacon.signingStringForBeaconEpoch = function signingStringForBeaconEpoch (epochPayload) {
+  const safe = jsonSafe(Beacon.canonicalEpochForFederation(epochPayload));
+  return fabricCanonicalJson({
+    version: 1,
+    kind: Beacon.BEACON_EPOCH_SIGNING_KIND,
+    epoch: safe
+  });
+};
+
+/**
+ * SHA-256 hex digest of {@link Beacon.signingStringForBeaconEpoch}.
+ * @param {object} epochPayload
+ * @returns {string}
+ */
+Beacon.epochCommitmentDigestHex = function epochCommitmentDigestHex (epochPayload) {
+  const s = Beacon.signingStringForBeaconEpoch(epochPayload);
+  return crypto.createHash('sha256').update(Buffer.from(s, 'utf8')).digest('hex');
+};
+
+/**
+ * Verify a threshold witness over the same message buffer used when signing.
+ * Missing `witness.scheme` is BIP340 Schnorr. `scheme: 'bls'` checks BLS12-381 bundles.
+ * @param {Buffer} messageBuffer
+ * @param {object} witness
+ * @param {string[]} validatorPubkeys
+ * @param {number} [threshold=1]
+ * @param {string} [scheme] overrides `witness.scheme` when set
+ * @param {string} [tag] Schnorr tag the witness signed under
+ * @returns {boolean}
+ */
+Beacon.verifyFederationWitnessOnMessage = function verifyFederationWitnessOnMessage (messageBuffer, witness, validatorPubkeys, threshold = 1, scheme, tag = Beacon.FEDERATION_WITNESS_TAG) {
+  const resolved = bls.normalizeSignatureScheme(
+    scheme != null ? scheme : (witness && witness.scheme)
+  );
+  if (resolved === bls.SCHEME_BLS) {
+    if (!Buffer.isBuffer(messageBuffer)) return false;
+    return bls.verifyFederationBlsWitness(messageBuffer, witness, validatorPubkeys, threshold);
+  }
+  if (!witness || !witness.signatures || typeof witness.signatures !== 'object') return false;
+  if (!Buffer.isBuffer(messageBuffer)) return false;
+  const pubkeys = Federation.uniqueValidatorPubkeys(validatorPubkeys);
+  const thr = Number(threshold);
+  if (!Number.isInteger(thr) || thr < 1) return false;
+  let valid = 0;
+  for (const pubkey of pubkeys) {
+    const sigHex = Federation.witnessSignatureFor(witness.signatures, pubkey);
+    if (!sigHex || typeof sigHex !== 'string') continue;
+    try {
+      const k = new Key({ pubkey: '02' + Federation.validatorId(pubkey) });
+      const sig = Buffer.from(sigHex, 'hex');
+      if (k.verifySchnorr(messageBuffer, sig, tag)) valid++;
+      if (valid >= thr) return true;
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  return false;
+};
+
+Beacon.messageBufferForPayload = function messageBufferForPayload (payload) {
+  return Buffer.from(Beacon.signingStringForBeaconEpoch(payload), 'utf8');
+};
+
+Beacon.loadPendingDoc = function loadPendingDoc (fs) {
+  if (!fs || typeof fs.readFile !== 'function') return { version: 1, rounds: {} };
+  try {
+    const raw = fs.readFile(Beacon.PENDING_STORE_PATH);
+    if (!raw) return { version: 1, rounds: {} };
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : JSON.parse(String(raw));
+    if (!parsed || typeof parsed !== 'object') return { version: 1, rounds: {} };
+    const rounds = parsed.rounds && typeof parsed.rounds === 'object' ? parsed.rounds : {};
+    return { version: 1, rounds };
+  } catch (_) {
+    return { version: 1, rounds: {} };
+  }
+};
+
+/**
+ * Persist pending rounds; no-op without a Filesystem.
+ * @param {Object} fs Fabric Filesystem
+ * @param {Object} doc `{ rounds }` keyed by commitment digest
+ * @returns {Promise<void>}
+ */
+Beacon.persistPendingDoc = async function persistPendingDoc (fs, doc) {
+  if (!fs || typeof fs.publish !== 'function') return;
+  await fs.publish(Beacon.PENDING_STORE_PATH, {
+    version: 1,
+    rounds: doc.rounds || {}
+  });
+};
+
+/**
+ * Whether the round's witness meets its threshold.
+ * @param {object} round
+ * @returns {boolean}
+ */
+Beacon.roundMeetsThreshold = function roundMeetsThreshold (round) {
+  if (!round || !round.validators || !round.validators.length) return false;
+  return Beacon.verifyFederationWitnessOnMessage(
+    Beacon.messageBufferForPayload(round.payload),
+    round.witness,
+    round.validators,
+    round.threshold
+  );
+};
+
+/**
+ * Open a pending federation signing round for one epoch.
+ * @param {object} epochPayload
+ * @param {Object} [policy]
+ * @param {Object|null} [initialWitness]
+ * @returns {object}
+ */
+Beacon.createRound = function createRound (epochPayload, policy = {}, initialWitness = null) {
+  const pol = policy && typeof policy === 'object' ? policy : {};
+  const canonical = Beacon.canonicalEpochForFederation(epochPayload);
+  const commitmentDigest = Beacon.epochCommitmentDigestHex(canonical);
+  const validators = Federation.normalizeValidators(pol.validators || []);
+  const threshold = Federation.resolveThreshold(pol.threshold, validators);
+  const signatureScheme = bls.normalizeSignatureScheme(pol.signatureScheme);
+  const round = {
+    commitmentDigest,
+    payload: canonical,
+    validators,
+    threshold,
+    signatureScheme,
+    witness: {
+      version: 1,
+      ...(signatureScheme === bls.SCHEME_BLS ? { scheme: bls.SCHEME_BLS } : {}),
+      signatures: Object.assign({}, (initialWitness && initialWitness.signatures) || {})
+    },
+    status: 'collecting',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+  if (Beacon.roundMeetsThreshold(round)) round.status = 'ready';
+  return round;
+};
+
+/**
+ * Add / replace one validator signature; verify before accepting.
+ * @param {object} round
+ * @param {string} pubkey
+ * @param {string|object} signatureHex
+ * @returns {{ ok: boolean, round: (object|undefined), error: (string|undefined), sealed: (boolean|undefined) }}
+ */
+Beacon.addSignature = function addSignature (round, pubkey, signatureHex) {
+  if (!round || round.status === 'sealed' || round.status === 'ready') {
+    return { ok: false, error: 'round not open' };
+  }
+  const pk = String(pubkey || '').trim();
+  const scheme = bls.normalizeSignatureScheme(
+    round.signatureScheme || (round.witness && round.witness.scheme)
+  );
+  let stored = null;
+  if (scheme === bls.SCHEME_BLS) {
+    if (signatureHex && typeof signatureHex === 'object') {
+      stored = signatureHex;
+    } else if (typeof signatureHex === 'string' && signatureHex.trim().startsWith('{')) {
+      try {
+        stored = JSON.parse(signatureHex);
+      } catch (_) {
+        stored = null;
+      }
+    }
+    if (!pk || !stored || typeof stored !== 'object') {
+      return { ok: false, error: 'pubkey and signature required' };
+    }
+  } else {
+    const sig = String(signatureHex || '').trim();
+    if (!pk || !sig) return { ok: false, error: 'pubkey and signature required' };
+    stored = sig;
+  }
+  const member = Federation.findValidatorEntry(round.validators, pk);
+  if (!member) {
+    return { ok: false, error: 'pubkey not in federation validators' };
+  }
+  const msg = Beacon.messageBufferForPayload(round.payload);
+  const probe = {
+    version: 1,
+    ...(scheme === bls.SCHEME_BLS ? { scheme: bls.SCHEME_BLS } : {}),
+    signatures: { [member]: stored }
+  };
+  if (!Beacon.verifyFederationWitnessOnMessage(msg, probe, [member], 1)) {
+    return {
+      ok: false,
+      error: scheme === bls.SCHEME_BLS ? 'invalid BLS signature' : 'invalid Schnorr signature'
+    };
+  }
+  if (scheme === bls.SCHEME_BLS) round.witness.scheme = bls.SCHEME_BLS;
+  for (const k of Object.keys(round.witness.signatures)) {
+    if (k !== member && Federation.validatorId(k) === Federation.validatorId(member)) {
+      delete round.witness.signatures[k];
+    }
+  }
+  round.witness.signatures[member] = stored;
+  round.updatedAt = new Date().toISOString();
+  const sealed = Beacon.roundMeetsThreshold(round);
+  if (sealed) round.status = 'ready';
+  return { ok: true, round, sealed };
+};
+
+Beacon.encodeSignRequest = function encodeSignRequest (round) {
+  return {
+    type: Beacon.FEDERATION_SIGN_REQUEST,
+    version: 1,
+    commitmentDigest: round.commitmentDigest,
+    epoch: round.payload,
+    validators: round.validators.slice(),
+    threshold: round.threshold,
+    signatureScheme: bls.normalizeSignatureScheme(round.signatureScheme),
+    createdAt: round.createdAt
+  };
+};
+
+Beacon.encodeSignResponse = function encodeSignResponse (commitmentDigest, pubkey, signatureHex) {
+  const signature = signatureHex && typeof signatureHex === 'object'
+    ? JSON.stringify(signatureHex)
+    : String(signatureHex);
+  return {
+    type: Beacon.FEDERATION_SIGN_RESPONSE,
+    version: 1,
+    commitmentDigest: String(commitmentDigest),
+    pubkey: String(pubkey),
+    signature
+  };
+};
+
+Beacon.parseSignResponse = function parseSignResponse (body) {
+  if (!body || typeof body !== 'object') return { ok: false, error: 'body required' };
+  if (body.type && body.type !== Beacon.FEDERATION_SIGN_RESPONSE) {
+    return { ok: false, error: 'not a FederationSignResponse' };
+  }
+  const commitmentDigest = body.commitmentDigest != null ? String(body.commitmentDigest) : '';
+  const pubkey = body.pubkey != null ? String(body.pubkey) : '';
+  const signature = body.signature != null ? String(body.signature) : '';
+  if (!commitmentDigest || !pubkey || !signature) {
+    return { ok: false, error: 'commitmentDigest, pubkey, signature required' };
+  }
+  return { ok: true, commitmentDigest, pubkey, signature };
+};
+
 module.exports = Beacon;
 
 const beacon_musig = (function () {
@@ -1662,13 +1954,13 @@ const beacon_musig = (function () {
  *
  * Do not treat this module as a finished MuSig2 path. Production Beacon
  * Federation accumulates **independent BIP340 Schnorr signatures** per
- * validator (`beaconFederationSigning.addSignature`) until `threshold` is met
+ * validator (`Beacon.addSignature`) until `threshold` is met
  * (threshold multi-sig). A future MuSig2 single-sig aggregate would replace
  * `tryAggregateEpochWitness` and flip `supported` — until then both exports
  * advertise incompleteness so agents do not invent callers around a no-op.
  *
  * @fileoverview Stub only — MuSig2 beacon epoch aggregation is NOT enabled.
- * @see functions/beaconFederationSigning.js
+ * @see types/beacon.js
  * @see docs/SIGNATURE_PROOF_MODEL.md
  */
 
@@ -1680,12 +1972,12 @@ function musig2EpochAggregateStatus () {
     supported: false,
     incomplete: true,
     mode: 'threshold-schnorr-accumulate',
-    message: 'MuSig2 epoch aggregate not enabled; use beaconFederationSigning k-of-n BIP340 accumulation'
+    message: 'MuSig2 epoch aggregate not enabled; use Beacon.addSignature k-of-n BIP340 accumulation'
   };
 }
 
 /**
- * Always returns null. Callers must use {@link module:functions/beaconFederationSigning}.
+ * Always returns null. Callers must use {@link Beacon.addSignature}.
  * @param {object} [_round]
  * @returns {null}
  */

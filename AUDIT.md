@@ -76,7 +76,7 @@ Most CodeRabbit / automation actionable items on [#183](https://github.com/Fabri
 
 ## Recommendations before a non-experimental tag
 
-- [ ] Third-party review of `types/peer.js`, `types/htlc.js`, `functions/documentSealedExchange.js`, `functions/publishedDocumentEnvelope.js`
+- [ ] Third-party review of `types/peer.js`, `types/htlc.js`, `types/document.js`, `functions/publishedDocumentEnvelope.js`
 - [ ] Run `npm run ci` + `npm run test:fuzz` on a clean tree
 - [ ] Freeze [PUBLIC_API.md](PUBLIC_API.md) import map; keep `package.json` `files` whitelist green
 - [ ] Coordinate Hub / `@fabric/http` pins to the tagged core ([docs/PRODUCTION.md](docs/PRODUCTION.md))

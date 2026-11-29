@@ -641,7 +641,7 @@ describe('@fabric/core/types/delegation frames', function () {
       assert.ok(labels.length > 5, `only ${labels.length} cases found`);
       const grant = d.readGrant(hubGrant().uri, { now: NOW });
       // Constant labels are the sealed-exchange body types Peer imports.
-      const book = require('../functions/documentSealedExchange');
+      const book = require('../types/document');
       for (const label of labels) {
         let type = null;
         if (/^'[^']+'$/.test(label)) type = label.slice(1, -1);

@@ -148,10 +148,16 @@ function rerun (program, input) {
 }
 
 /**
+ * A bonded job. `priceSats` is the worker's price. A peer who only reruns
+ * the program is not paid: `verifierSats`, `verifierFeeSats`, and
+ * `verifierPubkey` are refused.
  * @param {object} opts
  * @returns {object} `ComputeOffer`
  */
 function offer (opts = {}) {
+  if (opts.verifierSats != null || opts.verifierFeeSats != null || opts.verifierPubkey != null) {
+    throw new Error('compute: a verifier is not paid');
+  }
   const prog = prepareProgram(opts.program);
   const priceSats = positiveInt(opts.priceSats, 'priceSats');
   const bondSats = positiveInt(opts.bondSats, 'bondSats');

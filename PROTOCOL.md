@@ -123,7 +123,7 @@ Example: a soft mesh opcode that carries a new Taproot policy can still **hard-f
 1. **AMP header** — `VERSION_NUMBER`, `HEADER_SIZE` (208), field offsets, `hash` / `preimage` semantics ([constants.js](constants.js), [types/message.js](types/message.js), [MESSAGE_BODY.md](docs/MESSAGE_BODY.md)). Keep C (`src/constants.h`) in lockstep ([C-JS-PARITY.md](docs/C-JS-PARITY.md)).
 2. **Opcode remap / reuse** — same numeric type, new meaning; or packing that renumbers existing codes.
 3. **Typed body schemas** for an existing first-class opcode ([messageBodyCodec](functions/messageBodyCodec.js) / Message field registries).
-4. **Beacon signing string / epoch digests** — [beaconFederationSigning.js](functions/beaconFederationSigning.js); threshold never meets or wrong seals.
+4. **Beacon signing string / epoch digests** — [types/beacon.js](types/beacon.js); threshold never meets or wrong seals.
 5. **Sidechain digest / clock formula** — [sidechainState.js](functions/sidechainState.js); Beacon observers diverge.
 6. **Chain tip rules** — `consensus: 'federation'|'gossip'|'pow'` mismatch on merge; federation `parent === tip` ([types/chain.js](types/chain.js), [CHAIN.md](docs/CHAIN.md)).
 7. **Taproot address identity** — `internalKeyMode` (`nums` vs `musig2`), program-run hashlock leaves ([policy.js](types/policy.js): `Policy.compile`, `Policy.withRunHashlock`). Overlay Hub Accept; do **not** freeze mode into Beacon genesis.
@@ -147,8 +147,7 @@ Example: a soft mesh opcode that carries a new Taproot policy can still **hard-f
 
 | Module | Soft hotspot | Hard hotspot |
 |--------|--------------|--------------|
-| `types/beacon.js` | Empty validators never ready | Epoch append / threshold / witness fail-closed semantics once validators set |
-| `functions/beaconFederationSigning.js` | — | `canonicalEpochForFederation` / `signingStringForBeaconEpoch` |
+| `types/beacon.js` | Empty validators never ready | Epoch append / threshold / witness fail-closed; `canonicalEpochForFederation` / `signingStringForBeaconEpoch` |
 | `functions/sidechainState.js` | Stricter path policy (reject patches) | `stateDigest` / `patchCommitmentDigestHex` / clock |
 | `functions/fabricProgramManifest.js` | Unknown program not run | Changing what feeds Beacon contracts / sidechain roots |
 | `types/chain.js` | Gossip union by id (local) | Federation tip parent rule; consensus mode mismatch |

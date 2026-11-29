@@ -5,7 +5,7 @@ const Key = require('../types/key');
 const Message = require('../types/message');
 const Peer = require('../types/peer');
 const sidechainState = require('../functions/sidechainState');
-const bfs = require('../functions/beaconFederationSigning');
+const bfs = require('../types/beacon');
 const { offlinePeerSettings } = require('./helpers/peer');
 
 function legacyBody (msg) {

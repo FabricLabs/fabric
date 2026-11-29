@@ -384,6 +384,17 @@ const OP_PUSHDATA1 = '4c';
 const OP_RETURN = '6a';
 const OP_EQUALVERIFY = '88';
 const OP_SEPARATOR = 'ab';
+const OP_IF = '63';
+const OP_NOTIF = '64';
+const OP_ELSE = '67';
+const OP_ENDIF = '68';
+const OP_VERIFY = '69';
+const OP_DROP = '75';
+const OP_TRUE = '51';
+const OP_FALSE = '00';
+const OP_CHECKSIGVERIFY = 'ad';
+/** First byte Bitcoin leaves unassigned after tapscript OP_NOP10 (0xb9). */
+const OP_VERIFY_MESSAGE = 'ba';
 
 // Peering
 const P2P_PORT = 7777;
@@ -791,6 +802,16 @@ module.exports = {
   OP_RETURN,
   OP_EQUALVERIFY,
   OP_SEPARATOR,
+  OP_IF,
+  OP_NOTIF,
+  OP_ELSE,
+  OP_ENDIF,
+  OP_VERIFY,
+  OP_DROP,
+  OP_TRUE,
+  OP_FALSE,
+  OP_CHECKSIGVERIFY,
+  OP_VERIFY_MESSAGE,
   P2P_GENERIC,
   P2P_PEER_GOSSIP,
   P2P_PEERING_OFFER,

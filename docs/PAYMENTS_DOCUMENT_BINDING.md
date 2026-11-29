@@ -34,7 +34,7 @@ Every document is advertised as a **`DocumentBlobIndex`** (Tree merkle over blob
 - Large files → many wire-sized blobs (default chunk ≤ AMP `MAX_MESSAGE_SIZE` budget — ~24 KiB raw per blob with the 32 KiB body cap)
 - `blobHashHex` = `SHA256(blob bytes)` (ciphertext bytes when sealed)
 - `merkleRootHex` = Fabric [`Tree`](../types/tree.js) root over those leaf hashes
-- **Priced / sealed:** inventory `contentHash` = `SHA256(K)` via [`documentSealedExchange`](../functions/documentSealedExchange.js); seller reveals `K` only after payment-hash match (Fabric) **or** by claiming the HTLC on-chain (buyer `/claimwatch` extracts `K` from the claim witness)
+- **Priced / sealed:** inventory `contentHash` = `SHA256(K)` via [`Document`](../types/document.js); seller reveals `K` only after payment-hash match (Fabric) **or** by claiming the HTLC on-chain (buyer `/claimwatch` extracts `K` from the claim witness)
 - **Per-blob sealed trees** ([`types/document.js`](../types/document.js)): one key `K_i` per blob, `paymentHashHex_i = SHA256(K_i)`. Over a **payment channel** the seller fulfills the HTLC with `K_i` itself (`ChannelBook({ preimageFor })`, `Peer#sealedBlobPreimageForPaymentHash`); the buyer learns the key from the `ChannelHtlcFulfill` and opens the held ciphertext (`Peer#openSealedBlobWithKey`). The channel HTLC **is** the payment-hash binding — no separate key-reveal body, and the key can never be clawed back because the HTLC settles atomically with its disclosure.
 - **Buyer-side reassembly** is keyed by `documentId | merkleRootHex`; frames whose root / `blobTotal` / origin disagree with that row (or with the purchase's `expectTransfer`) are rejected, and each held part keeps the seller's raw signed `P2P_FILE_SEND` frame for `wrong-bytes` fraud proofs ([`L1_DOCUMENT_EXCHANGE.md`](L1_DOCUMENT_EXCHANGE.md)).
 - **Unsealed per-blob:** `Document.blobPaymentHash` tagged hash — see [`types/document.js`](../types/document.js)
@@ -50,7 +50,7 @@ Hop budgets for private relay nest with monotone `maxSats` ([`types/documentBook
 | `documentPaymentHash` | **`resolveDocumentContentHashHex`**, alias normalize, re-exports |
 | `publishedDocumentEnvelope` | Unsigned envelope + legacy `purchaseContentHashHex` |
 | `Htlc` (`types/htlc`) | P2TR build / fund hints / claim+refund PSBTs / `extractPreimage` / `refundMature` / `validateOffer` |
-| `documentSealedExchange` | AES-GCM seal; `paymentHashHexFromKey`; sealed sale helpers |
+| `Document` | AES-GCM seal; `paymentHashHexFromKey`; sealed sale helpers |
 | `DocumentBook` | Offer book, purchase sessions, private request relay |
 | `walletTransactionWatch` | Block/mempool classification against multi-seed wallet watch set |
 | `Wallet.loadSeed` / `watchHtlc` / `ingestBitcoinBlock` | Key collection + on-chain watch |

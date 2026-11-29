@@ -3,7 +3,7 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const Key = require('../types/key');
-const de = require('../functions/beaconFederationSigning');
+const de = require('../types/beacon');
 const { jsonSafe, stableStringify } = require('../functions/fabricCanonicalJson');
 const { parseDistributedManifestV1 } = require('../functions/fabricProgramManifest');
 const sc = require('../functions/sidechainState');

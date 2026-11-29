@@ -11,7 +11,7 @@ const {
   BLOB_QUOTE_TYPE,
   SCHEME,
   CONVERGENT_SCHEME
-} = require('../functions/documentSealedExchange');
+} = require('../types/document');
 const DocumentBook = require('../types/documentBook');
 const Message = require('../types/message');
 const { HTLC_MINIMUM_SATS } = require('../constants');
@@ -469,7 +469,7 @@ describe('types/document (sealed blob tree)', function () {
     });
 
     it('rows written by older versions move keys and ciphertext out of _state on first use', function () {
-      const seller = new Peer({ listen: false });
+      const seller = new Peer({ listen: false, sealedBlobPaymentMode: 'static' });
       const doc = Document.seal(crypto.randomBytes(3000), { chunkBytes: 2048 });
       seller._state.content.documentSealedBlobs = {
         old: {
@@ -485,8 +485,16 @@ describe('types/document (sealed blob tree)', function () {
       assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(doc.paymentHashFor(1)).keyHex, doc.keyFor(1));
     });
 
-    it('static payment hashes: an under-paying HTLC gets no preimage', function () {
+    it('private is the default: the static hash is not a preimage', function () {
       const seller = new Peer({ listen: false });
+      const doc = Document.seal(crypto.randomBytes(3000), { chunkBytes: 2048 });
+      seller.publishSealedDocument(doc, { rateSats: RATE });
+      assert.strictEqual(seller.settings.sealedBlobPaymentMode, 'private');
+      assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(doc.paymentHashFor(0), { amountSats: RATE }), null);
+    });
+
+    it('static payment hashes: an under-paying HTLC gets no preimage', function () {
+      const seller = new Peer({ listen: false, sealedBlobPaymentMode: 'static' });
       const doc = Document.seal(crypto.randomBytes(3000), { chunkBytes: 2048 });
       seller.publishSealedDocument(doc, { rateSats: RATE });
       const ph = doc.paymentHashFor(0);

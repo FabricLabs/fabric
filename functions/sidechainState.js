@@ -20,10 +20,9 @@ const { applyPatch, validate } = require('fast-json-patch');
 const fabricCanonicalJson = require('./fabricCanonicalJson');
 const { jsonSafe, stableStringify } = fabricCanonicalJson;
 const keyHasPrivateSigningMaterial = require('../types/key').hasPrivateSigningMaterial;
-const {
-  signingStringForBeaconEpoch,
-  verifyFederationWitnessOnMessage
-} = require('./beaconFederationSigning');
+function beaconSigning () {
+  return require('../types/beacon');
+}
 
 const SIDECHAIN_STATE_TAG = require('../types/key').TAGS.SIDECHAIN_STATE;
 
@@ -675,8 +674,8 @@ function verifyEpochChainFederationWitnesses (epochChain, validators, threshold)
   const chain = Array.isArray(epochChain) ? epochChain : [];
   for (const e of chain) {
     if (!e || e.type !== 'BEACON_EPOCH' || !e.payload) continue;
-    const buf = Buffer.from(signingStringForBeaconEpoch(e.payload), 'utf8');
-    const ok = verifyFederationWitnessOnMessage(buf, e.federationWitness, pubs, thr);
+    const buf = Buffer.from(beaconSigning().signingStringForBeaconEpoch(e.payload), 'utf8');
+    const ok = beaconSigning().verifyFederationWitnessOnMessage(buf, e.federationWitness, pubs, thr);
     if (!ok) {
       failures.push({
         clock: e.payload.clock,
@@ -797,7 +796,7 @@ function buildFederationWitnessForSidechainPatch ({ proposal, signKey, validator
 function verifySidechainPatchWitness (proposal, witness, validators, threshold) {
   if (!witness) return false;
   const msgBuf = Buffer.from(signingStringForSidechainStatePatch(proposal), 'utf8');
-  return verifyFederationWitnessOnMessage(msgBuf, witness, validators, threshold, undefined, SIDECHAIN_STATE_TAG);
+  return beaconSigning().verifyFederationWitnessOnMessage(msgBuf, witness, validators, threshold, undefined, SIDECHAIN_STATE_TAG);
 }
 
 /**

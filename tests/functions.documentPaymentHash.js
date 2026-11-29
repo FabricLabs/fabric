@@ -8,7 +8,7 @@ const {
   purchaseContentHashHex,
   paymentHashHexFromKey
 } = require('../functions/documentPaymentHash');
-const { prepareSealedSale } = require('../functions/documentSealedExchange');
+const { prepareSealedSale } = require('../types/document');
 const Document = require('../types/document');
 
 describe('functions/documentPaymentHash', function () {

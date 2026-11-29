@@ -2176,7 +2176,7 @@ const KEYED_LAYOUTS = Object.freeze({
       { path: 'proof', field: 'proof', kind: 'json' }
     ]
   },
-  // `{ type: 'DocumentContentKeyReveal', object }` (functions/documentSealedExchange).
+  // `{ type: 'DocumentContentKeyReveal', object }` (`Document` key reveal).
   DOCUMENT_KEY_REVEAL: {
     envelope: true,
     keys: [

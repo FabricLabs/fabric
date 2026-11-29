@@ -106,7 +106,7 @@ alone. Pure parts: `DocumentBook.createBid` / `readBid` / `createAsk` /
 | CLI contracts | Implemented | `/contracts` lists sessions + shell packs; interfaces model in `CONTRACTS.md`; `debug` off by default |
 | Private paid relay | Implemented | Budgeted `DocumentRequest` rewritten with reduced `maxSats`; `/relayfees`; reverse-route map |
 | Payment hash path | Implemented | `documentPaymentHash.resolveDocumentContentHashHex` shared by Peer, CLI, Hub, HTTP 402 |
-| HTLC builders | In `@fabric/core` | `Htlc` (`types/htlc`) / `documentSealedExchange` |
+| HTLC builders | In `@fabric/core` | `Htlc` (`types/htlc`) / `Document` |
 
 ## CLI flows
 
@@ -214,7 +214,7 @@ node tests/simulator/run.js --scenario document-swarm
 
 ## Shared modules (`@fabric/core/functions`)
 - `types/htlc.js` — P2TR HTLC + claim-preimage extract + refund maturity + offer validation
-- `documentSealedExchange.js` — AES-GCM content key (convergent `convergentKey` / `convergentIv`, or random) + sealed sale + `openWithClaimPreimage`
+- `types/document.js` — AES-GCM content key (convergent `convergentKey` / `convergentIv`, or random) + sealed sale + `openWithClaimPreimage`
 - `types/document.js` — split / tree / reassemble statics; `types/documentBlobTransferBook.js` — buyer `DocumentBlobTransferBook`
 - `types/documentBook.js` — ranked offer book, purchase sessions, private request relay, inventory paging
 - `documentPaymentHash.js` — single `contentHashHex` resolver (sealed / envelope / blob)

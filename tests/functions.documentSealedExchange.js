@@ -1,6 +1,11 @@
 'use strict';
 
 const assert = require('assert');
+const crypto = require('crypto');
+const bitcoin = require('bitcoinjs-lib');
+const Channel = require('../types/channel');
+const Key = require('../types/key');
+const { signerFromPriv32 } = require('../types/htlc');
 const {
   prepareSealedSale,
   advertiseSealedDocument,
@@ -15,11 +20,14 @@ const {
   writeContentKey,
   sealPlaintext,
   openCiphertext,
+  sealKeyForBuyer,
+  openKeyForBuyer,
+  privateChunkPayment,
   convergentKey,
   convergentIv,
   isConvergentKey,
   CONVERGENT_SCHEME
-} = require('../functions/documentSealedExchange');
+} = require('../types/document');
 
 describe('functions/documentSealedExchange', function () {
   it('convergent sealing is deterministic per content and scope', function () {
@@ -111,7 +119,7 @@ describe('functions/documentSealedExchange', function () {
   });
 
   it('isWellFormedKeyReveal requires SHA256(key) === paymentHashHex', function () {
-    const { isWellFormedKeyReveal, paymentHashHexFromKey } = require('../functions/documentSealedExchange');
+    const { isWellFormedKeyReveal, paymentHashHexFromKey } = require('../types/document');
     const keyHex = 'ab'.repeat(32);
     const paymentHashHex = paymentHashHexFromKey(keyHex);
     assert.strictEqual(isWellFormedKeyReveal({
@@ -135,7 +143,7 @@ describe('functions/documentSealedExchange', function () {
   it('openWithClaimPreimage opens using HTLC claim preimage', function () {
     const {
       openWithClaimPreimage
-    } = require('../functions/documentSealedExchange');
+    } = require('../types/document');
     const plain = Buffer.from('claim-open', 'utf8');
     const sale = prepareSealedSale(plain);
     const opened = openWithClaimPreimage({
@@ -183,5 +191,192 @@ describe('functions/documentSealedExchange', function () {
 
     mem.set(contentKeyStorePath('doc-bad'), '{"keyHex":"zz"}');
     assert.strictEqual(readContentKey(fs, 'doc-bad'), null);
+  });
+});
+
+function channelParty () {
+  const key = new Key();
+  const priv = Buffer.isBuffer(key.private) ? key.private : Buffer.from(key.private);
+  const pub = Buffer.from(signerFromPriv32(priv).publicKey).toString('hex');
+  const address = bitcoin.payments.p2wpkh({
+    pubkey: Buffer.from(pub, 'hex'),
+    network: bitcoin.networks.regtest
+  }).address;
+  return { priv, pub, address };
+}
+
+/** Open regtest channel. The funder (A) can transfer. */
+function openChannel () {
+  const a = channelParty();
+  const b = channelParty();
+  const capacity = 100000;
+  const fee = 500;
+  const toSelfDelay = 6;
+  const fundingA = Channel.buildFunding({
+    network: 'regtest',
+    localPubkey: a.pub,
+    remotePubkey: b.pub,
+    expireAfter: 5000,
+    capacitySats: capacity,
+    toSelfDelay
+  });
+  const fundingB = Channel.buildFunding({
+    network: 'regtest',
+    localPubkey: b.pub,
+    remotePubkey: a.pub,
+    expireAfter: 5000,
+    capacitySats: capacity,
+    funder: 'remote',
+    toSelfDelay
+  });
+  const tx = new bitcoin.Transaction();
+  tx.addInput(crypto.randomBytes(32), 0);
+  tx.addOutput(bitcoin.address.toOutputScript(fundingA.address, bitcoin.networks.regtest), BigInt(capacity));
+  const fundedTxHex = tx.toHex();
+  const anchors = 2 * Channel.DEFAULTS.anchorSats;
+  const open = capacity - fee - anchors;
+  const base = { tipHeight: () => 100, fundingConfirmed: true, feeSats: fee, fundedTxHex };
+  const A = new Channel.Session(Object.assign({
+    funding: fundingA,
+    localPrivateKey: a.priv,
+    localSats: open,
+    remoteSats: 0,
+    localAddress: a.address,
+    remoteAddress: b.address
+  }, base));
+  const B = new Channel.Session(Object.assign({
+    funding: fundingB,
+    localPrivateKey: b.priv,
+    localSats: 0,
+    remoteSats: open,
+    localAddress: b.address,
+    remoteAddress: a.address,
+    policy: { minToSelfDelay: 1 }
+  }, base));
+  Channel.exchange(A, B, A.open());
+  assert.strictEqual(A.status, 'open');
+  assert.strictEqual(B.status, 'open');
+  return { A, B };
+}
+
+describe('private chunk payment', function () {
+  const documentId = 'doc-private-chunk-9f3a';
+  const plain = Buffer.from('chunk the buyer already holds', 'utf8');
+
+  function sale () {
+    const sealed = sealPlaintext(plain);
+    return {
+      plain,
+      keyHex: sealed.key.toString('hex'),
+      ciphertext: sealed.ciphertext,
+      iv: sealed.encryption.iv,
+      blobHashHex: sealed.contentSha256,
+      merkleRootHex: crypto.randomBytes(32).toString('hex')
+    };
+  }
+
+  it('the buyer recovers K and a third key cannot', function () {
+    const seller = new Key();
+    const buyer = new Key();
+    const other = new Key();
+    const chunk = sale();
+    const pay = privateChunkPayment({
+      amountSats: 40,
+      keyHex: chunk.keyHex,
+      documentId,
+      merkleRootHex: chunk.merkleRootHex,
+      blobIndex: 2,
+      buyerPubkey: buyer.pubkey,
+      sellerPrivateKey: seller.private
+    });
+    assert.strictEqual(pay.transfer.amountSats, 40);
+    assert.strictEqual(pay.sealed.ref, pay.transfer.ref);
+    assert.ok(!Object.prototype.hasOwnProperty.call(pay.sealed, 'documentId'));
+    assert.ok(!Object.prototype.hasOwnProperty.call(pay.transfer, 'documentId'));
+    const opened = openKeyForBuyer({
+      sealed: pay.sealed,
+      buyerPrivateKey: buyer.private,
+      ciphertext: chunk.ciphertext,
+      iv: chunk.iv,
+      blobHashHex: chunk.blobHashHex
+    });
+    assert.strictEqual(opened.ok, true, opened.error);
+    assert.strictEqual(opened.keyHex, chunk.keyHex);
+    assert.strictEqual(opened.documentId, documentId);
+    assert.strictEqual(opened.blobIndex, 2);
+    assert.ok(opened.plaintext.equals(plain));
+    const refused = openKeyForBuyer({
+      sealed: pay.sealed,
+      buyerPrivateKey: other.private,
+      ciphertext: chunk.ciphertext,
+      iv: chunk.iv,
+      blobHashHex: chunk.blobHashHex
+    });
+    assert.strictEqual(refused.ok, false);
+  });
+
+  it('rebinding the package to a different ref fails authentication', function () {
+    const seller = new Key();
+    const buyer = new Key();
+    const chunk = sale();
+    const pay = privateChunkPayment({
+      amountSats: 40,
+      keyHex: chunk.keyHex,
+      documentId,
+      merkleRootHex: chunk.merkleRootHex,
+      blobIndex: 0,
+      buyerPubkey: buyer.pubkey,
+      sellerPrivateKey: seller.private
+    });
+    const rebound = openKeyForBuyer({
+      sealed: pay.sealed,
+      ref: pay.transfer.ref + 'ff',
+      buyerPrivateKey: buyer.private,
+      ciphertext: chunk.ciphertext,
+      iv: chunk.iv,
+      blobHashHex: chunk.blobHashHex
+    });
+    assert.strictEqual(rebound.ok, false);
+    const swapped = sealKeyForBuyer({
+      keyHex: chunk.keyHex,
+      documentId,
+      merkleRootHex: chunk.merkleRootHex,
+      blobIndex: 0,
+      buyerPubkey: buyer.pubkey,
+      sellerPrivateKey: seller.private,
+      ref: 'not-the-transfer-ref'
+    });
+    const wrong = openKeyForBuyer({
+      sealed: swapped,
+      ref: pay.transfer.ref,
+      buyerPrivateKey: buyer.private,
+      ciphertext: chunk.ciphertext,
+      iv: chunk.iv
+    });
+    assert.strictEqual(wrong.ok, false);
+  });
+
+  it('a channel transfer body carries the ref and the amount, not K or the document id', function () {
+    const seller = new Key();
+    const buyer = new Key();
+    const chunk = sale();
+    const pay = privateChunkPayment({
+      amountSats: 40,
+      keyHex: chunk.keyHex,
+      documentId,
+      merkleRootHex: chunk.merkleRootHex,
+      blobIndex: 1,
+      buyerPubkey: buyer.pubkey,
+      sellerPrivateKey: seller.private
+    });
+    const { A } = openChannel();
+    const body = A.transfer(pay.transfer);
+    const encoded = JSON.stringify(body);
+    assert.strictEqual(body.transfer.ref, pay.transfer.ref);
+    assert.strictEqual(body.transfer.amountSats, 40);
+    assert.ok(encoded.includes(pay.transfer.ref));
+    assert.ok(!encoded.includes(chunk.keyHex));
+    assert.ok(!encoded.includes(documentId));
+    assert.ok(!encoded.includes(chunk.merkleRootHex));
   });
 });

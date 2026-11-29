@@ -67,7 +67,7 @@ it does not cancel on-chain HTLCs, open sessions, or Hub-registry publishes.
 ## Related modules
 - HTLC — [`types/htlc.js`](../types/htlc.js)
 - Purchase sessions / offer book — [`types/documentBook.js`](../types/documentBook.js)
-- Sealed document sale — [`functions/documentSealedExchange.js`](../functions/documentSealedExchange.js)
+- Sealed document sale — [`types/document.js`](../types/document.js)
 - L1 binding — [L1_DOCUMENT_EXCHANGE.md](L1_DOCUMENT_EXCHANGE.md), [PAYMENTS_DOCUMENT_BINDING.md](PAYMENTS_DOCUMENT_BINDING.md)
 - Namespaces — [APPLICATION_NAMESPACES.md](APPLICATION_NAMESPACES.md)
 - Programs — [PROGRAM.md](PROGRAM.md)
@@ -152,6 +152,7 @@ Minimum fields for a 0.1 ARC genesis (extensible; unknown fields ignored by core
 - **`primitives.messageTypes`**: ingest MUST reject `CONTRACT_MESSAGE` body `type` values not listed (apps may subclass catalogs only by publishing a new genesis or an authorized primitive-extend message — TBD; default fail-closed).
 - **`primitives.deliverySync`**: optional synchronization filter for which body types open per-reader `MessageReceived` / `MessageReceipt` 2PC rows (`mode`: `all` | `none` | `include` | `exclude`). Delivery ACK types never open a new pending row.
 - **`primitives.opcodes`**: Machine / Program opcode allow-list when the ARC exposes a program interface. Enforced by `Machine.setAllowedOpcodes` / `applyGenesisOpcodes` / `loadProgram({ genesis })` (fail closed when non-empty).
+- **`.script`**: the human-readable executable definition. One opcode per line, Bitcoin script plus Fabric extensions (`OP_PUSH`, `OP_IF` with an immediate). The JSON genesis stays the wire body (members, spend policy, anchor). `fabric run <file.script>` is the CLI that streams it. See [PROGRAM.md](PROGRAM.md).
 - **`members`**: initial tip roster. Later changes only via authorized `GroupChange` / grant messages (see §4).
 - **`spendPolicy`**: input to `Policy` / `Contract#toTaprootContract`. Fail closed on invalid threshold, CSV range, CLTV BIP65 boundary (see PR #183).
 - **`bitcoinAnchor.blockHash`**: **required** for public-network ARCs; MUST be a known Bitcoin best-block hash at publish time (or last accepted tip when re-anchoring).
