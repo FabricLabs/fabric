@@ -118,7 +118,7 @@ describe('@fabric/core/types/identity', function () {
       const seed = bip39.mnemonicToSeedSync(SAMPLE.seed);
       const root = new BIP32(ecc).fromSeed(seed);
       const fabricNode = root.derivePath(FABRIC_KEY_DERIVATION_PATH);
-      const msgHash = require('../functions/taggedHash')('Fabric/Sign', Buffer.from(message));
+      const msgHash = require('../types/hash256').tagged('Fabric/Sign', Buffer.from(message));
       const expectedSig = nobleSchnorr.sign(msgHash, fabricNode.privateKey, Buffer.alloc(32));
       const xOnlyPubkey = Buffer.from(
         secp256k1.getPublicKey(fabricNode.privateKey, true)

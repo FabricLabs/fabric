@@ -137,9 +137,15 @@ const bip39 = require('../functions/bip39');
  * @fileoverview Classify FABRIC_XPRV / FABRIC_SEED / FABRIC_MNEMONIC material.
  */
 
-/** BIP32 `fromSeed` minimum length. */
+/**
+ * BIP32 `fromSeed` minimum length.
+ * @private
+ */
 const MIN_SEED_BYTES = 16;
-/** BIP32 `fromSeed` maximum length (BIP39 `mnemonicToSeed` is 64). */
+/**
+ * BIP32 `fromSeed` maximum length (BIP39 `mnemonicToSeed` is 64).
+ * @private
+ */
 const MAX_SEED_BYTES = 64;
 
 /**
@@ -147,6 +153,7 @@ const MAX_SEED_BYTES = 64;
  *
  * @param {*} value
  * @returns {Buffer|null}
+ * @private
  */
 function parseRawSeedHex (value) {
   if (value == null) return null;
@@ -172,6 +179,7 @@ function parseRawSeedHex (value) {
 /**
  * @param {*} value
  * @returns {Object} `kind` plus at most one of `xprv`, `seed`, `mnemonic`
+ * @private
  */
 function classifyFabricKeyMaterial (value) {
   const trimmed = value == null ? '' : String(value).trim();
@@ -194,6 +202,7 @@ function classifyFabricKeyMaterial (value) {
  *
  * @param {*} value
  * @returns {Object} `kind` plus `xprv`, `xpub`, or `public`
+ * @private
  */
 function classifyFabricIdentityEnvValue (value) {
   const trimmed = value == null ? '' : String(value).trim();
@@ -219,6 +228,7 @@ function classifyFabricIdentityEnvValue (value) {
  *
  * @param {NodeJS.ProcessEnv} [env]
  * @returns {Object|null} Key settings with `xprv`, `seed`, or `mnemonic`
+ * @private
  */
 function keySettingsFromEnv (env = process.env) {
   const identitySlot = classifyFabricIdentityEnvValue((env && env.FABRIC_XPRV) || '');
@@ -264,7 +274,6 @@ const keyMaterial = {
 const bip32Module = require('../functions/bip32');
 const BIP32 = bip32Module.default;
 const BIP32_DEFAULT_NETWORK = bip32Module.DEFAULT_NETWORK;
-const bip49 = require('../functions/bip49');
 const bip85 = require('../functions/bip85');
 /**
  * secp256k1 public key hex forms: compressed (`02`/`03` || x, 66 hex) and
@@ -277,6 +286,7 @@ const bip85 = require('../functions/bip85');
  * Normalize to lowercase 64-hex x-only (accepts compressed 02/03||x).
  * @param {*} hex
  * @returns {string|null}
+ * @private
  */
 function pubkeyXOnly (hex) {
   const s = String(hex || '').toLowerCase().replace(/^0x/, '');
@@ -289,6 +299,7 @@ function pubkeyXOnly (hex) {
  * Compressed 33-byte pubkey hex from x-only or compressed input.
  * @param {*} hex
  * @returns {string|null}
+ * @private
  */
 function pubkeyCompressed (hex) {
   const s = String(hex || '').toLowerCase().replace(/^0x/, '');
@@ -320,6 +331,7 @@ function pubkeyCompressed (hex) {
  * @param {*} a
  * @param {*} b
  * @returns {boolean}
+ * @private
  */
 function pubkeysMatch (a, b) {
   const xa = pubkeyXOnly(a);
@@ -333,6 +345,7 @@ function pubkeysMatch (a, b) {
  * through lowercased, so it never returns null (`''` for none).
  * @param {string|Buffer|null|undefined} pk
  * @returns {string}
+ * @private
  */
 function normalizePeerPubkeyHex (pk) {
   if (pk == null) return '';
@@ -363,6 +376,7 @@ const pubkeyHelpers = {
  *
  * @param {object|null|undefined} signKey
  * @returns {boolean}
+ * @private
  */
 function keyHasPrivateSigningMaterial (signKey) {
   if (!signKey || signKey.private == null) return false;
@@ -392,8 +406,23 @@ const SIGNING_TAGS = Object.freeze({
   FEDERATION_INVITE: 'Fabric/FederationInvite'
 });
 const { payments } = require('bitcoinjs-lib');
-const { p2shP2wpkhPayment } = bip49;
-const { encodeSegwitAddress } = require('../functions/bech32');
+
+function p2shP2wpkhPayment (opts = {}) {
+  const bitcoin = require('bitcoinjs-lib');
+  const { asCompressedPubkey } = require('./policy');
+  const pubkey = asCompressedPubkey(opts.pubkey);
+  const network = opts.network || bitcoin.networks.bitcoin;
+  const redeem = bitcoin.payments.p2wpkh({ pubkey, network });
+  return bitcoin.payments.p2sh({ redeem, network });
+}
+
+function p2shP2wpkhAddress (opts = {}) {
+  const pay = p2shP2wpkhPayment(opts);
+  if (!pay.address) throw new Error('BIP49 address derivation failed');
+  return pay.address;
+}
+
+const { encodeSegwitAddress } = require('./bech32');
 
 // Fabric Dependencies
 const Actor = require('./actor');
@@ -1148,7 +1177,7 @@ Key.Mnemonic.toEntropy = bip39.mnemonicToEntropy;
 Key.Mnemonic.toSeed = bip39.mnemonicToSeed;
 Key.Mnemonic.toSeedSync = bip39.mnemonicToSeedSync;
 
-Key.BIP49 = bip49;
+Key.BIP49 = { p2shP2wpkhPayment, p2shP2wpkhAddress };
 Key.BIP85 = bip85;
 Key.Base58 = base58;
 
@@ -1776,7 +1805,10 @@ const operatorIdentity = (function () {
   const classifyFabricKeyMaterial = keyMaterial.classifyFabricKeyMaterial;
   const classifyFabricIdentityEnvValue = keyMaterial.classifyFabricIdentityEnvValue;
   const keySettingsFromEnv = keyMaterial.keySettingsFromEnv;
-/** @private copies a non-empty `passphrase` (or `password`) from `bag` onto `out` */
+/**
+ * Copy a non-empty `passphrase` (or `password`) from `bag` onto `out`.
+ * @private
+ */
 function withPassphrase (out, bag) {
   if (!out || !bag || typeof bag !== 'object') return out;
   const passphrase = bag.passphrase != null ? bag.passphrase : bag.password;
@@ -1902,3 +1934,41 @@ function resolveFabricOperatorKeySettings (env = process.env, opts = {}) {
 })();
 Key.Operator = operatorIdentity;
 Object.assign(Key, operatorIdentity);
+
+function loadIdentityFromWalletFile (opts = {}) {
+  const os = require('os');
+  const path = require('path');
+  const Environment = require('./environment');
+  const home = opts.home || process.env.HOME || os.homedir();
+  const store = opts.store || path.join(home, '.fabric');
+  const walletPath = opts.walletPath || path.join(store, 'wallet.json');
+  const environment = new Environment({
+    home,
+    path: walletPath,
+    store
+  });
+  try {
+    environment.loadWallet({
+      password: opts.password || environment.readVariable('FABRIC_PASSWORD'),
+      fromFile: true
+    });
+  } catch (_) {
+    return null;
+  }
+  if (!environment.wallet || !environment.wallet.key || !environment.wallet.key.xprv) {
+    return null;
+  }
+  const walletKey = environment.wallet.key;
+  const seedRaw = walletKey.seed ? String(walletKey.seed) : '';
+  const classified = Key.Material.classifyFabricKeyMaterial(seedRaw);
+  return {
+    mnemonic: classified.kind === 'mnemonic'
+      ? classified.mnemonic
+      : (walletKey.mnemonic ? String(walletKey.mnemonic) : null),
+    seed: classified.kind === 'seedHex' ? classified.seed : (classified.kind === 'mnemonic' ? null : (seedRaw || null)),
+    xprv: walletKey.xprv,
+    xpub: walletKey.xpub || null
+  };
+}
+Key.loadIdentityFromWalletFile = loadIdentityFromWalletFile;
+

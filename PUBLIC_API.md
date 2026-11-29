@@ -7,8 +7,15 @@ experiments and demos.
 **Bitcoin-settled document market helpers**, and **local** `Program` / `Machine`
 execution. Distributed Beacon / federation orchestration is Hub-composed and
 **experimental**. This package is **not** a sandboxed remote contract VM —
-`Machine.define` still binds host JavaScript; blinded-execution helpers are a
-**composition scaffold** (digests + BIP340 decisions), not Yao GC/OT.
+untrusted `fabric-execution` programs run on a Worker thread (`Machine.runIsolated`
+in `types/machine.js`: `worker_threads` on Node, a browser `Worker` otherwise)
+with no parent environment and no host `define()` functions. A synchronous
+verifier blocks on Node and fails closed in the browser; `Machine.runProgram`
+awaits the worker. A local `Machine.define` / `{ trusted: true }` run still
+binds host JavaScript in this process.
+Blinded-execution helpers are a **composition scaffold** (digests + BIP340
+decisions), not Yao GC/OT. New blinded-execution publishes set
+`spendPolicy.requireProgramRun`; that flag is not part of the Taproot tree.
 
 ## Canonical imports
 
@@ -30,7 +37,7 @@ execution. Distributed Beacon / federation orchestration is Hub-composed and
 | Publish envelope | `@fabric/core/functions/publishedDocumentEnvelope` | DocumentPublish binding |
 | Payment hash | `@fabric/core/functions/documentPaymentHash` | `contentHashHex` |
 | Onion forward | `@fabric/core/functions/fabricOnion` | `P2P_FORWARD` wrap / decode; `Peer#sendOnion` |
-| Gossip catalog | `@fabric/core/functions/gossipNetwork` | Public flood vs directed/session; `gossipRelayPeerSettings` (ambient stub `functions/gossipNetwork.d.ts`) |
+| Gossip catalog | `@fabric/core/functions/gossipNetwork` | Public flood vs directed/session; `gossipRelayPeerSettings` |
 | AMP parent | `@fabric/core/types/message` | `Message.ZERO_PARENT`, `normalizeParent`, `setMessageParent`, … for header `parent` (previous `Message.id` or genesis zeros) |
 | Programs | `@fabric/core/types/program` | Multi-language artifact |
 | Local VM | `@fabric/core/types/machine` | Opcode runner (host-defined ops) |
@@ -47,8 +54,7 @@ execution. Distributed Beacon / federation orchestration is Hub-composed and
 requires; do not rely on `Fabric.*` statics in production.
 
 Password-sealed JSON and in-memory lock sessions (CLI / setup wallets):
-`@fabric/core/functions/sealedBlob`, `@fabric/core/functions/identityLock`
-(ambient stubs `functions/sealedBlob.d.ts` / `functions/identityLock.d.ts`).
+`@fabric/core/functions/sealedBlob`, `@fabric/core/functions/identityLock`.
 New seals use 600000 PBKDF2 iterations; `needsReseal` flags older envelopes
 (which still open) so callers seal them again on unlock.
 
@@ -108,9 +114,8 @@ with `Peer#seedDocument`. These market surfaces are experimental.
 
 ## TypeScript
 
-`package.json` `"types"` points at `types/fabric.d.ts` (facade). Leaf modules ship
-ambient stubs under `types/*.d.ts` and `functions/*.d.ts` for the canonical set
-above; **runtime `.js` files remain authoritative**.
+`package.json` `"types"` points at `types/fabric.d.ts` (facade). Per-module
+`.d.ts` stubs are not shipped. **Runtime `.js` files remain authoritative**.
 
 ## Packaging
 

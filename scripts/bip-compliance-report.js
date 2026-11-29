@@ -113,7 +113,7 @@ const EVALUATION_SUITE = [
     layer: 'Applications',
     adoption: 'common',
     why: 'Wrapped SegWit path — still seen in older wallets / migrations.',
-    patterns: ["m/49'", 'BIP49', 'p2sh-p2wpkh', 'p2shP2wpkh', 'bitcoinBip49ReceiveDerivationPath', 'functions/bip49'],
+    patterns: ["m/49'", 'BIP49', 'p2sh-p2wpkh', 'p2shP2wpkh', 'bitcoinBip49ReceiveDerivationPath', 'Key.BIP49'],
     expected: { core: 'strong', hub: 'absent', passport: 'absent', application: 'absent' },
     notes: 'Named m/49\' path templates plus p2sh-p2wpkh payment helper (BIP-49 testnet vector). Default funds path is BIP-84.'
   },
@@ -135,7 +135,7 @@ const EVALUATION_SUITE = [
     layer: 'Applications',
     adoption: 'common',
     why: 'Lexicographic pubkey sort for deterministic multisig scripts.',
-    patterns: ['BIP67', 'functions/bip67', 'sortPubkeysBip67', 'lexicographically sorted', 'sorted validator', 'sorted keys', 'sortPub'],
+    patterns: ['BIP67', 'sortPubkeysBip67', 'sortPubkeysBip67', 'lexicographically sorted', 'sorted validator', 'sorted keys', 'sortPub'],
     expected: { core: 'strong', hub: 'partial', passport: 'n/a', application: 'strong' },
     notes: 'Named sortPubkeysBip67; Policy k-of-n leaves, ARC spend keys, and Beacon validators use it.'
   },
@@ -210,7 +210,7 @@ const EVALUATION_SUITE = [
     layer: 'Applications',
     adoption: 'common',
     why: 'Wallet fee-bumping interoperability via sequence signaling.',
-    patterns: ['BIP125', 'functions/bip125', 'sequenceSignalsOptInRbf', 'BIP125_SEQUENCE_RBF', 'RBF', 'replace-by-fee', 'replaceByFee'],
+    patterns: ['BIP125', 'BIP125_SEQUENCE_RBF', 'sequenceSignalsOptInRbf', 'BIP125_SEQUENCE_RBF', 'RBF', 'replace-by-fee', 'replaceByFee'],
     expected: { core: 'partial', hub: 'dependent', passport: 'absent', application: 'absent' },
     notes: 'Named nSequence helpers. Inventory HTLC refunds use locktime-only (MAX-1), which does not signal RBF. Spends are not RBF by default.'
   },
@@ -242,7 +242,7 @@ const EVALUATION_SUITE = [
     layer: 'Applications',
     adoption: 'universal',
     why: 'bc1q encoding for SegWit v0.',
-    patterns: ['functions/bech32', 'BIP 173', 'BIP173', 'bech32', 'segwit_addr'],
+    patterns: ['types/bech32', 'BIP 173', 'BIP173', 'bech32', 'segwit_addr'],
     expected: { core: 'full', hub: 'strong', passport: 'strong', application: 'strong' }
   },
   {

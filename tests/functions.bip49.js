@@ -11,7 +11,7 @@ const {
   BITCOIN_KEY_DERIVATION_PATH,
   bitcoinBip49ReceiveDerivationPath
 } = require('../constants');
-const { p2shP2wpkhAddress, p2shP2wpkhPayment } = require('../functions/bip49');
+const { p2shP2wpkhAddress, p2shP2wpkhPayment } = require('../types/key').BIP49;
 
 describe('@fabric/core/functions/bip49', function () {
   it('keeps default funds path on BIP-84', function () {

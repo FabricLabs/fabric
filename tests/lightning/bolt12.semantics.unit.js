@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const bs = require('../../functions/bolt12Semantics');
+const bs = require('../../services/lightning').Bolt12Semantics;
 
 describe('@fabric/core/functions/bolt12Semantics', function () {
   it('classifyDecodedBolt12 recognizes CLN-style type strings', function () {

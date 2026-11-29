@@ -7,7 +7,7 @@ const ecc = require('../types/ecc');
 const Htlc = require('../types/htlc');
 const publishedDocumentEnvelope = require('../functions/publishedDocumentEnvelope');
 const { networkForFabricName } = require('../types/policy');
-const { BIP125_SEQUENCE_LOCKTIME_ONLY, sequenceSignalsOptInRbf } = require('../functions/bip125');
+const { BIP125_SEQUENCE_LOCKTIME_ONLY, sequenceSignalsOptInRbf } = require('../types/policy');
 const vectors = require('./fixtures/htlc-vectors.json');
 
 bitcoin.initEccLib(ecc);

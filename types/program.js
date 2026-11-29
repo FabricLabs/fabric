@@ -16,8 +16,144 @@ const Circuit = require('./circuit');
 const Script = require('./script');
 const Hash256 = require('./hash256');
 const fabricCanonicalJson = require('../functions/fabricCanonicalJson');
-const { FABRIC_PROGRAM_RUN_KIND } = require('../functions/executionRunBridge');
 const { jsonSafe } = fabricCanonicalJson;
+
+const EXECUTION_RUN_KIND = 'ExecutionRun';
+const FABRIC_PROGRAM_RUN_KIND = 'FabricProgramRun';
+
+/**
+ * @param {object} [result]
+ * @returns {{ ok: boolean, stepsExecuted: number|null, error: string|null, trace: any[], stack: any[] }}
+ */
+function normalizeExecutionResult (result) {
+  const r = result && typeof result === 'object' ? result : {};
+  return {
+    ok: !!r.ok,
+    stepsExecuted: r.stepsExecuted != null ? Number(r.stepsExecuted) : null,
+    error: r.ok ? null : (r.error != null ? String(r.error) : null),
+    trace: Array.isArray(r.trace) ? r.trace : [],
+    stack: Array.isArray(r.stack) ? r.stack : []
+  };
+}
+
+/**
+ * Legacy Hub digest: SHA-256 over canonical ExecutionRun body (contractId-scoped).
+ * @param {string} contractId
+ * @param {object} result
+ * @returns {string} 64-char lowercase hex
+ */
+function computeExecutionRunCommitmentHex (contractId, result) {
+  const id = String(contractId || '').trim();
+  if (!id) throw new Error('contractId required');
+  const r = normalizeExecutionResult(result);
+  const body = {
+    version: 1,
+    kind: EXECUTION_RUN_KIND,
+    contractId: id,
+    ok: r.ok,
+    stepsExecuted: r.stepsExecuted,
+    error: r.error,
+    trace: r.trace,
+    stack: r.stack
+  };
+  return crypto.createHash('sha256')
+    .update(Buffer.from(fabricCanonicalJson(body), 'utf8'))
+    .digest('hex');
+}
+
+/**
+ * Nested ExecutionRun under FabricProgramRun (compat when no Program instance).
+ * @param {object} opts
+ * @returns {string}
+ */
+function computeFabricProgramRunFromExecution (opts = {}) {
+  const programHash = String(opts.programHash || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(programHash)) {
+    throw new Error('programHash required (64-hex)');
+  }
+  const contractId = String(opts.contractId || '').trim();
+  if (!contractId) throw new Error('contractId required');
+  const r = normalizeExecutionResult(opts.result);
+  const body = {
+    version: 1,
+    kind: FABRIC_PROGRAM_RUN_KIND,
+    programHash,
+    result: jsonSafe({
+      kind: EXECUTION_RUN_KIND,
+      contractId,
+      ok: r.ok,
+      stepsExecuted: r.stepsExecuted,
+      error: r.error,
+      trace: r.trace,
+      stack: r.stack
+    })
+  };
+  return crypto.createHash('sha256')
+    .update(Buffer.from(fabricCanonicalJson(body), 'utf8'))
+    .digest('hex');
+}
+
+/**
+ * Build forward-compatible RunExecutionContract digest fields.
+ *
+ * @param {object} opts
+ * @param {string} opts.contractId
+ * @param {string} [opts.programHash]
+ * @param {object} opts.result
+ * @param {object} [opts.program] Program instance with runCommitmentHex()
+ * @returns {object}
+ */
+function buildExecutionRunOutput (opts = {}) {
+  const contractId = String(opts.contractId || '').trim();
+  if (!contractId) throw new Error('contractId required');
+  const r = normalizeExecutionResult(opts.result);
+  const executionRunCommitmentHex = computeExecutionRunCommitmentHex(contractId, r);
+
+  let programHashRaw = opts.programHash != null
+    ? String(opts.programHash).trim().toLowerCase()
+    : '';
+  if (!programHashRaw && opts.program && opts.program.programHash) {
+    programHashRaw = String(opts.program.programHash).trim().toLowerCase();
+  }
+  const programHash = /^[0-9a-f]{64}$/.test(programHashRaw) ? programHashRaw : null;
+
+  let fabricProgramRunCommitmentHex = null;
+  let fabricProgramRun = null;
+  if (programHash) {
+    if (opts.program && typeof opts.program.runCommitmentHex === 'function' && r.ok) {
+      const tip = opts.result && opts.result.tip != null
+        ? opts.result.tip
+        : (r.stack.length ? r.stack[r.stack.length - 1] : null);
+      fabricProgramRunCommitmentHex = String(opts.program.runCommitmentHex({
+        tip,
+        stack: r.trace.length ? r.trace : r.stack
+      })).toLowerCase();
+    } else if (opts.result && opts.result.runCommitmentHex &&
+        /^[0-9a-f]{64}$/i.test(String(opts.result.runCommitmentHex))) {
+      fabricProgramRunCommitmentHex = String(opts.result.runCommitmentHex).trim().toLowerCase();
+    } else {
+      fabricProgramRunCommitmentHex = computeFabricProgramRunFromExecution({
+        programHash,
+        contractId,
+        result: r
+      });
+    }
+    fabricProgramRun = {
+      kind: FABRIC_PROGRAM_RUN_KIND,
+      programHash,
+      runCommitmentHex: fabricProgramRunCommitmentHex
+    };
+  }
+
+  return {
+    programHash,
+    runCommitmentHex: fabricProgramRunCommitmentHex || executionRunCommitmentHex,
+    executionRunCommitmentHex,
+    fabricProgramRunCommitmentHex,
+    fabricProgramRun
+  };
+}
+
 
 const LANGUAGES = Object.freeze([
   'fabric-opcodes',
@@ -472,6 +608,68 @@ class Program extends Circuit {
 }
 
 Program.LANGUAGES = LANGUAGES;
+Program.EXECUTION_RUN_KIND = EXECUTION_RUN_KIND;
+Program.FABRIC_PROGRAM_RUN_KIND = FABRIC_PROGRAM_RUN_KIND;
+Program.normalizeExecutionResult = normalizeExecutionResult;
+Program.computeExecutionRunCommitmentHex = computeExecutionRunCommitmentHex;
+Program.computeFabricProgramRunFromExecution = computeFabricProgramRunFromExecution;
+Program.buildExecutionRunOutput = buildExecutionRunOutput;
+
+/**
+ * Setup-phase manifest schema (v1).
+ * @param {object} raw
+ * @returns {{ ok: boolean, error?: string, manifest?: object }}
+ */
+function parseProgramManifestV1 (raw) {
+  const sidechainState = require('../functions/sidechainState');
+  const { normalizeSignatureScheme } = require('./witness').BLS;
+  if (!raw || typeof raw !== 'object') return { ok: false, error: 'manifest must be an object' };
+  const version = Number(raw.version);
+  if (version !== 1) return { ok: false, error: 'unsupported manifest version' };
+  const programId = typeof raw.programId === 'string' ? raw.programId.trim() : '';
+  const programHash = typeof raw.programHash === 'string' ? raw.programHash.trim() : '';
+  if (!programId || !programHash) return { ok: false, error: 'programId and programHash are required' };
+  const allowedMessageTypes = Array.isArray(raw.allowedMessageTypes)
+    ? raw.allowedMessageTypes.filter((t) => typeof t === 'string')
+    : [];
+  const federation = raw.federation && typeof raw.federation === 'object'
+    ? {
+        validators: Array.isArray(raw.federation.validators)
+          ? raw.federation.validators.filter((v) => typeof v === 'string')
+          : [],
+        threshold: Math.max(1, Number(raw.federation.threshold) || 1),
+        signatureScheme: normalizeSignatureScheme(raw.federation.signatureScheme)
+      }
+    : null;
+  let sidechainPolicy = null;
+  if (raw.sidechainPolicy && typeof raw.sidechainPolicy === 'object') {
+    try {
+      sidechainPolicy = sidechainState.parseStatechainPathPolicy(raw.sidechainPolicy);
+    } catch (err) {
+      return {
+        ok: false,
+        error: `invalid sidechainPolicy: ${err && err.message ? err.message : err}`
+      };
+    }
+  }
+  return {
+    ok: true,
+    manifest: {
+      version: 1,
+      programId,
+      programHash,
+      allowedMessageTypes,
+      federation,
+      sidechainPolicy
+    }
+  };
+}
+
+/** @deprecated Use {@link parseProgramManifestV1}. */
+const parseDistributedManifestV1 = parseProgramManifestV1;
+
+Program.parseProgramManifestV1 = parseProgramManifestV1;
+Program.parseDistributedManifestV1 = parseDistributedManifestV1;
 
 module.exports = Program;
 
@@ -489,7 +687,10 @@ const EXECUTION_RUN_SIGNING_KIND = 'FabricProgramRun';
 
 /**
  * UTF-8 string federation members sign for an execution run commitment.
- * @param {{ programHash: string, runCommitmentHex: string, contractId?: string|null }} run
+ * @param {Object} run
+ * @param {string} run.programHash
+ * @param {string} run.runCommitmentHex
+ * @param {string|null} [run.contractId]
  * @returns {string}
  */
 function signingStringForExecutionRun (run) {
@@ -504,7 +705,10 @@ function signingStringForExecutionRun (run) {
 
 /**
  * SHA-256 hex digest of {@link signingStringForExecutionRun}.
- * @param {{ programHash: string, runCommitmentHex: string, contractId?: string|null }} run
+ * @param {Object} run
+ * @param {string} run.programHash
+ * @param {string} run.runCommitmentHex
+ * @param {string|null} [run.contractId]
  * @returns {string}
  */
 function executionRunCommitmentDigestHex (run) {
@@ -514,7 +718,13 @@ function executionRunCommitmentDigestHex (run) {
 
 /**
  * Build federation witness for an execution run attestation.
- * @param {{ programHash: string, runCommitmentHex: string, contractId?: string|null, signKey: object, validators?: string[], threshold?: number }} opts
+ * @param {Object} opts
+ * @param {string} opts.programHash
+ * @param {string} opts.runCommitmentHex
+ * @param {string|null} [opts.contractId]
+ * @param {Object} opts.signKey
+ * @param {string[]} [opts.validators]
+ * @param {number} [opts.threshold]
  * @returns {object|null}
  */
 function buildFederationWitnessForExecutionRun (opts) {
@@ -535,7 +745,10 @@ function buildFederationWitnessForExecutionRun (opts) {
 
 /**
  * Verify federation witness over an execution run attestation.
- * @param {{ programHash: string, runCommitmentHex: string, contractId?: string|null }} run
+ * @param {Object} run
+ * @param {string} run.programHash
+ * @param {string} run.runCommitmentHex
+ * @param {string|null} [run.contractId]
  * @param {object|null} federationWitness
  * @param {string[]} validators
  * @param {number} threshold

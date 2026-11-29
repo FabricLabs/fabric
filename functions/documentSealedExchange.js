@@ -37,7 +37,7 @@
  */
 
 const crypto = require('crypto');
-const taggedHash = require('./taggedHash');
+const taggedHash = require('../types/hash256').tagged;
 
 const SCHEME = 'aes-256-gcm-content';
 const CONVERGENT_SCHEME = 'aes-256-gcm-convergent';

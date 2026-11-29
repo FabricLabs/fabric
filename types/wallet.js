@@ -36,7 +36,7 @@ const bip86 = (function () {
 
 const ecc = require('./ecc');
 const Hash256 = require('./hash256');
-const { encodeSegwitAddress } = require('../functions/bech32');
+const { encodeSegwitAddress } = require('./bech32');
 const { bitcoinPurposeDerivationPath } = require('../constants');
 
 const BIP86_PURPOSE = 86;

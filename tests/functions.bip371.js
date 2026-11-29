@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const { LEAF_VERSION_TAPSCRIPT, tapLeafScriptEntry, taprootPsbtInputFields } = require('../functions/bip371');
+const { LEAF_VERSION_TAPSCRIPT, tapLeafScriptEntry, taprootPsbtInputFields } = require('../types/policy');
 const { TAPROOT_INTERNAL_NUMS } = require('../types/policy');
 
 describe('@fabric/core/functions/bip371', function () {

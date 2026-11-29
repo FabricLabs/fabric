@@ -310,7 +310,7 @@ describe('@fabric/core/types/key', function () {
       const key = new Key({ private: SAMPLE.private });
       const message = 'Hello, Fabric!';
       const signature = key.signSchnorr(message, TEST_TAG);
-      const messageHash = require('../functions/taggedHash')(TEST_TAG, Buffer.from(message));
+      const messageHash = require('../types/hash256').tagged(TEST_TAG, Buffer.from(message));
       const expected = Buffer.from(
         nobleSchnorr.sign(messageHash, Buffer.from(SAMPLE.private, 'hex'), Buffer.alloc(32))
       );
@@ -909,7 +909,8 @@ describe('@fabric/core/functions/musig2Session', function () {
 describe('@fabric/core/types/key statics', function () {
   it('expose the modules the functions/ shims re-export', function () {
     assert.strictEqual(require('../functions/bip32'), Key.BIP32);
-    assert.strictEqual(require('../functions/bip49'), Key.BIP49);
+    assert.strictEqual(typeof Key.BIP49.p2shP2wpkhAddress, 'function');
+    assert.strictEqual(typeof Key.BIP49.p2shP2wpkhPayment, 'function');
     assert.strictEqual(require('../functions/bip85'), Key.BIP85);
     assert.strictEqual(require('../functions/base58'), Key.Base58);
     assert.strictEqual(require('../types/key').Material, Key.Material);

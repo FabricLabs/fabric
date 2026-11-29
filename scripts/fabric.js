@@ -32,7 +32,7 @@ const {
 } = require('../constants');
 
 // Settings (operator local.js when present; else packaged local.example.js)
-require('../functions/loadLocalSettings').loadLocalSettings();
+require('../types/cli').loadLocalSettings();
 
 // Paths
 const path = process.env.HOME + '/.fabric';
