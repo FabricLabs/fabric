@@ -198,8 +198,10 @@ function prepareProgram (programSteps) {
  * @param {string} script
  * @returns {object}
  */
-function resultObject (tip, script, program, trace) {
-  const check = tip && typeof tip === 'object' && !Buffer.isBuffer(tip) ? tip : {};
+function resultObject (tip, script, program, trace, report) {
+  const check = report && typeof report === 'object'
+    ? report
+    : (tip && typeof tip === 'object' && !Buffer.isBuffer(tip) ? tip : {});
   const top = Buffer.isBuffer(tip) ? tip.toString('hex') : null;
   const ok = typeof check.ok === 'boolean'
     ? check.ok
@@ -240,7 +242,7 @@ function runOnce (ready, programSteps, inputMessage, index) {
     type: 'GenericMessage',
     data: {
       type: 'FabricMachineResult',
-      object: resultObject(ran.tip, script, ready.program, ran.trace)
+      object: resultObject(ran.tip, script, ready.program, ran.trace, ran.report)
     },
     parent: inputMessage.id
   });

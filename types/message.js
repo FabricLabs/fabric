@@ -1609,6 +1609,23 @@ function decodeBody (schema, buffer) {
 }
 
 const SCHEMA_P2P_PING = Object.freeze([{ name: 'nonce', type: 'string' }]);
+
+/**
+ * Filesystem state (`types/filesystem.js`). Roots are 32-byte hashes (zero
+ * when unset). `eventLog` is a counted list of id, type, and content strings,
+ * not a JSON document.
+ * @private
+ */
+const SCHEMA_P2P_STATE_COMMITTMENT = Object.freeze([
+  { name: 'treeRoot', type: 'bytes32' },
+  { name: 'directoryRoot', type: 'bytes32' },
+  { name: 'rateSats', type: 'u64' },
+  { name: 'chunkBytes', type: 'u32' },
+  { name: 'maxDocumentBytes', type: 'u32' },
+  { name: 'stagedPath', type: 'string' },
+  { name: 'stagedName', type: 'string' },
+  { name: 'eventLog', type: 'bytes' }
+]);
 const SCHEMA_P2P_CHAT = null;
 /**
  * Transitional field layouts; JSON bodies remain accepted via tryParseMessageBody.
@@ -2349,6 +2366,9 @@ function tryParseMessageBody (message) {
 }
 
 (function _installBodySchemaDefaults () {
+  registerBodySchema(P2P_STATE_COMMITTMENT, SCHEMA_P2P_STATE_COMMITTMENT);
+  registerBodySchema('P2P_STATE_COMMITTMENT', SCHEMA_P2P_STATE_COMMITTMENT);
+  registerBodySchema('StateCommitment', SCHEMA_P2P_STATE_COMMITTMENT);
   registerBodySchema(P2P_PING, SCHEMA_P2P_PING);
   registerBodySchema('P2P_PING', SCHEMA_P2P_PING);
   registerBodySchema('Ping', SCHEMA_P2P_PING);

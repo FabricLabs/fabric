@@ -1367,7 +1367,8 @@ class CLI extends FabricShell {
 
   /**
    * Apply a headless {@link CliDocumentExchange} result to the Blessed log.
-   * @param {Object} result `ok`, and `error` or `message` when the exchange did not succeed
+   * @param {Object} result
+   * @param {boolean} result.ok `false` logs `error`; `true` logs `message` when one is set
    */
   _applyExchangeResult (result) {
     if (!result) return;

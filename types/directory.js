@@ -218,11 +218,23 @@ class Directory {
       seen.add(key);
     }
     assertFileParts(children);
+    const kindByName = new Map();
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      const previous = kindByName.get(child.name);
+      if (previous && previous !== child.kind) {
+        throw new Error(`${child.name} is both a file and a directory`);
+      }
+      kindByName.set(child.name, child.kind);
+    }
     const leaves = children.length
       ? children.map(childLeafHex)
       : [crypto.createHash('sha256').update(EMPTY_LEAF_TEXT).digest('hex')];
     let size = 0;
-    for (let i = 0; i < children.length; i++) size += children[i].size;
+    for (let i = 0; i < children.length; i++) {
+      size += children[i].size;
+      if (!Number.isSafeInteger(size)) throw new Error('directory size is too large');
+    }
     return {
       '@type': DIRECTORY_TYPE,
       name,

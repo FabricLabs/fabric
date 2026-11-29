@@ -241,9 +241,12 @@ function applyOp (step, stack, input) {
     case 'OP_VERIFY':
       if (!castToBool(pop(stack))) throw new Error('OP_VERIFY failed');
       return NO_PUSH;
-    case 'OP_CHECKSIG':
+    case 'OP_CHECKSIG': {
       if (!args.length && !(input && input.args && input.args.length)) return checksigStack(stack);
-      return checksig(args, input || {});
+      const report = checksig(args, input || {});
+      if (input && typeof input === 'object') input.report = report;
+      return report.ok ? TRUE_BYTES : FALSE_BYTES;
+    }
     case 'OP_VERIFY_MESSAGE':
       return verifyMessage(input || {});
     default:
@@ -280,6 +283,7 @@ function verifyMessage (input) {
     messageText: body.object.script || ''
   });
   if (!inner.ok) throw new Error(inner.error || 'script failed');
+  if (inner.report && inner.report.op) return inner.report;
   const tip = inner.tip;
   if (tip && typeof tip === 'object' && tip.op) return tip;
   return {
@@ -359,7 +363,8 @@ function executeScript (steps, input, limits) {
       ok: true,
       stack,
       tip: stack.length ? stack[stack.length - 1] : null,
-      trace
+      trace,
+      report: input && input.report ? input.report : null
     };
   } catch (err) {
     return {

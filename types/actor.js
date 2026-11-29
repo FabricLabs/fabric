@@ -553,8 +553,8 @@ class Actor extends EventEmitter {
    * @param {number} opts.channelNumber channel state number for that step
    */
   static assertContractClock (opts = {}) {
-    const clock = Math.floor(Number(opts.machineClock));
-    const number = Math.floor(Number(opts.channelNumber));
+    const clock = Number(opts.machineClock);
+    const number = Number(opts.channelNumber);
     if (!Number.isInteger(clock) || clock < 0) {
       throw new Error('contract clock must be a step count');
     }
@@ -572,7 +572,7 @@ class Actor extends EventEmitter {
    * @returns {number}
    */
   static assertBitcoinHeightLock (height) {
-    const h = Math.floor(Number(height));
+    const h = Number(height);
     if (!Number.isInteger(h) || h < 1 || h >= 500000000) {
       throw new Error('bitcoin restriction must be a block height');
     }

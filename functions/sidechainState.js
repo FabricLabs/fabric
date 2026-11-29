@@ -356,7 +356,7 @@ async function persistStateAt (fs, state, statePath) {
     clock: Number(state.clock) || 0,
     content: jsonSafe(state.content || {})
   };
-  await fs.publish(path, doc);
+  await fs.publish(path, JSON.stringify(doc, null, 2));
 }
 
 async function persistState (fs, state) {

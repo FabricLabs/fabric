@@ -83,8 +83,10 @@ describe('@fabric/core/functions/fabricRun', function () {
 
     const extension = Program.from({ language: 'fabric-opcodes', source: 'OP_VERIFY_MESSAGE' });
     extension.compile();
-    assert.strictEqual(extension.bytecode, 'ba');
-    assert.ok(extension.bytecode.endsWith('ba'));
+    const marker = Buffer.from('fabric-verify-message');
+    const push = Buffer.concat([Buffer.from([marker.length]), marker]).toString('hex');
+    assert.strictEqual(extension.bytecode, push);
+    assert.notStrictEqual(extension.bytecode, 'ba');
 
     const ranLines = executeScript(fromLines.steps, {});
     const ranInline = executeScript(fromInline.steps, {});
@@ -132,7 +134,8 @@ describe('@fabric/core/functions/fabricRun', function () {
     const parsed = parseScript('OP_CHECKSIG ' + '11'.repeat(32));
     const ran = executeScript(parsed.steps, {});
     assert.strictEqual(ran.ok, true, ran.error);
-    assert.strictEqual(ran.tip.pubkeyOk, false);
+    assert.strictEqual(ran.report.pubkeyOk, false);
+    assert.ok(Buffer.isBuffer(ran.tip));
 
     const io = memoryIo();
     const { Readable } = require('stream');

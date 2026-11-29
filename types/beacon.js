@@ -1136,7 +1136,7 @@ class Beacon extends Actor {
     try {
       const messages = this._epochChain.toBeaconMessages();
       const merkle = { root: this._computeMerkleRoot(), leaves: this._epochChain.height };
-      await this.fs.publish(BEACON_CHAIN_PATH, { messages, merkle });
+      await this.fs.publish(BEACON_CHAIN_PATH, JSON.stringify({ messages, merkle }, null, 2));
       return true;
     } catch (err) {
       this.emit('warning', '[BEACON] Failed to persist epoch chain:', err && err.message ? err.message : err);
@@ -1789,10 +1789,10 @@ Beacon.loadPendingDoc = function loadPendingDoc (fs) {
  */
 Beacon.persistPendingDoc = async function persistPendingDoc (fs, doc) {
   if (!fs || typeof fs.publish !== 'function') return;
-  await fs.publish(Beacon.PENDING_STORE_PATH, {
+  await fs.publish(Beacon.PENDING_STORE_PATH, JSON.stringify({
     version: 1,
     rounds: doc.rounds || {}
-  });
+  }, null, 2));
 };
 
 /**

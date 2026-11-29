@@ -5148,6 +5148,8 @@ class Peer extends Service {
       for (const docId of Object.keys(spans)) {
         const span = spans[docId];
         if (!span || span.documentId !== docId) continue;
+        const spanRow = collections[docId];
+        if (spanRow && (spanRow.retained || spanRow.published === false)) continue;
         const rate = Number(span.rateSats) || 0;
         items.push({
           id: span.documentId,
@@ -8193,8 +8195,10 @@ class Peer extends Service {
 
     const docs = this._state.content.documents;
     const sealedBlobs = this._state.content.documentSealedBlobs;
+    const spans = this._state.content.documentSpans;
     const held = !!(docs && Object.prototype.hasOwnProperty.call(docs, docId)) ||
-      !!(sealedBlobs && Object.prototype.hasOwnProperty.call(sealedBlobs, docId));
+      !!(sealedBlobs && Object.prototype.hasOwnProperty.call(sealedBlobs, docId)) ||
+      !!(spans && Object.prototype.hasOwnProperty.call(spans, docId));
     let pendingKey = null;
     // Only queue TCP fulfill when the TCP hop is a trustworthy delivery target.
     if (held && delivery.allowTcpOriginSideEffects &&

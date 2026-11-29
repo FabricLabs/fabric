@@ -2574,13 +2574,13 @@ function readContentKey (fs, documentId) {
 async function writeContentKey (fs, documentId, key32) {
   const key = Buffer.isBuffer(key32) ? key32 : Buffer.from(String(key32), 'hex');
   if (key.length !== 32) throw new Error('content key must be 32 bytes');
-  await fs.publish(contentKeyStorePath(documentId), {
+  await fs.publish(contentKeyStorePath(documentId), JSON.stringify({
     type: 'DocumentContentKey',
     documentId: String(documentId),
     keyHex: key.toString('hex'),
     scheme: SCHEME,
     created: new Date().toISOString()
-  });
+  }, null, 2));
 }
 
 const KEY_REVEAL_TYPE = 'DocumentContentKeyReveal';

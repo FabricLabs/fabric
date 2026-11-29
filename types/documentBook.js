@@ -1046,8 +1046,17 @@ static readBid (message, opts = {}) {
     if (discovered.ok) {
       documentId = documentIdOf(discovered.documentId);
       if (!documentId) return no('invalid document id');
-      merkleRootHex = discovered.merkleRootHex ? hex64(discovered.merkleRootHex) : null;
-      blobHashHex = discovered.blobHashHex ? hex64(discovered.blobHashHex) : null;
+      if (discovered.merkleRootHex) {
+        merkleRootHex = hex64(discovered.merkleRootHex);
+        if (!merkleRootHex) return no('invalid merkle root pin');
+      } else merkleRootHex = null;
+      if (discovered.blobHashHex) {
+        blobHashHex = hex64(discovered.blobHashHex);
+        if (!blobHashHex) return no('invalid chunk hash pin');
+      } else blobHashHex = null;
+      if (f.blobIndex != null && discovered.blobIndex != null && Number(f.blobIndex) !== Number(discovered.blobIndex)) {
+        return no('chunk index does not match the sealed bid');
+      }
       blobIndex = discovered.blobIndex;
       replyPubkey = discovered.senderPubkey;
     } else {
@@ -1176,6 +1185,9 @@ static readAsk (message, opts = {}) {
       if (discovered.merkleRootHex && !merkleRootHex) return no('names no merkleRoot');
       blobHashHex = discovered.blobHashHex ? hex64(discovered.blobHashHex) : null;
       if (discovered.blobHashHex && !blobHashHex) return no('names no blobHash');
+      if (f.blobIndex != null && discovered.blobIndex != null && Number(f.blobIndex) !== Number(discovered.blobIndex)) {
+        return no('chunk index does not match the sealed ask');
+      }
       blobIndex = discovered.blobIndex;
     } else {
       documentId = null;
@@ -2035,7 +2047,7 @@ class DocumentBlobTransferBook extends Book {
   }
 
   /**
-   * Unsolicited assembly rows. Pinned expectations are not in this count.
+   * Maximum number of unsolicited assembly rows (`maxPending`). Pinned expectations are not counted against this maximum.
    * @returns {number}
    */
   get capacity () {

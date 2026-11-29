@@ -63,7 +63,7 @@ function aria2Args (opts = {}) {
   const args = [
     opts.binary,
     `--dir=${opts.directory}`,
-    `--seed-time=${Math.round(seed)}`,
+    `--seed-time=${seed === 0 ? 0 : Math.max(1, Math.ceil(seed / 60))}`,
     '--bt-stop-timeout=600',
     '--summary-interval=10',
     '--console-log-level=notice',

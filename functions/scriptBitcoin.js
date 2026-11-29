@@ -49,7 +49,7 @@ const SCRIPT_OPCODES = Object.freeze({
   OP_EQUALVERIFY: parseInt(OP_EQUALVERIFY, 16),
   OP_SHA256: parseInt(OP_SHA256, 16),
   OP_HASH160: parseInt(OP_HASH160, 16),
-  OP_VERIFY_MESSAGE: parseInt(OP_VERIFY_MESSAGE, 16)
+  OP_VERIFY_MESSAGE: null
 });
 
 /**
@@ -83,7 +83,9 @@ function compileSteps (steps) {
       continue;
     }
     if (step.op === 'OP_VERIFY_MESSAGE') {
-      chunks.push(SCRIPT_OPCODES.OP_VERIFY_MESSAGE);
+      const marker = Buffer.from(OP_VERIFY_MESSAGE, 'utf8');
+      if (marker.length < 1 || marker.length > 75) throw new Error('OP_VERIFY_MESSAGE marker is too long');
+      chunks.push(marker);
       continue;
     }
     chunks.push(scriptOpcode(step.op));

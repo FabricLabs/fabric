@@ -393,8 +393,11 @@ const OP_DROP = '75';
 const OP_TRUE = '51';
 const OP_FALSE = '00';
 const OP_CHECKSIGVERIFY = 'ad';
-/** First byte Bitcoin leaves unassigned after tapscript OP_NOP10 (0xb9). */
-const OP_VERIFY_MESSAGE = 'ba';
+/**
+ * Fabric extension, encoded as a data push of this marker rather than a
+ * script opcode. Byte 0xba is tapscript OP_CHECKSIGADD.
+ */
+const OP_VERIFY_MESSAGE = 'fabric-verify-message';
 
 // Peering
 const P2P_PORT = 7777;

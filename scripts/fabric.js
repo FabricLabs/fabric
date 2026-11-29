@@ -73,7 +73,8 @@ async function main () {
   const wantsVersion = argv.includes('--version') || argv.includes('-V');
   // `run` is the only streaming command. It does not load a wallet or open the TUI.
   // Help for this command stays here too (`fabric run --help`), so setup is not started.
-  if (!wantsVersion && argv.slice(2).includes('run')) {
+  const positional = argv.slice(2).filter((arg) => !String(arg).startsWith('-'));
+  if (!wantsVersion && positional[0] === 'run') {
     const code = await OP_RUN();
     process.exit(typeof code === 'number' ? code : 0);
   }

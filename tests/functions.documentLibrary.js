@@ -10,11 +10,10 @@ const Directory = require('../types/directory');
 const Document = require('../types/document');
 const Peer = require('../types/peer');
 const { offlinePeerSettings } = require('./helpers/peer');
+const Filesystem = require('../types/filesystem');
 const {
   indexPath,
-  readLibrary,
-  readLibraryBlob,
-  writeLibrary
+  readLibraryBlob
 } = require('../functions/documentLibrary');
 const { HTLC_MINIMUM_SATS } = require('../constants');
 
@@ -60,7 +59,7 @@ describe('Directory market tree', function () {
     assert.throws(() => Directory.verify(tampered), /root/);
   });
 
-  it('splits a file into parts and leaves the torrent infohash out of the tree', function () {
+  it('splits a file into parts and leaves the torrent infohash out of the tree', async function () {
     const dir = tempDir();
     const file = path.join(dir, 'chain.dat');
     const bytes = crypto.randomBytes(40);
@@ -91,9 +90,21 @@ describe('Directory market tree', function () {
     });
     assert.strictEqual(part.blobs[0].contentHash, pay);
     const home = tempDir();
-    const saved = writeLibrary(library, { home });
-    const loaded = readLibrary(saved);
+    fs.copyFileSync(file, path.join(home, 'chain.dat'));
+    const filesystem = new Filesystem({ path: home });
+    await filesystem.start();
+    filesystem.stage(path.join(home, 'chain.dat'), {
+      directoryName: 'chain',
+      chunkBytes: 16,
+      maxDocumentBytes: 32,
+      rateSats: 0
+    });
+    const loaded = filesystem.staged();
     assert.strictEqual(loaded.directory.merkleRootHex, library.directory.merkleRootHex);
+    const reopened = new Filesystem({ path: home });
+    await reopened.start();
+    assert.strictEqual(reopened.staged().directory.merkleRootHex, library.directory.merkleRootHex);
+    assert.strictEqual(fs.existsSync(path.join(home, '.fabric', 'STATE.json')), false);
   });
 
   it('indexes a directory of files and refuses a symlink', function () {

@@ -8,7 +8,7 @@
  * and Bitcoin payment hash (`Document.blobPaymentHash`). Buyers find those
  * chunks on the Fabric market. The tree does not commit a BitTorrent infohash.
  *
- * @fileoverview Directory library index, on-disk publish, and chunk reads.
+ * @fileoverview Directory library index and chunk reads. The Filesystem state message stores the root.
  * @module functions/documentLibrary
  */
 
@@ -23,8 +23,6 @@ const {
 } = require('../constants');
 const Directory = require('../types/directory');
 const Document = require('../types/document');
-const { fabricHomeDir } = require('./fabricHomeEnv');
-
 const LIBRARY_VERSION = 1;
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -309,6 +307,22 @@ function prepareLibrary (library, opts = {}) {
   }
   const root = Directory.verify(library.directory);
   if (!directories[root.merkleRootHex]) throw new Error('library root is not in the directory map');
+  const reachable = new Set();
+  const pending = [root.merkleRootHex];
+  while (pending.length) {
+    const id = pending.pop();
+    if (reachable.has(id)) continue;
+    reachable.add(id);
+    const record = directories[id];
+    if (!record) throw new Error('library root is not in the directory map');
+    for (let c = 0; c < record.children.length; c++) {
+      const child = record.children[c];
+      if (child.kind === 'directory') pending.push(child.documentId);
+    }
+  }
+  for (let i = 0; i < ids.length; i++) {
+    if (!reachable.has(ids[i])) throw new Error(`directory ${ids[i]} is not reachable from the library root`);
+  }
   /** @type {Set<string>} */
   const referenced = new Set();
   for (let i = 0; i < ids.length; i++) {
@@ -349,6 +363,20 @@ function prepareLibrary (library, opts = {}) {
     if (stat.size < span.end) throw new Error(`span extends past the end of ${span.path}`);
     const blobs = (span.blobs || []).map((blob, index) => {
       if (blob.index !== index) throw new Error('span blobs are not packed in order');
+      const offset = Number(blob.offset);
+      const blobSize = Number(blob.size);
+      if (!Number.isSafeInteger(offset) || offset < Number(span.start)) {
+        throw new Error('blob starts before its span');
+      }
+      if (!Number.isSafeInteger(blobSize) || offset + blobSize > Number(span.end)) {
+        throw new Error('blob extends past its span');
+      }
+      if (index > 0) {
+        const prev = span.blobs[index - 1];
+        if (offset !== Number(prev.offset) + Number(prev.size)) {
+          throw new Error('span blobs are not contiguous');
+        }
+      }
       const contentHash = Document.blobPaymentHash({
         documentId: span.documentId,
         blobIndex: index,
@@ -370,33 +398,6 @@ function prepareLibrary (library, opts = {}) {
   };
   if (library.ingress && typeof library.ingress === 'object') out.ingress = library.ingress;
   return out;
-}
-
-/**
- * Write the library under `~/.fabric/libraries/<root>/library.json`.
- * @param {object} library
- * @param {object} [opts]
- * @param {string} [opts.home]
- * @param {number} [opts.rateSats]
- * @returns {string} path of library.json
- */
-function writeLibrary (library, opts = {}) {
-  const checked = prepareLibrary(library, opts);
-  const dir = path.join(fabricHomeDir(opts), 'libraries', checked.directory.merkleRootHex);
-  fs.mkdirSync(dir, { recursive: true });
-  const filePath = path.join(dir, 'library.json');
-  fs.writeFileSync(filePath, JSON.stringify(checked));
-  return filePath;
-}
-
-/**
- * @param {string} filePath
- * @param {object} [opts] passed to {@link prepareLibrary}
- * @returns {object}
- */
-function readLibrary (filePath, opts = {}) {
-  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  return prepareLibrary(parsed, opts);
 }
 
 /**
@@ -461,8 +462,6 @@ module.exports = {
   indexFile,
   indexPath,
   prepareLibrary,
-  writeLibrary,
-  readLibrary,
   readLibraryBlob,
   hashFile
 };

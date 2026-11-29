@@ -442,9 +442,9 @@ class Program extends Circuit {
   hash () {
     if (this.language === 'fabric-opcodes') {
       const reduced = canonicalOpcodeProgram(this.settings.source, this.steps.slice());
-      if (reduced.ok) {
+      if (reduced.ok && reduced.steps.length) {
         const parsed = parseScript(reduced.source);
-        if (parsed.ok) {
+        if (parsed.ok && parsed.steps.length) {
           const compiled = compileSteps(parsed.steps);
           return Hash256.compute(Buffer.from(compiled.hex, 'hex'));
         }

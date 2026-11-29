@@ -20,7 +20,7 @@
  *   node scripts/fetch-magnet.js fetch --bitcoin utxo-935000 --publish
  *   node scripts/fetch-magnet.js fetch --magnet 'magnet:?xt=urn:btih:…' --dir ./incoming --publish
  *   node scripts/fetch-magnet.js publish ./incoming --rate 716
- *   node scripts/fetch-magnet.js serve ~/.fabric/libraries/<root>/library.json
+ *   node scripts/fetch-magnet.js serve <directory>
  */
 
 try {
@@ -38,7 +38,8 @@ const {
   getBitcoinChainMagnet,
   placementFor
 } = require('../functions/bitcoinChainMagnets');
-const { hashFile, indexPath, readLibrary, writeLibrary } = require('../functions/documentLibrary');
+const { hashFile } = require('../functions/documentLibrary');
+const Filesystem = require('../types/filesystem');
 const { parseMagnet } = require('../functions/magnet');
 const { aria2Args, fetchMagnet, findAria2 } = require('../functions/torrentFetch');
 const { fabricHomeDir } = require('../functions/fabricHomeEnv');
@@ -49,7 +50,7 @@ function printHelp () {
   list                         Bitcoin chain magnets
   fetch                        Download a magnet or .torrent
   publish <path>               Index a file or directory already on disk
-  serve <library.json>         Publish that library on a local Fabric peer
+  serve <directory>            Serve a filesystem whose state message is already staged
 
 fetch:
   --bitcoin <id>               Catalog id (see list). Default id is ${DEFAULT_BITCOIN_CHAIN_ID}
@@ -106,7 +107,11 @@ function parseArgv (argv) {
     else if (arg === '--torrent') out.torrent = String(argv[++i] || '');
     else if (arg === '--datadir') out.datadir = String(argv[++i] || '');
     else if (arg === '--dir') out.dir = String(argv[++i] || '');
-    else if (arg === '--rate') out.rate = argv[++i];
+    else if (arg === '--rate') {
+      const value = argv[++i];
+      if (value == null || String(value).startsWith('--')) throw new Error('--rate needs a number of sats');
+      out.rate = value;
+    }
     else if (arg === '--seed-seconds') out.seedSeconds = Number(argv[++i]);
     else if (arg === '--port') out.port = Number(argv[++i]);
     else if (arg === '--peers') {
@@ -212,24 +217,26 @@ async function verifyCatalogFile (entry, filePath) {
 }
 
 /**
+ * Stage a downloaded file or directory on a Filesystem. The state message
+ * commits the Directory root; the bytes stay the files themselves.
  * @param {string} target file or directory
  * @param {object} args
  * @param {object} [ingress]
- * @returns {Promise<string>} library.json path
+ * @returns {Promise<string>} filesystem root
  */
 async function publishPath (target, args, ingress) {
-  const rateSats = args.rate == null ? 0 : args.rate;
-  console.log('[FABRIC:MAGNET] indexing', target);
-  const library = indexPath(target, {
-    directoryName: ingress && ingress.name ? ingress.name : undefined,
-    rateSats,
-    ingress: ingress || null
+  const stat = fs.statSync(target);
+  const root = stat.isDirectory() ? target : path.dirname(target);
+  const filesystem = new Filesystem({ path: root, key: resolveKeySettings().key });
+  await filesystem.start();
+  const library = filesystem.stage(target, {
+    rateSats: args.rate == null ? 0 : args.rate,
+    directoryName: ingress && ingress.name ? ingress.name : undefined
   });
-  const filePath = writeLibrary(library, { rateSats });
-  console.log('[FABRIC:MAGNET] library', filePath);
+  console.log('[FABRIC:MAGNET] filesystem', root);
   console.log('[FABRIC:MAGNET] directory', library.directory.merkleRootHex, 'files', Object.keys(library.documents).length);
-  if (args.serve) await serveLibrary(filePath, args);
-  return filePath;
+  if (args.serve) await serveFilesystem(filesystem, args);
+  return root;
 }
 
 /**
@@ -293,15 +300,16 @@ function resolveKeySettings () {
 }
 
 /**
- * @param {string} libraryPath
+ * @param {import('../types/filesystem')} filesystem
  * @param {object} args
  * @returns {Promise<null>}
  */
-async function serveLibrary (libraryPath, args) {
+async function serveFilesystem (filesystem, args) {
   const Peer = require('../types/peer');
   const { gossipRelayPeerSettings } = require('../types/network');
   const { resolveFabricPeerInterface } = require('../functions/fabricListenInterface');
-  const library = readLibrary(libraryPath, { rateSats: args.rate == null ? undefined : args.rate });
+  const library = filesystem.staged();
+  if (!library) throw new Error('filesystem has nothing staged');
   const identity = resolveKeySettings();
   const envPort = Number(process.env.FABRIC_PORT);
   const port = Number.isFinite(args.port) && args.port > 0
@@ -357,9 +365,11 @@ async function main (argv) {
     return args.serve ? null : 0;
   }
   if (args.command === 'serve') {
-    const libraryPath = args.positionals[0];
-    if (!libraryPath) throw new Error('serve needs a library.json path');
-    await serveLibrary(path.resolve(libraryPath), args);
+    const directory = args.positionals[0];
+    if (!directory) throw new Error('serve needs a filesystem directory');
+    const filesystem = new Filesystem({ path: path.resolve(directory), key: resolveKeySettings().key });
+    await filesystem.start();
+    await serveFilesystem(filesystem, args);
     return null;
   }
   throw new Error(`unknown command ${args.command}`);

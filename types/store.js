@@ -1214,7 +1214,7 @@ class Store extends Actor {
   }
 
   /**
-   * Append one entropy-stamped transaction to the ledger.
+   * Return a signed entropy-stamped transaction. Append it when this store has a ledger.
    * @returns {Transaction}
    */
   ping () {

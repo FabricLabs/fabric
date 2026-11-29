@@ -8,6 +8,7 @@ const settings = require('../settings/test');
 
 const Actor = require('../types/actor');
 const Filesystem = require('../types/filesystem');
+const Message = require('../types/message');
 
 describe('@fabric/core/types/filesystem', function () {
   describe('Filesystem', function () {
@@ -80,8 +81,8 @@ describe('@fabric/core/types/filesystem', function () {
 
       // Publish files
       await filesystem.publish('author.txt', actor.state.name);
-      await filesystem.publish('author.json', actor.export());
-      await filesystem.publish('actor.json', actor.generic);
+      await filesystem.publish('author.json', JSON.stringify(actor.export(), null, 2));
+      await filesystem.publish('actor.json', JSON.stringify(actor.generic, null, 2));
 
       assert.ok(filesystem);
       assert.ok(filesystem.id);
@@ -318,10 +319,16 @@ describe('@fabric/core/types/filesystem', function () {
       filesystem._state.documents = { evt: { type: 'HistoryEvent' } };
       filesystem._log = ['evt'];
       filesystem.commit();
-      const saved = JSON.parse(fs.readFileSync(path.join(testDir, '.fabric', 'STATE.json'), 'utf8'));
-      assert.strictEqual(saved.fabricEvents.documents.evt.type, 'HistoryEvent');
-      assert.deepStrictEqual(saved.fabricEvents.log, ['evt']);
-      assert.strictEqual(saved.documents, undefined);
+      assert.strictEqual(fs.existsSync(path.join(testDir, '.fabric', 'STATE.json')), false);
+      const text = fs.readFileSync(path.join(testDir, '.fabric', 'STATE'), 'utf8').trim();
+      const message = Message.fromBuffer(Buffer.from(text, 'hex'));
+      const fields = message.toFields();
+      assert.ok(fields);
+      assert.ok(Buffer.isBuffer(fields.eventLog));
+      const again = new Filesystem({ path: testDir });
+      await again.start();
+      assert.strictEqual(again._state.documents.evt.type, 'HistoryEvent');
+      assert.deepStrictEqual(again._log, ['evt']);
 
       const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'history-'));
       const history = new History({ path: dir });
@@ -348,7 +355,7 @@ describe('@fabric/core/types/filesystem', function () {
       assert.ok(datastore.ping());
     });
 
-    it('reopens event history and leaves a user documents value in place', async function () {
+    it('ignores a JSON state file and reloads events from the state message', async function () {
       const legacyDir = path.join(testDir, '.fabric');
       fs.mkdirSync(legacyDir, { recursive: true });
       const legacy = {
@@ -358,19 +365,18 @@ describe('@fabric/core/types/filesystem', function () {
       };
       fs.writeFileSync(path.join(legacyDir, 'STATE'), Buffer.from(JSON.stringify(legacy)).toString('hex'));
       await filesystem.start();
-      assert.strictEqual(filesystem._state.documents.A.type, 'HistoryEvent');
-      assert.deepStrictEqual(filesystem._log, ['A']);
-      assert.strictEqual(filesystem._state.content.documents, undefined);
-      filesystem._state.content.documents = { title: 'x' };
+      assert.strictEqual(filesystem._state.documents.A, undefined);
+      filesystem._state.documents = { A: { type: 'HistoryEvent', object: { content: 'a' } } };
+      filesystem._log = ['A'];
       await filesystem.acceptEvent('b');
-      assert.strictEqual(filesystem._state.documents.A.type, 'HistoryEvent');
       assert.strictEqual(filesystem._log.length, 2);
       filesystem.commit();
       const again = new Filesystem({ path: testDir });
       await again.start();
       assert.strictEqual(again._state.documents.A.type, 'HistoryEvent');
+      assert.strictEqual(again._state.documents.A.object.content, 'a');
       assert.strictEqual(again._log.length, 2);
-      assert.strictEqual(again._state.content.documents.title, 'x');
+      assert.strictEqual(again._state.content.documents, undefined);
     });
   });
 });

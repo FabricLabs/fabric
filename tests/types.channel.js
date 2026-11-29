@@ -662,12 +662,15 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
     assert.strictEqual(swap.htlc.amountSats, amount);
     assert.strictEqual(swap.htlc.paymentHashHex, paymentHashHex);
     assert.strictEqual(swap.htlc.refundLockHeight, 4000);
+    assert.strictEqual(caller.state.htlcs.length, 0);
+    const fundedHex = fundOutput(swap.onchain, amount + 2000);
+    assert.throws(() => A.book.confirmSwapIn(swap, fundOutput(swap.onchain, amount - 1)), /less than/);
+    A.book.confirmSwapIn(swap, fundedHex);
     pump();
     const fulfill = caller.fulfillHtlc(caller.state.htlcs[0].id, preimage.toString('hex'));
     B.book.publish(fulfill, caller);
     pump();
     assert.strictEqual(caller.balances.localSats, before + amount);
-    const fundedHex = fundOutput(swap.onchain, amount + 2000);
     const claim = Htlc.signClaim(swap.onchain.prepareClaim({
       fundedTxHex: fundedHex,
       preimage,

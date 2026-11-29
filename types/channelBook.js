@@ -645,8 +645,9 @@ open (opts = {}) {
       paymentHash: paymentHashHex,
       refundLocktime: refundLockHeight
     });
-    this.publish(body, session);
+    if (opts.publish !== false) this.publish(body, session);
     return {
+      counterparty: String(opts.counterparty || ''),
       body,
       htlc: {
         address: onchain.address,
@@ -674,7 +675,7 @@ open (opts = {}) {
    */
   swapIn (opts = {}) {
     const counterparty = String(opts.counterparty || '').trim().toLowerCase();
-    return this._submarine({
+    const prepared = this._submarine({
       counterparty,
       amountSats: opts.amountSats,
       paymentHashHex: opts.paymentHashHex,
@@ -682,8 +683,46 @@ open (opts = {}) {
       refundLockHeight: opts.refundLockHeight,
       contractClock: opts.contractClock,
       claimPubkey: this.localPubkey,
-      refundPubkey: counterparty
+      refundPubkey: counterparty,
+      publish: false
     });
+    if (opts.fundedTxHex) this.confirmSwapIn(prepared, opts.fundedTxHex);
+    return prepared;
+  }
+
+  /**
+   * Publish the channel HTLC for a prepared swap-in once the funding
+   * transaction pays the on-chain output. The counterparty already knows
+   * the preimage, so the channel update waits for that payment.
+   * @param {Object} prepared result of {@link ChannelBook#swapIn}
+   * @param {string} fundedTxHex
+   * @returns {Object} the same descriptor
+   */
+  confirmSwapIn (prepared, fundedTxHex) {
+    if (!prepared || !prepared.htlc || !prepared.body) throw new Error('ChannelBook: swap is not prepared');
+    const bitcoin = require('bitcoinjs-lib');
+    let tx;
+    try {
+      tx = bitcoin.Transaction.fromHex(String(fundedTxHex || '').trim());
+    } catch (_) {
+      throw new Error('ChannelBook: funding transaction is not hex');
+    }
+    const want = Buffer.from(prepared.onchain.output);
+    let paid = -1;
+    for (let i = 0; i < tx.outs.length; i++) {
+      const script = tx.outs[i].script;
+      if (script && Buffer.from(script).equals(want)) {
+        paid = Number(tx.outs[i].value);
+        break;
+      }
+    }
+    if (paid < 0) throw new Error('ChannelBook: funding tx does not pay the on-chain HTLC');
+    if (!Number.isSafeInteger(paid) || paid < prepared.htlc.amountSats) {
+      throw new Error('ChannelBook: funding tx pays less than amountSats');
+    }
+    const session = this._openSession(prepared.counterparty);
+    this.publish(prepared.body, session);
+    return prepared;
   }
 
   /**

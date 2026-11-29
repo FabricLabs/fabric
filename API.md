@@ -11706,7 +11706,7 @@ Two tables:
 <a name="DocumentBlobTransferBook+capacity"></a>
 
 ### documentBlobTransferBook.capacity ⇒ <code>number</code>
-Unsolicited assembly rows. Pinned expectations are not in this count.
+Maximum number of unsolicited assembly rows (`maxPending`). Pinned expectations are not counted against this maximum.
 
 **Kind**: instance property of [<code>DocumentBlobTransferBook</code>](#DocumentBlobTransferBook)  
 <a name="DocumentBlobTransferBook+pendingCount"></a>
@@ -23172,7 +23172,7 @@ keep the second, anything longer is refused.
 <a name="Store+ping"></a>
 
 ### resource.ping() ⇒ <code>Transaction</code>
-Append one entropy-stamped transaction to the ledger.
+Return a signed entropy-stamped transaction. Append it when this store has a ledger.
 
 **Kind**: instance method of [<code>Resource</code>](#Resource)  
 <a name="Store+acceptEvent"></a>
@@ -25354,7 +25354,7 @@ keep the second, anything longer is refused.
 <a name="Store+ping"></a>
 
 ### store.ping() ⇒ <code>Transaction</code>
-Append one entropy-stamped transaction to the ledger.
+Return a signed entropy-stamped transaction. Append it when this store has a ledger.
 
 **Kind**: instance method of [<code>Store</code>](#Store)  
 <a name="Store+acceptEvent"></a>
@@ -25725,7 +25725,7 @@ keep the second, anything longer is refused.
 <a name="Store+ping"></a>
 
 ### store.ping() ⇒ <code>Transaction</code>
-Append one entropy-stamped transaction to the ledger.
+Return a signed entropy-stamped transaction. Append it when this store has a ledger.
 
 **Kind**: instance method of [<code>Store</code>](#Store)  
 <a name="Store+acceptEvent"></a>
@@ -29785,7 +29785,7 @@ keep the second, anything longer is refused.
 <a name="Store+ping"></a>
 
 ### store.ping() ⇒ <code>Transaction</code>
-Append one entropy-stamped transaction to the ledger.
+Return a signed entropy-stamped transaction. Append it when this store has a ledger.
 
 **Kind**: instance method of [<code>Store</code>](#Store)  
 <a name="Store+acceptEvent"></a>
