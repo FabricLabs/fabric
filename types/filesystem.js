@@ -12,30 +12,65 @@ const mkdirp = require('mkdirp');
 const Actor = require('./actor');
 const Hash256 = require('./hash256');
 const Key = require('./key');
-const Message = require('./message');
+const Store = require('./store');
 const Tree = require('./tree');
 
+// Event records live beside user content so a key named documents stays the
+// caller's value. Older STATE files stored them on the content object.
+const EVENT_ENVELOPE = 'fabricEvents';
+
+function isEventMap (value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const names = Object.keys(value);
+  if (!names.length) return false;
+  for (let i = 0; i < names.length; i++) {
+    const row = value[names[i]];
+    if (!row || typeof row !== 'object' || Array.isArray(row) || typeof row.type !== 'string') return false;
+  }
+  return true;
+}
+
+function liftFilesystemEvents (loaded) {
+  const content = Object.assign({}, loaded);
+  let documents = null;
+  let log = null;
+  const envelope = content[EVENT_ENVELOPE];
+  if (envelope && typeof envelope === 'object' && !Array.isArray(envelope)) {
+    if (isEventMap(envelope.documents)) documents = envelope.documents;
+    if (Array.isArray(envelope.log)) log = envelope.log.slice();
+    delete content[EVENT_ENVELOPE];
+  } else if (Array.isArray(content.log) && isEventMap(content.documents)) {
+    documents = content.documents;
+    log = content.log.slice();
+    delete content.documents;
+    delete content.log;
+  }
+  return { content, documents, log };
+}
+
 /**
- * Interact with a local filesystem.
+ * A {@link Store} whose engine is a directory. Level stays closed.
+ * Path containment, publish, and the <code>.fabric</code> STATE file stay here.
  */
-class Filesystem extends Actor {
+class Filesystem extends Store {
   /**
-   * Synchronize an {@link Actor} with a local filesystem.
+   * Synchronize a store with a local filesystem.
    * @param {Object} [settings] Configuration for the Fabric filesystem.
-   * @param {Object} [settings.path] Path of the local filesystem.
+   * @param {string} [settings.path] Path of the local filesystem.
    * @param {Object} [settings.key] Signing key for the filesystem.
    * @returns {Filesystem} Instance of the Fabric filesystem.
    */
   constructor (settings = {}) {
-    super(settings);
-
-    this.settings = Object.assign({
+    super(Object.assign({
+      name: '@fabric/filesystem',
+      type: 'disk',
       encoding: 'utf8',
       path: './',
-      key: null
-    }, this.settings, settings);
+      key: null,
+      persistent: true
+    }, settings));
 
-    // Ensure path is absolute
+    // Ensure path is absolute. Disk stores do not open Level.
     this.settings.path = path.resolve(this.settings.path);
 
     // Initialize signing key
@@ -53,7 +88,9 @@ class Filesystem extends Actor {
         parent: null,
         status: 'INITIALIZED'
       },
-      documents: {}
+      documents: {},
+      metadata: {},
+      indices: {}
     };
 
     return this;
@@ -304,8 +341,15 @@ class Filesystem extends Actor {
               const stateStr = stateBuffer.toString('utf8');
               if (stateStr.length > 0) {
                 const pr = tryParsePersistedJson(stateStr);
-                if (pr.ok) this._state.content = pr.value;
-                else throw pr.error;
+                if (!pr.ok) throw pr.error;
+                if (pr.value && typeof pr.value === 'object' && !Array.isArray(pr.value)) {
+                  const lifted = liftFilesystemEvents(pr.value);
+                  this._state.content = lifted.content;
+                  if (lifted.documents) this._state.documents = lifted.documents;
+                  if (lifted.log) this._log = lifted.log;
+                } else {
+                  this._state.content = pr.value;
+                }
               }
             } catch (parseErr) {
               // STATE file is empty, truncated, or corrupted; use default state
@@ -317,6 +361,9 @@ class Filesystem extends Actor {
         }
 
         const files = fs.readdirSync(this.path);
+        if (!this._state.content || typeof this._state.content !== 'object' || Array.isArray(this._state.content)) {
+          this._state.content = {};
+        }
         this._state.content.files = files.filter(file => file !== '.fabric');
         this.commit();
 
@@ -379,6 +426,7 @@ class Filesystem extends Actor {
 
   async start () {
     if (this.settings.debug) console.debug('[FILESYSTEM]', 'Starting filesystem:', this.path);
+    if (!this._state.content || typeof this._state.content !== 'object') this._state.content = {};
     this._state.content.status = 'STARTING';
 
     // Create .fabric directory
@@ -447,7 +495,17 @@ class Filesystem extends Actor {
   }
 
   commit () {
-    const content = this._state.content || {};
+    const content = Object.assign({}, this._state.content || {});
+    delete content[EVENT_ENVELOPE];
+    const documents = this._state.documents;
+    const log = Array.isArray(this._log) ? this._log.slice() : [];
+    const hasEvents = (documents && Object.keys(documents).length) || log.length;
+    if (hasEvents) {
+      content[EVENT_ENVELOPE] = {
+        documents: documents || {},
+        log
+      };
+    }
     const serialized = JSON.stringify(content);
 
     // Write state to STATE file using absolute path
@@ -456,14 +514,12 @@ class Filesystem extends Actor {
     this.writeFile(statePath, stateHex);
     this.writeFile(statePath + '.json', serialized);
 
-    const commit = Message.fromVector(['COMMIT', serialized]);
-    commit.signatures = commit.signatures || [];
-
-    // Only sign if we have a key with private key component
+    // Local record of the write (never sent to peers): the state digest,
+    // signed when the key can sign.
+    const id = Hash256.digest(serialized);
+    const commit = { type: 'COMMIT', id, state: serialized, signatures: [] };
     if (this.key && this.key.xprv) {
-      // Sign the commit message using the configured key
-      const signature = this.key.sign(commit);
-      commit.signatures.push(signature);
+      commit.signatures.push(this.key.sign(Buffer.from(id, 'hex')));
     }
 
     this.emit('commit', commit);

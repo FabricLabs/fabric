@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const { toWords, encode } = require('../functions/bech32');
+const { toWords, encode } = require('../types/bech32').Codec;
 const Bech32 = require('../types/bech32');
 
 describe('@fabric/core/types/bech32', function () {

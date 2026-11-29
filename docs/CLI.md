@@ -4,8 +4,9 @@ optional Bitcoin/Lightning services, and contract-driven workflows (document
 exchange, HTLCs, programs, …).
 
 ## Setup (environment keys)
-`fabric setup` is a **thin** Blessed screen (`types/setup.js`) over
-[`functions/fabricSetup.js`](../functions/fabricSetup.js). It does **not** start a
+`fabric setup` is a Blessed screen (`types/setup.js`). The wallet
+library (snapshot, backup, restore, generate) is the statics on that class.
+It does **not** start a
 Peer or Bitcoin/Lightning. Use it to inspect the current environment (wallet path,
 Fabric identity, XPUB) and to **view / backup / restore / generate** keys.
 

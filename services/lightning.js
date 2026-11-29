@@ -17,6 +17,24 @@ const Machine = require('../types/machine');
 // Contracts
 const OP_TEST = require('../contracts/test');
 
+// Operator directories stay absolute. The socket is one file name, so a
+// setting cannot walk out of the data directory through path.join/resolve.
+function absoluteDirectory (value) {
+  const text = String(value == null ? '' : value);
+  if (!text || text.includes('\0')) throw new Error('Lightning directory is invalid');
+  const rooted = path.isAbsolute(text) ? text : `${process.cwd()}${path.sep}${text}`;
+  const normalized = path.normalize(rooted);
+  if (normalized.length > 1 && normalized.endsWith(path.sep)) return normalized.slice(0, -1);
+  return normalized;
+}
+
+function socketInside (directory, name) {
+  const base = absoluteDirectory(directory);
+  const leaf = String(name == null ? '' : name);
+  if (!/^[A-Za-z0-9._-]+$/.test(leaf)) throw new Error('Lightning socket name is invalid');
+  return `${base}${path.sep}${leaf}`;
+}
+
 function redactSensitiveCommandArg (arg) {
   return String(arg).replace(
     /((?:--?rpcpassword|--?rpcuser|--?rpcauth|--bitcoin-rpcpassword|--bitcoin-rpcuser)=).*/i,
@@ -77,7 +95,7 @@ class Lightning extends Service {
    */
   static defaultListenPortForNetwork (network) {
     const n = String(network || 'mainnet').toLowerCase();
-    if (n === 'testnet' || n === 'testnet4') return 19735;
+    if (n === 'testnet' || n === 'testnet4' || n === 'testnet5') return 19735;
     if (n === 'signet') return 39735;
     return 9735;
   }
@@ -167,6 +185,7 @@ class Lightning extends Service {
     const n = String(this.settings.network || 'regtest').toLowerCase();
     if (n === 'mainnet' || n === 'bitcoin' || n === 'main') return 'bitcoin';
     if (n === 'testnet4') return 'testnet4';
+    if (n === 'testnet5') return 'testnet5';
     if (n === 'testnet' || n === 'test') return 'testnet';
     if (n === 'signet') return 'signet';
     return 'regtest';
@@ -181,6 +200,7 @@ class Lightning extends Service {
       case 'test':
       case 'testnet': return '-testnet';
       case 'testnet4': return '-testnet4';
+      case 'testnet5': return '-testnet5';
       case 'signet': return '-signet';
       case 'regtest':
       default:
@@ -201,14 +221,11 @@ class Lightning extends Service {
   }
 
   commit () {
-    // this.emit('debug', `Committing...`);
-
+    const channels = (this.state && this.state.channels) || {};
     const commit = new Actor({
       type: 'Commit',
-      state: this.state
+      state: { channels }
     });
-
-    // this.emit('debug', `Committing Actor: ${commit}`);
 
     this.emit('commit', {
       id: commit.id,
@@ -266,9 +283,23 @@ class Lightning extends Service {
   /**
    * Create a new Lightning invoice.
    * @param {String} amount Amount in millisatoshi (msat).
+   * @param {String} [label]
+   * @param {String} [description]
+   * @param {Object} [options]
+   * @param {String} [options.preimage] 32-byte hex preimage to lock the invoice to (swaps: the HTLC hash must match)
+   * @param {Number} [options.expiry] seconds until the invoice expires
    */
-  async createInvoice (amount, label = 'Generic Invoice', description = 'Generic description.') {
-    const result = await this._makeRPCRequest('invoice', [amount, label, description]);
+  async createInvoice (amount, label = 'Generic Invoice', description = 'Generic description.', options = {}) {
+    const opts = options || {};
+    // JSON-RPC keyword params are the object itself; wrapped in an array it would be read as `amount_msat`.
+    const params = (opts.preimage != null || opts.expiry != null)
+      ? Object.assign(
+          { amount_msat: amount, label, description },
+          opts.preimage != null ? { preimage: String(opts.preimage) } : {},
+          opts.expiry != null ? { expiry: Number(opts.expiry) } : {}
+        )
+      : [amount, label, description];
+    const result = await this._makeRPCRequest('invoice', params);
     return {
       bolt11: result.bolt11,
       paymentHash: result.payment_hash,
@@ -350,10 +381,14 @@ class Lightning extends Service {
    * Pay a BOLT11 invoice or BOLT12-fetched bolt11 string (Core Lightning `pay`).
    * @param {String|Object} invoiceOrParams Bolt11 string, or keyword object (e.g. `{ bolt11 }`, `{ bolt12 }` per CLN).
    * @param {Number} [timeoutMs=30000]
-   * @returns {Promise<Object>} Payment result.
+   * @returns {Promise<Object>} Payment result; `paymentPreimage` mirrors CLN `payment_preimage`.
    */
   async pay (invoiceOrParams, timeoutMs = 30000) {
-    return this._makeRPCRequest('pay', [invoiceOrParams], timeoutMs);
+    const result = await this._makeRPCRequest('pay', [invoiceOrParams], timeoutMs);
+    if (result && typeof result === 'object' && result.payment_preimage != null && result.paymentPreimage == null) {
+      return Object.assign({}, result, { paymentPreimage: result.payment_preimage });
+    }
+    return result;
   }
 
   /**
@@ -512,7 +547,7 @@ class Lightning extends Service {
         if (this.settings.debug) this.emit('debug', `[FABRIC:LIGHTNING] Attempt ${attempts + 1}/${maxAttempts} to connect to lightningd...`);
 
         // Check if the RPC socket exists
-        const socketPath = path.resolve(this.settings.datadir, this.settings.socket);
+        const socketPath = socketInside(this.settings.datadir, this.settings.socket);
         if (this.settings.debug) this.emit('debug', `[FABRIC:LIGHTNING] Checking for socket at: ${socketPath}`);
 
         if (!fs.existsSync(socketPath)) {
@@ -558,9 +593,9 @@ class Lightning extends Service {
 
   async createLocalNode () {
     if (this.settings.debug) this.emit('debug', '[FABRIC:LIGHTNING] Creating local Lightning node...');
-    const datadir = path.resolve(this.settings.datadir);
-    const bitcoinDatadir = path.resolve(this.settings.bitcoin.datadir);
-    const socketPath = path.join(datadir, this.settings.socket);
+    const datadir = absoluteDirectory(this.settings.datadir);
+    const bitcoinDatadir = absoluteDirectory(this.settings.bitcoin.datadir);
+    const socketPath = socketInside(datadir, this.settings.socket);
 
     // Ensure storage directory exists
     await mkdirp(datadir);
@@ -881,7 +916,7 @@ class Lightning extends Service {
         fn(arg);
       };
 
-      const socketPath = path.resolve(this.settings.datadir, this.settings.socket);
+      const socketPath = socketInside(this.settings.datadir, this.settings.socket);
       let client;
       const timeoutId = timeoutMs > 0 ? setTimeout(() => {
         finish(reject, new Error(`Lightning RPC timeout after ${timeoutMs}ms (${method})`));
@@ -924,11 +959,13 @@ class Lightning extends Service {
       return this;
     }
 
-    this._state.channels = channels.channels.reduce((acc, channel) => {
+    const synced = channels.channels.reduce((acc, channel) => {
       const actor = new Actor(channel);
       acc[actor.id] = actor.state;
       return acc;
     }, {});
+    this._state.channels = synced;
+    if (this._state.content) this._state.content.channels = synced;
 
     return this;
   }
@@ -1047,7 +1084,7 @@ class Lightning extends Service {
       }
 
       // Clean up socket file
-      const socketPath = path.resolve(this.settings.datadir, this.settings.socket);
+      const socketPath = socketInside(this.settings.datadir, this.settings.socket);
       try {
         if (fs.existsSync(socketPath)) {
           if (this.settings.debug) this.emit('debug', `[FABRIC:LIGHTNING] Cleaning up socket file: ${socketPath}`);
@@ -1105,10 +1142,263 @@ Lightning.DOCS = Object.freeze({
 
 Lightning.redactSensitiveCommandArg = redactSensitiveCommandArg;
 
-Object.assign(Lightning, {
-  Bolt12: require('../functions/lightningBolt12'),
-  FabricPayment: require('../functions/fabricPaymentBech32'),
-  Bolt12Semantics: require('../functions/bolt12Semantics')
+/** BOLT12 offer encoding uses HRP `lno` → strings begin with `lno1` (bech32m). */
+const BOLT12_OFFER_PREFIX = 'lno1';
+
+/** Invoice request (`invoice_request` in spec) — Core Lightning exposes `lnr1…` strings. */
+const BOLT12_INVOICE_REQUEST_PREFIX = 'lnr1';
+
+/**
+ * Common BOLT11 invoice HRPs (first segment before `1`). Not exhaustive; unknown `ln…1` may still be BOLT11.
+ * @type {ReadonlyArray<string>}
+ */
+const BOLT11_INVOICE_HRPS = Object.freeze([
+  'lnbc', 'lntb', 'lnbcrt', 'lntbs', 'lnbs', 'lntbsc', 'lnsb', 'lnbsc', 'lntb4', 'lnbc4'
+]);
+
+/**
+ * @typedef {'bolt12_offer'|'bolt12_invoice_request'|'bolt11_invoice'|'unknown'} Bolt12Class
+ */
+
+function normalizeBolt12ScanString (s) {
+  let t = String(s ?? '').trim();
+  if (!t) return '';
+  t = t.replace(/\+\s*/g, '');
+  return t;
+}
+
+/**
+ * @param {string|null|undefined} s
+ * @returns {boolean}
+ */
+function isBolt12OfferString (s) {
+  const low = normalizeBolt12ScanString(s).toLowerCase();
+  return low.startsWith(BOLT12_OFFER_PREFIX);
+}
+
+/**
+ * @param {string|null|undefined} s
+ * @returns {boolean}
+ */
+function isBolt12InvoiceRequestString (s) {
+  const low = normalizeBolt12ScanString(s).toLowerCase();
+  return low.startsWith(BOLT12_INVOICE_REQUEST_PREFIX);
+}
+
+/**
+ * @param {string|null|undefined} s
+ * @returns {boolean}
+ */
+function isLikelyBolt11InvoiceString (s) {
+  const t = String(s || '').trim().toLowerCase();
+  if (!t.includes('1')) return false;
+  return BOLT11_INVOICE_HRPS.some((hrp) => t.startsWith(`${hrp}1`));
+}
+
+/**
+ * Classify a Lightning-encoded string for routing to `fetchInvoice`, `sendInvoice`, `pay`, etc.
+ * @param {string|null|undefined} s
+ * @returns {Bolt12Class|'empty'}
+ */
+function classifyLightningEncodedString (s) {
+  const t = normalizeBolt12ScanString(s);
+  if (!t) return 'empty';
+  const low = t.toLowerCase();
+  if (low.startsWith(BOLT12_OFFER_PREFIX)) return 'bolt12_offer';
+  if (low.startsWith(BOLT12_INVOICE_REQUEST_PREFIX)) return 'bolt12_invoice_request';
+  if (isLikelyBolt11InvoiceString(low)) return 'bolt11_invoice';
+  return 'unknown';
+}
+
+/**
+ * How Fabric **markets** and related layers relate to Lightning (see `docs/FABRIC_LIGHTNING_OFFERS.md`).
+ * @readonly
+ * @enum {string}
+ */
+const FabricLightningOfferRole = Object.freeze({
+  /** Fabric `Peer` `P2P_SESSION_OFFER` / peering — not a BOLT12 string. */
+  fabric_peer_handshake: 'fabric_peer_handshake',
+  /** Inventory `offerBtc` / document rate — market surface; may pair with a BOLT12 `bolt12` for LN pay. */
+  fabric_document_commerce: 'fabric_document_commerce',
+  /** BOLT12 `offer` / `lno1…` — Lightning payment offer (Core Lightning `offer` RPC). */
+  lightning_bolt12_offer: 'lightning_bolt12_offer',
+  /** BOLT12 `invoice_request` / `lnr1…` — payer-initiated flow (`invoicerequest` RPC). */
+  lightning_bolt12_invoice_request: 'lightning_bolt12_invoice_request'
 });
+
+/** @type {typeof FabricLightningOfferRole} Preferred name; same frozen object as {@link FabricLightningOfferRole}. */
+const FabricLightningMarketRole = FabricLightningOfferRole;
+
+/**
+ * BOLT #12 semantic helpers for interpreting **`Lightning#decodeLightning`** (`decode` RPC) JSON from Core Lightning.
+ *
+ * **BIP-340 signatures (BOLT #12 § Signature calculation):**
+ * - **Offers** (`lno1…`) do **not** carry a signature TLV.
+ * - **`invoice_request`** and **`invoice`** streams include **signature** (TLV type **240**…1000), keyed with
+ *   `SIG("lightning" ‖ stream ‖ field, Merkle_root, key)` per the spec ([BOLT #12](https://github.com/lightning/bolts/blob/master/12-offer-encoding.md)).
+ * - This module does **not** verify Schnorr signatures; use **`lightningd`** / **`decode`** and payment flows for that.
+ *
+ * **Recurrence:** TLVs such as `offer_recurrence_optional` / `_compulsory`, `invreq_recurrence_*`, `invoice_recurrence_basetime`
+ * are summarized from flat **`decode`** objects when present.
+ *
+ * @see docs/LIGHTNING_COMPAT.md
+ */
+
+/**
+ * TLV type numbers for BOLT #12 and Core Lightning `decode` fields (offer / invoice_request / invoice).
+ * @readonly
+ */
+const CLN_BOLT12_TLV = Object.freeze({
+  INVREQ_METADATA: 0,
+  OFFER_CHAINS: 2,
+  OFFER_METADATA: 4,
+  OFFER_CURRENCY: 6,
+  OFFER_AMOUNT: 8,
+  OFFER_DESCRIPTION: 10,
+  OFFER_FEATURES: 12,
+  OFFER_ABSOLUTE_EXPIRY: 14,
+  OFFER_PATHS: 16,
+  OFFER_ISSUER: 18,
+  OFFER_QUANTITY_MAX: 20,
+  OFFER_ISSUER_ID: 22,
+  OFFER_RECURRENCE_COMPULSORY: 24,
+  OFFER_RECURRENCE_OPTIONAL: 25,
+  OFFER_RECURRENCE_BASE: 26,
+  OFFER_RECURRENCE_PAYWINDOW: 27,
+  OFFER_RECURRENCE_LIMIT: 29,
+  INVREQ_CHAIN: 80,
+  INVREQ_AMOUNT: 82,
+  INVREQ_FEATURES: 84,
+  INVREQ_QUANTITY: 86,
+  INVREQ_PAYER_ID: 88,
+  INVREQ_PAYER_NOTE: 89,
+  INVREQ_PATHS: 90,
+  INVREQ_BIP353_NAME: 91,
+  INVREQ_RECURRENCE_COUNTER: 92,
+  INVREQ_RECURRENCE_START: 93,
+  INVREQ_RECURRENCE_CANCEL: 94,
+  SIGNATURE_MIN: 240,
+  SIGNATURE_MAX: 1000,
+  INVOICE_PATHS: 160,
+  INVOICE_BLINDEDPAY: 162,
+  INVOICE_CREATED_AT: 164,
+  INVOICE_RELATIVE_EXPIRY: 166,
+  INVOICE_PAYMENT_HASH: 168,
+  INVOICE_AMOUNT: 170,
+  INVOICE_FALLBACKS: 172,
+  INVOICE_FEATURES: 174,
+  INVOICE_NODE_ID: 176,
+  INVOICE_RECURRENCE_BASETIME: 177
+});
+
+/** @deprecated Use {@link CLN_BOLT12_TLV} — name kept for existing imports. */
+const BOLT12_TLV = CLN_BOLT12_TLV;
+
+/**
+ * Normalized kind for a value returned by **`decode`** / **`decodeLightning`**.
+ * @readonly
+ * @enum {string}
+ */
+const Bolt12StreamKind = Object.freeze({
+  bolt12_offer: 'bolt12_offer',
+  bolt12_invoice_request: 'bolt12_invoice_request',
+  bolt12_invoice: 'bolt12_invoice',
+  bolt11_invoice: 'bolt11_invoice',
+  unknown: 'unknown'
+});
+
+/**
+ * Classify **`decode`** result from Core Lightning using its **`type`** field (wording varies slightly by version).
+ * @param {Object|null|undefined} decoded
+ * @returns {typeof Bolt12StreamKind[keyof typeof Bolt12StreamKind]}
+ */
+function classifyDecodedBolt12 (decoded) {
+  if (!decoded || typeof decoded !== 'object') return Bolt12StreamKind.unknown;
+  const t = decoded.type;
+  if (typeof t !== 'string') return Bolt12StreamKind.unknown;
+  const s = t.toLowerCase();
+  if (s.includes('bolt12') && s.includes('offer') && !s.includes('invoice')) {
+    return Bolt12StreamKind.bolt12_offer;
+  }
+  if (s.includes('invoice_request') || (s.includes('bolt12') && s.includes('invoice') && s.includes('request'))) {
+    return Bolt12StreamKind.bolt12_invoice_request;
+  }
+  if (s.includes('bolt12') && s.includes('invoice') && !s.includes('request')) {
+    return Bolt12StreamKind.bolt12_invoice;
+  }
+  if (s.includes('bolt11') || /^bitcoin\s*invoice/i.test(t)) {
+    return Bolt12StreamKind.bolt11_invoice;
+  }
+  return Bolt12StreamKind.unknown;
+}
+
+/**
+ * Whether BOLT #12 Merkle **BIP-340** signatures apply to this stream (not offers).
+ * @param {typeof Bolt12StreamKind[keyof typeof Bolt12StreamKind]} kind
+ * @returns {boolean}
+ */
+function bip340SignatureApplies (kind) {
+  return kind === Bolt12StreamKind.bolt12_invoice_request || kind === Bolt12StreamKind.bolt12_invoice;
+}
+
+/**
+ * Collect recurrence-related fields from a flat **`decode`** object (snake_case keys as CLN tends to emit).
+ * @param {Object|null|undefined} decoded
+ * @returns {Object|null} Plain object copy, or `null` if nothing recurrence-related.
+ */
+function summarizeBolt12RecurrenceFromDecode (decoded) {
+  if (!decoded || typeof decoded !== 'object') return null;
+  /** @type {Record<string, unknown>} */
+  const out = {};
+
+  const offerKeys = [
+    'offer_recurrence',
+    'offer_recurrence_compulsory',
+    'offer_recurrence_optional',
+    'offer_recurrence_base',
+    'offer_recurrence_paywindow',
+    'offer_recurrence_limit'
+  ];
+  for (const k of offerKeys) {
+    if (decoded[k] != null) out[k] = decoded[k];
+  }
+
+  const invreqKeys = [
+    'invreq_recurrence_counter',
+    'invreq_recurrence_start',
+    'invreq_recurrence_cancel'
+  ];
+  for (const k of invreqKeys) {
+    if (decoded[k] != null) out[k] = decoded[k];
+  }
+
+  if (decoded.invoice_recurrence_basetime != null) {
+    out.invoice_recurrence_basetime = decoded.invoice_recurrence_basetime;
+  }
+
+  return Object.keys(out).length ? out : null;
+}
+
+Lightning.Bolt12 = {
+  BOLT12_OFFER_PREFIX,
+  BOLT12_INVOICE_REQUEST_PREFIX,
+  BOLT11_INVOICE_HRPS,
+  FabricLightningMarketRole,
+  FabricLightningOfferRole,
+  classifyLightningEncodedString,
+  isBolt12OfferString,
+  isBolt12InvoiceRequestString,
+  isLikelyBolt11InvoiceString,
+  normalizeBolt12ScanString
+};
+Lightning.Bolt12Semantics = {
+  BOLT12_TLV,
+  CLN_BOLT12_TLV,
+  Bolt12StreamKind,
+  bip340SignatureApplies,
+  classifyDecodedBolt12,
+  summarizeBolt12RecurrenceFromDecode
+};
+Lightning.FabricPayment = require('../types/bech32').Payment;
 
 module.exports = Lightning;

@@ -11,6 +11,20 @@ describe('@fabric/core/types/machine', function () {
       assert.equal(Machine instanceof Function, true);
     });
 
+    it('allocates memory lazily, sized independently of the wire cap', function () {
+      const { MACHINE_MAX_MEMORY, MAX_MEMORY_ALLOC, MACHINE_MEMORY_PAGE_SIZE, MAX_MESSAGE_SIZE } = require('../constants');
+      assert.strictEqual(MACHINE_MAX_MEMORY, MAX_MEMORY_ALLOC * MACHINE_MEMORY_PAGE_SIZE);
+      assert.ok(MACHINE_MAX_MEMORY < MAX_MEMORY_ALLOC * MAX_MESSAGE_SIZE);
+      const machine = new Machine(false);
+      assert.strictEqual(machine._memory, null, 'no buffer before first use');
+      assert.strictEqual(Object.keys(machine).includes('_memory'), false);
+      assert.strictEqual(machine.memory.length, MACHINE_MAX_MEMORY);
+      assert.strictEqual(machine.memory, machine.memory, 'same buffer on later access');
+      const replacement = Buffer.alloc(8);
+      machine.memory = replacement;
+      assert.strictEqual(machine.memory, replacement);
+    });
+
     it('provides entropy on first sip', function () {
       const machine = new Machine(false);
       const sip = machine.sip();
@@ -92,22 +106,62 @@ describe('@fabric/core/types/machine', function () {
 
     it('compileOpcodeContract accepts newline-delimited opcode bodies', function () {
       const machine = new Machine(false);
-      const lines = machine.compileOpcodeContract('OP_DUP\nOP_HASH160\nP2P_FLUSH_CHAIN');
-      assert.deepStrictEqual(lines, ['OP_DUP', 'OP_HASH160', 'P2P_FLUSH_CHAIN']);
+      const lines = machine.compileOpcodeContract('OP_DUP\nOP_HASH160\nP2P_CHAIN_SYNC_REQUEST');
+      assert.deepStrictEqual(lines, ['OP_DUP', 'OP_HASH160', 'P2P_CHAIN_SYNC_REQUEST']);
     });
 
     it('compileOpcodeContract rejects unknown opcode symbols', function () {
       const machine = new Machine(false);
       assert.throws(() => machine.compileOpcodeContract('OP_TRUE\nOP_NOT_REAL'), /Unknown opcodes/);
     });
+
+    it('does not run inherited or extra script properties', async function () {
+      const machine = new Machine({ maxSteps: 1, maxStack: 2 });
+      machine.define('OP_TRUE', function () { return true; });
+      const script = ['OP_TRUE'];
+      script.extra = 'OP_TRUE';
+      machine.settings.script = script;
+      await machine.compute();
+      assert.strictEqual(machine.stack.length, 1);
+      machine.settings.script = ['toString'];
+      await assert.rejects(machine.compute(), /opcode not defined/);
+      const inherited = [];
+      Object.setPrototypeOf(inherited, { 0: 'OP_TRUE' });
+      inherited.length = 1;
+      machine.stack = [];
+      machine.settings.script = inherited;
+      await machine.compute();
+      assert.strictEqual(machine.stack.length, 0);
+    });
+
+    it('stops the governor when compute rejects and nobody is listening', async function () {
+      const machine = new Machine({ maxStack: 1, frequency: 0.02 });
+      machine.define('PUSH', function () { return 1; });
+      machine.settings.script = ['PUSH', 'PUSH'];
+      await machine.start();
+      const deadline = Date.now() + 500;
+      while (machine.status !== 'STOPPED' && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.strictEqual(machine.status, 'STOPPED');
+    });
+
+    it('stops the governor when compute rejects', async function () {
+      const machine = new Machine({ maxStack: 1, frequency: 0.05 });
+      machine.define('PUSH', function () { return 1; });
+      machine.settings.script = ['PUSH', 'PUSH'];
+      const failed = new Promise((resolve) => machine.once('error', resolve));
+      await machine.start();
+      const err = await failed;
+      assert.match(String(err && err.message), /stack overflow/);
+      assert.strictEqual(machine.status, 'STOPPED');
+    });
   });
 });
 
-const {
-  normalizeOpcodeAllowList,
-  opcodesFromGenesis,
-  assertStepsAllowed
-} = require('../functions/opcodeAllowList');
+const normalizeOpcodeAllowList = Machine.normalizeOpcodeAllowList;
+const opcodesFromGenesis = Machine.opcodesFromGenesis;
+const assertStepsAllowed = Machine.assertStepsAllowed;
 
 describe('opcodeAllowList', function () {
   it('normalizes and dedupes', function () {
@@ -232,15 +286,31 @@ describe('executionProgramRunner / Machine fabric-execution', function () {
     const bad = Program.from({ language: 'fabric-execution', source: {} }).compile();
     assert.strictEqual(bad.ok, false);
   });
+
+  it('applies Machine step limits and compiles isolated opcode source', async function () {
+    const limited = new Machine({ maxSteps: 1 });
+    const tooLong = await limited.runProgram({
+      language: 'fabric-execution',
+      source: { version: 1, steps: [{ op: 'Push', value: 1 }, { op: 'Push', value: 2 }] }
+    });
+    assert.strictEqual(tooLong.ok, false);
+    assert.match(tooLong.error, /maxSteps/);
+    const isolated = await new Machine().runProgram({
+      language: 'fabric-opcodes',
+      source: 'OP_UNDEFINED'
+    }, null, { isolate: true });
+    assert.strictEqual(isolated.ok, false);
+    assert.match(String(isolated.error || ''), /opcode not defined|OP_UNDEFINED/);
+  });
 });
 const crypto = require('crypto');
 const bitcoin = require('bitcoinjs-lib');
 const Key = require('../types/key');
 const Contract = require('../types/contract');
 const {
-  observePaymentToAddress,
-  applyPaymentObservationToTip
-} = require('../functions/contractPaymentObserve');
+  observePayment,
+  applyPaymentObservation
+} = require('../types/contract');
 const {
   buildExecutionRunOutput,
   computeExecutionRunCommitmentHex,
@@ -291,7 +361,7 @@ describe('executionRunBridge / FabricProgramRun forward digest', function () {
   });
 });
 
-describe('contractPaymentObserve / Contract L1 payment', function () {
+describe('Contract.observePayment / L1 payment', function () {
   const keys = [];
   before(function () {
     for (let i = 0; i < 3; i++) keys.push(new Key());
@@ -315,7 +385,7 @@ describe('contractPaymentObserve / Contract L1 payment', function () {
     const address = contract.toAddress('regtest');
     const built = contract.toTaprootContract({ network: 'regtest' });
     const tx = fundTx(built.output, 50000);
-    const obs = observePaymentToAddress({
+    const obs = observePayment({
       tx: tx.toHex(),
       address,
       network: 'regtest',
@@ -339,7 +409,7 @@ describe('contractPaymentObserve / Contract L1 payment', function () {
       threshold: 1,
       publisher: keys[0].pubkey
     });
-    const obs = observePaymentToAddress({
+    const obs = observePayment({
       tx: tx.toHex(),
       address: contract.toAddress('regtest'),
       network: 'regtest'
@@ -357,7 +427,7 @@ describe('contractPaymentObserve / Contract L1 payment', function () {
     });
     const built = contract.toTaprootContract({ network: 'regtest' });
     const tx = fundTx(built.output, 1000);
-    const obs = observePaymentToAddress({
+    const obs = observePayment({
       tx,
       address: contract.toAddress('regtest'),
       network: 'regtest',
@@ -369,9 +439,9 @@ describe('contractPaymentObserve / Contract L1 payment', function () {
   });
 
   it('fails on missing / invalid tx', function () {
-    assert.strictEqual(observePaymentToAddress({ address: 'bcrt1qxx' }).code, 'MISSING_TX');
+    assert.strictEqual(observePayment({ address: 'bcrt1qxx' }).code, 'MISSING_TX');
     assert.strictEqual(
-      observePaymentToAddress({ tx: 'zz', address: 'bcrt1qxx' }).code,
+      observePayment({ tx: 'zz', address: 'bcrt1qxx' }).code,
       'INVALID_TX'
     );
   });
@@ -416,10 +486,80 @@ describe('contractPaymentObserve / Contract L1 payment', function () {
     assert.deepStrictEqual(contract._state.content.payments || [], []);
   });
 
-  it('applyPaymentObservationToTip rejects failed observations', function () {
+  it('applyPaymentObservation rejects failed observations', function () {
     assert.throws(
-      () => applyPaymentObservationToTip({}, { ok: false, code: 'NO_MATCH' }),
+      () => applyPaymentObservation({}, { ok: false, code: 'NO_MATCH' }),
       /successful/
     );
+  });
+});
+
+describe('program execution limits', function () {
+  const { runExecutionProgram } = require('../functions/executionProgramRunner');
+
+  it('keeps the receiver stack for an in-process run', async function () {
+    const machine = new Machine();
+    const out = await machine.runProgram({
+      language: 'fabric-execution',
+      source: { version: 1, steps: [{ op: 'Push', value: 7 }] }
+    }, null, { inProcess: true });
+    assert.strictEqual(out.ok, true, out.error);
+    assert.strictEqual(machine.stack[machine.stack.length - 1], 7);
+  });
+
+  it('rejects a non-finite Push and a missing opcode resolution', function () {
+    const nan = runExecutionProgram({
+      version: 1,
+      steps: [{ op: 'Push', value: NaN }]
+    });
+    assert.strictEqual(nan.ok, false);
+    assert.match(nan.error, /non-finite/);
+    const missing = runExecutionProgram({
+      version: 1,
+      steps: [{ op: 'FabricOpcode', name: 'Missing' }]
+    }, { resolveFabricEntry () { return null; } });
+    assert.strictEqual(missing.ok, false);
+    assert.match(missing.error, /unresolved/);
+  });
+
+  it('treats a negative step cap as the default', function () {
+    const out = runExecutionProgram({
+      version: 1,
+      steps: [{ op: 'Push', value: 1 }, { op: 'Push', value: 2 }]
+    }, { inProcess: true, maxSteps: -1 });
+    assert.strictEqual(out.ok, true, out.error);
+  });
+
+  it('applies a per-call step cap to a local opcode run', async function () {
+    const machine = new Machine();
+    machine.define('OP_TRUE', () => true);
+    const out = await machine.runProgram({
+      language: 'fabric-opcodes',
+      source: ['OP_TRUE', 'OP_TRUE']
+    }, null, { maxSteps: 1 });
+    assert.strictEqual(out.ok, false);
+    assert.match(out.error, /maxSteps/);
+  });
+
+  it('keeps constructor state and the small opcode helpers', function () {
+    const machine = new Machine({ state: { contest: 'open' }, interval: 2, precision: 2 });
+    assert.strictEqual(machine.state.contest, 'open');
+    assert.strictEqual(machine.state.clock, 0);
+    assert.strictEqual(machine.frequency, '0.50');
+    assert.strictEqual(machine.validateCycle(0), false);
+    assert.throws(() => Machine.fromObjectString(), /Must provide input/);
+    const buffers = Machine.fromObjectString(JSON.stringify({
+      0: [1, 2],
+      1: { type: 'Buffer', data: [3] }
+    }));
+    assert.strictEqual(buffers.length, 2);
+    machine.defineOpcode('OP_NOTE', () => 'noted');
+    machine.defineBitcoinOpcode('OP_BIT', () => 1);
+    machine.defineFabricOpcode('OP_FAB', () => 2);
+    assert.strictEqual(typeof machine.known.OP_NOTE, 'function');
+    machine.applyOperation({ op: 'add', path: '/mark', value: 1 });
+    const committed = machine.commit();
+    assert.ok(Array.isArray(committed));
+    assert.strictEqual(machine.parseManifest(null).ok, false);
   });
 });

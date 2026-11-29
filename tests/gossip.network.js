@@ -59,7 +59,7 @@ describe('@fabric/core gossip network catalog', function () {
     assert.strictEqual(classifyGossipWireType('DocumentRequest'), 'flood');
     assert.strictEqual(classifyGossipWireType('ContractProposal'), 'flood');
     assert.strictEqual(classifyGossipWireType('INVENTORY_REQUEST'), 'opt-in');
-    assert.strictEqual(classifyGossipWireType('FlushChain'), 'trusted');
+    assert.strictEqual(classifyGossipWireType('FlushChain'), 'unknown');
     assert.strictEqual(classifyGossipWireType('MusigStart'), 'directed');
     assert.strictEqual(classifyGossipWireType('not-a-type'), 'unknown');
   });
@@ -73,6 +73,7 @@ describe('@fabric/core gossip network catalog', function () {
       'CONTRACT_PUBLISH',
       'DOCUMENT_REQUEST',
       'P2P_CHAT_MESSAGE',
+      'P2P_DOCUMENT_BID',
       'P2P_PEER_ALIAS',
       'P2P_PEER_GOSSIP',
       'P2P_PEERING_OFFER',
@@ -151,6 +152,26 @@ describe('@fabric/core gossip network catalog', function () {
     assert.strictEqual(settings.constraints.documents.max, 2);
     assert.strictEqual(settings.constraints.peers.max, 3);
   });
+
+  it('rejects frames that are not buffers and keeps odd relay settings', function () {
+    const Network = require('../types/network');
+    assert.strictEqual(Network.lookupGossipType(null), null);
+    assert.strictEqual(Network.isRelayAsIsWireType(null), false);
+    assert.strictEqual(Network.isFirstClassOpcodeOnlyType(null), false);
+    assert.strictEqual(validateGossipFrame('nope').error, 'not a buffer');
+    assert.strictEqual(validateGossipFrame(new Uint8Array(4)).error, 'undersize');
+    const huge = Buffer.alloc(HEADER_SIZE + 8);
+    assert.strictEqual(validateGossipFrame(huge, { maxBodySize: 1 }).error, 'oversized');
+    const odd = gossipRelayPeerSettings({
+      constraints: { peers: { max: 4 }, label: 'plain' },
+      musig2: { autoAccept: true }
+    });
+    assert.strictEqual(odd.constraints.label, 'plain');
+    assert.strictEqual(odd.musig2.autoAccept, true);
+    assert.strictEqual(odd.constraints.peers.max, 4);
+    const bare = gossipRelayPeerSettings(null);
+    assert.strictEqual(bare.registerInboundContracts, false);
+  });
 });
 
 describe('@fabric/core gossip-relay Peer (mocked mesh)', function () {
@@ -193,31 +214,31 @@ describe('@fabric/core gossip-relay Peer (mocked mesh)', function () {
 
     cases.push(Message.fromVector(['P2P_CHAT_MESSAGE', 'shoutbox']).signWithKey(author));
     cases.push(Message.fromVector(['P2P_PEER_ALIAS', 'Neo']).signWithKey(author));
-    cases.push(Message.fromVector(['P2P_PEER_GOSSIP', JSON.stringify({
+    cases.push(Message.fromLegacyBody('P2P_PEER_GOSSIP', {
       host: '198.51.100.9',
       port: 7777,
       gossipHop: 5,
       nonce: 'g-relay'
-    })]).signWithKey(author));
-    cases.push(Message.fromVector(['P2P_PEERING_OFFER', JSON.stringify({
+    }).signWithKey(author));
+    cases.push(Message.fromLegacyBody('P2P_PEERING_OFFER', {
       host: '198.51.100.10',
       port: 7777,
       peeringHop: 5,
       transport: 'fabric'
-    })]).signWithKey(author));
+    }).signWithKey(author));
 
     const ownerPub = String(author.pubkey).toLowerCase();
-    cases.push(Message.fromVector(['CONTRACT_PUBLISH', JSON.stringify({
+    cases.push(Message.fromLegacyBody('CONTRACT_PUBLISH', {
       name: 'GossipRelayContract',
       version: 1,
       parties: [ownerPub],
       state: {}
-    })]).signWithKey(author));
-    cases.push(Message.fromVector(['CONTRACT_MESSAGE', JSON.stringify({
+    }).signWithKey(author));
+    cases.push(Message.fromLegacyBody('CONTRACT_MESSAGE', {
       contract: 'ns-relay-1',
       type: 'GroupChat',
       ops: []
-    })]).signWithKey(author));
+    }).signWithKey(author));
 
     const leaf = Message.fromVector(['P2P_CHAT_MESSAGE', 'proposal-leaf']).signWithKey(author);
     const proposal = buildContractProposalPayload({
@@ -225,16 +246,16 @@ describe('@fabric/core gossip-relay Peer (mocked mesh)', function () {
       messages: [leaf],
       statePatch: []
     });
-    cases.push(Message.fromVector(['CONTRACT_PROPOSAL', JSON.stringify(proposal)]).signWithKey(author));
+    cases.push(Message.fromLegacyBody('CONTRACT_PROPOSAL', proposal).signWithKey(author));
 
-    cases.push(Message.fromVector(['BITCOIN_BLOCK', JSON.stringify({
+    cases.push(Message.fromLegacyBody('BITCOIN_BLOCK', {
       hash: 'ab'.repeat(32),
       height: 100
-    })]).signWithKey(author));
-    cases.push(Message.fromVector(['DOCUMENT_REQUEST', JSON.stringify({
+    }).signWithKey(author));
+    cases.push(Message.fromLegacyBody('DOCUMENT_REQUEST', {
       document: 'missing-doc',
       id: 'missing-doc'
-    })]).signWithKey(author));
+    }).signWithKey(author));
 
     const inner = Message.fromVector(['P2P_CHAT_MESSAGE', 'inside-relay']).signWithKey(author);
     cases.push(Message.fromVector(['P2P_RELAY', inner.toBuffer()]).signWithKey(author));
@@ -254,12 +275,12 @@ describe('@fabric/core gossip-relay Peer (mocked mesh)', function () {
     const author = new Key();
     const origin = '127.0.0.1:9100';
     const directed = [
-      Message.fromVector(['P2P_PING', JSON.stringify({ created: new Date().toISOString() })]).signWithKey(author),
-      Message.fromVector(['P2P_SESSION_OFFER', JSON.stringify({
+      Message.fromLegacyBody('P2P_PING', { created: new Date().toISOString() }).signWithKey(author),
+      Message.fromLegacyBody('P2P_SESSION_OFFER', {
         type: 'P2P_SESSION_OFFER',
         actor: { id: 'x' },
         object: { challenge: 'c' }
-      })]).signWithKey(author),
+      }).signWithKey(author),
       Message.fromVector(['P2P_FILE_SEND', JSON.stringify({
         documentId: 'blob',
         chunk: 0,
@@ -305,7 +326,7 @@ describe('@fabric/core gossip-relay Peer (mocked mesh)', function () {
       parties: [ownerPub],
       state: { v: 1 }
     };
-    const wire = Message.fromVector(['CONTRACT_PUBLISH', JSON.stringify(definition)])
+    const wire = Message.fromLegacyBody('CONTRACT_PUBLISH', definition)
       .signWithKey(author)
       .toBuffer();
     let publishes = 0;

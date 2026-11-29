@@ -2,7 +2,7 @@
 
 const assert = require('assert');
 const crypto = require('crypto');
-const fp = require('../functions/fabricPaymentBech32');
+const fp = require('../types/bech32').Payment;
 
 describe('@fabric/core/functions/fabricPaymentBech32', function () {
   it('encodeFabricRoutedPaymentV0 round-trips decodeFabricRoutedPayment', function () {
