@@ -1357,6 +1357,28 @@ function leafIndexFor (merkleRootHex, epoch, nonceHex, blobTotal) {
 }
 
 /**
+ * Boolean result of a chain-view callback. A Promise is refused: an un-awaited
+ * Promise is truthy and would otherwise look like a successful check.
+ * @param {Function} fn
+ * @param {Array} args
+ * @param {Object} [receiver] `this` for the callback
+ * @returns {{ error: string }|{ value: boolean }}
+ * @private
+ */
+function chainBool (fn, args, receiver) {
+  let value;
+  try {
+    value = fn.apply(receiver == null ? null : receiver, args);
+  } catch (err) {
+    return { error: err && err.message ? err.message : 'chain view failed' };
+  }
+  if (value && typeof value.then === 'function') {
+    return { error: 'chain view callbacks must return a boolean' };
+  }
+  return { value: value === true };
+}
+
+/**
  * Self-contained proof that a market counterparty broke a signed obligation.
  * Shape: `{ type: 'FraudProof', kind, artifacts, claim }`. `verify()` is pure
  * over the artifacts; the few kinds that assert an **on-chain fact** (a
@@ -1414,28 +1436,6 @@ function leafIndexFor (merkleRootHex, epoch, nonceHex, blobTotal) {
  *   asymmetric commitments: each party holds only its own commitment, so a
  *   broadcast of the revoked txid can only have come from the revoker.
  */
-/**
- * Boolean result of a chain-view callback. A Promise is refused: an un-awaited
- * Promise is truthy and would otherwise look like a successful check.
- * @param {Function} fn
- * @param {Array} args
- * @param {Object} [receiver] `this` for the callback
- * @returns {{ error: string }|{ value: boolean }}
- * @private
- */
-function chainBool (fn, args, receiver) {
-  let value;
-  try {
-    value = fn.apply(receiver == null ? null : receiver, args);
-  } catch (err) {
-    return { error: err && err.message ? err.message : 'chain view failed' };
-  }
-  if (value && typeof value.then === 'function') {
-    return { error: 'chain view callbacks must return a boolean' };
-  }
-  return { value: value === true };
-}
-
 class FraudProof {
   constructor (body = {}) {
     this.kind = String(body.kind || '');

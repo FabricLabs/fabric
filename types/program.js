@@ -618,7 +618,7 @@ Program.buildExecutionRunOutput = buildExecutionRunOutput;
 /**
  * Setup-phase manifest schema (v1).
  * @param {object} raw
- * @returns {{ ok: boolean, error?: string, manifest?: object }}
+ * @returns {Object} `ok`, `manifest` when accepted, and `error` when refused
  */
 function parseProgramManifestV1 (raw) {
   const sidechainState = require('../functions/sidechainState');

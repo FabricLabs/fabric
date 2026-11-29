@@ -1226,7 +1226,10 @@ const FabricLightningOfferRole = Object.freeze({
   lightning_bolt12_invoice_request: 'lightning_bolt12_invoice_request'
 });
 
-/** @type {typeof FabricLightningOfferRole} Preferred name; same frozen object as {@link FabricLightningOfferRole}. */
+/**
+ * Preferred name; same frozen object as {@link FabricLightningOfferRole}.
+ * @type {Object}
+ */
 const FabricLightningMarketRole = FabricLightningOfferRole;
 
 /**
@@ -1310,7 +1313,7 @@ const Bolt12StreamKind = Object.freeze({
 /**
  * Classify **`decode`** result from Core Lightning using its **`type`** field (wording varies slightly by version).
  * @param {Object|null|undefined} decoded
- * @returns {typeof Bolt12StreamKind[keyof typeof Bolt12StreamKind]}
+ * @returns {string} A {@link Bolt12StreamKind} value.
  */
 function classifyDecodedBolt12 (decoded) {
   if (!decoded || typeof decoded !== 'object') return Bolt12StreamKind.unknown;
@@ -1334,7 +1337,7 @@ function classifyDecodedBolt12 (decoded) {
 
 /**
  * Whether BOLT #12 Merkle **BIP-340** signatures apply to this stream (not offers).
- * @param {typeof Bolt12StreamKind[keyof typeof Bolt12StreamKind]} kind
+ * @param {string} kind A {@link Bolt12StreamKind} value.
  * @returns {boolean}
  */
 function bip340SignatureApplies (kind) {
