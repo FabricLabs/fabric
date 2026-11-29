@@ -23,7 +23,9 @@
  */
 
 const util = require('util');
-const through = require('through2');
+const through2 = require('through2');
+// through2 5 is ESM. require() yields { default: fn }, not the function.
+const through = typeof through2 === 'function' ? through2 : through2.default;
 const lpStream = require('length-prefixed-stream');
 const Duplexify = require('duplexify');
 const each = require('stream-each');
