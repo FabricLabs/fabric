@@ -339,12 +339,12 @@ function runScript (source, opts) {
         continue;
       }
 
-      if (live && kind === 'script') {
+      if (kind === 'script' || kind === 'tapscript') {
         counted += 1;
         if (counted > MAX_SCRIPT_OPS) throw new Error('opcode limit');
       }
 
-      if (kind === 'tapscript' && isOpSuccess(op) && live) {
+      if (kind === 'tapscript' && isOpSuccess(op)) {
         trace.push(snapshot(name));
         return finish(script, kind, {
           ok: true,
@@ -361,7 +361,7 @@ function runScript (source, opts) {
         });
       }
 
-      if (live && DISABLED.has(op)) throw new Error('disabled opcode ' + name);
+      if (DISABLED.has(op)) throw new Error('disabled opcode ' + name);
 
       if (op === OPS.OP_IF || op === OPS.OP_NOTIF) {
         let flag = false;
@@ -683,6 +683,17 @@ function requireTop (stack) {
 }
 
 /**
+ * BIP143 / BIP342 base sighash: ALL, NONE, or SINGLE. ANYONECANPAY is the high bit.
+ * SIGHASH_DEFAULT is the 64-byte tapscript form, not a trailing zero byte.
+ * @param {number} byte
+ * @returns {boolean}
+ */
+function sighashTypeDefined (byte) {
+  const base = byte & 0x1f;
+  return base === 1 || base === 2 || base === 3;
+}
+
+/**
  * @param {Buffer} sig
  * @param {Buffer} pub
  * @param {Object} ctx
@@ -698,8 +709,10 @@ function checkSig (sig, pub, ctx, kind) {
   if (kind === 'tapscript') {
     if (pub.length !== 32) throw new Error('unknown tapscript key');
     let body = sig;
-    if (sig.length === 65) body = sig.subarray(0, 64);
-    else if (sig.length !== 64) throw new Error('bad tapscript signature');
+    if (sig.length === 65) {
+      if (!sighashTypeDefined(sig[64])) throw new Error('NULLFAIL');
+      body = sig.subarray(0, 64);
+    } else if (sig.length !== 64) throw new Error('bad tapscript signature');
     let ok = false;
     try {
       ok = schnorr.verify(body, hash, pub) === true;
@@ -711,10 +724,11 @@ function checkSig (sig, pub, ctx, kind) {
   }
   if (pub.length !== 33 && pub.length !== 65) throw new Error('bad pubkey');
   if (sig.length < 9) throw new Error('NULLFAIL');
+  if (!sighashTypeDefined(sig[sig.length - 1])) throw new Error('NULLFAIL');
   const der = sig.subarray(0, sig.length - 1);
   let ok = false;
   try {
-    ok = secp256k1.verify(der, hash, pub, { format: 'der', lowS: false }) === true;
+    ok = secp256k1.verify(der, hash, pub, { format: 'der', lowS: true }) === true;
   } catch (err) {
     ok = false;
   }
@@ -789,6 +803,10 @@ function checkLock (value, ctx, mode) {
     return;
   }
   if (ctx.txSequence == null) throw new Error('sequence context required');
-  const tx = Number(ctx.txSequence);
-  if (tx < value) throw new Error('OP_CHECKSEQUENCEVERIFY failed');
+  const tx = Number(ctx.txSequence) >>> 0;
+  const lock = Number(value) >>> 0;
+  // BIP112: the disable flag means the input is not relatively locked.
+  if (tx & 0x80000000) throw new Error('OP_CHECKSEQUENCEVERIFY failed');
+  if ((tx & 0x00400000) !== (lock & 0x00400000)) throw new Error('OP_CHECKSEQUENCEVERIFY failed');
+  if ((tx & 0x0000ffff) < (lock & 0x0000ffff)) throw new Error('OP_CHECKSEQUENCEVERIFY failed');
 }

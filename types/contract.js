@@ -2167,19 +2167,25 @@ function proposeContractBlock (opts) {
     }
   }
   const Machine = require('./machine');
+  const context = opts.context || content.context || {};
+  const state = {
+    pc: content.pc || 0,
+    stack: content.stack || [],
+    altstack: content.altstack || []
+  };
   const ran = Machine.runScript({
     language: kind === 'tapscript' ? 'tapscript' : 'bitcoin-script',
     source: source,
-    context: opts.context || content.context || {},
-    state: {
-      pc: content.pc || 0,
-      stack: content.stack || [],
-      altstack: content.altstack || []
-    },
+    context: context,
+    state: state,
+    key: opts.key
+  }, {
+    context: context,
+    state: state,
     steps: opts.steps == null ? undefined : opts.steps,
     key: opts.key
   });
-  if (ran.ok !== true) {
+  if (ran.completed !== true || ran.accepts !== true) {
     return { ok: false, error: ran.error || 'script rejected', run: ran };
   }
   const sidechain = require('./chain').sidechain;

@@ -255,7 +255,7 @@ const {
   fromJSON,
   replay
 } = require('../types/block').messages;
-const { NetworkHarness } = require('./simulator/lib/network');
+const { NetworkHarness } = require('./helpers/network');
 
 const FIXTURE_PATH = path.join(__dirname, 'fixtures', 'application-contract-chain.json');
 

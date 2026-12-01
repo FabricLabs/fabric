@@ -347,7 +347,7 @@ in [MESSAGE_BODY.md](#legacy-json-objects--fields). In short:
   canonical object.
 - Core's own senders use fields: keepalive ping/pong (fresh nonce per ping),
   `Contract#deploy` / `Contract#commit`, `buildSignedSidechainPatchMessage`.
-- Tests: `tests/types.message.legacyBody.js`, the field-encoded fixture variant in
+- Tests: `tests/fabric.message.js`, the field-encoded fixture variant in
   `tests/fabric.hub.mesh.integration.js`, and the updated sidechain tests.
 
 Verified on 2026-10-24: `npm run ci` in core (2960 passing). GoonCitizen
@@ -430,7 +430,7 @@ terms) survive the round trip. Unlike the Phase 1 types, nothing is dropped.
 Receivers in core accept both encodings: the generic Peer path through
 `LEGACY_BODY_TYPES`, and the `DOCUMENT_PUBLISH` / `DOCUMENT_REQUEST` handlers
 through `tryParseLegacyBody`. Payment hashes and registration keys match
-across encodings (`tests/types.message.legacyBody.js`).
+across encodings (`tests/fabric.message.js`).
 
 **Senders switched in core.** Peer sends all seven with
 `Message.fromLegacyBody`: the session offer and open, inventory requests and

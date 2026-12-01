@@ -2232,6 +2232,19 @@ function executeScript (steps, input, limits) {
   }
   try {
     if (split.tail.op === 'OP_CONTRACT') {
+      if (vm.accepts !== true) {
+        return {
+          ok: false,
+          accepts: false,
+          stack: stack,
+          altstack: altstack,
+          tip: null,
+          trace: vm.trace || [],
+          scriptHex: vm.scriptHex || compiledHex,
+          error: vm.error || 'script rejected',
+          report: null
+        };
+      }
       const called = callContract(split.tail, vm, bag.contract);
       if (!called.ok) {
         return {
@@ -2321,6 +2334,14 @@ function callContract (step, vm, contract) {
       : contract[method]();
   } finally {
     contract._inOpcode = false;
+  }
+  if (value && typeof value === 'object' && value.ok === false) {
+    return {
+      ok: false,
+      method: method,
+      value: value,
+      error: value.error || 'contract method rejected'
+    };
   }
   return { ok: true, method: method, value: value, error: null };
 }

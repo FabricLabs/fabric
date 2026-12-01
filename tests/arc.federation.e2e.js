@@ -58,7 +58,7 @@ const {
   roundMeetsThreshold,
   messageBufferForPayload
 } = require('../types/beacon');
-const { NetworkHarness } = require('./simulator/lib/network');
+const { NetworkHarness } = require('./helpers/network');
 const { waitUntil } = require('./helpers/peer');
 const { isolatedManagedRegtestSettings } = require('./helpers/bitcoinRegtest');
 const {
