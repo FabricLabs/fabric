@@ -411,17 +411,18 @@ function runExecutionProgramInProcess (program, options = {}) {
     const tip = result.tip != null ? result.tip : (stack.length ? stack[stack.length - 1] : null);
     machine._state.content = tip != null ? tip : machine._state.content;
     if (typeof machine.commit === 'function') machine.commit();
-    return {
+    return commitRunId({
       ok: true,
+      accepts: true,
       stepsExecuted: result.stepsExecuted,
       stack,
       tip,
       trace,
       programHash,
-      runCommitmentHex: prog.runCommitmentHex({ tip, stack: trace }),
+      error: null,
       program: prog,
       machine
-    };
+    });
   }
   return {
     ok: false,
@@ -943,18 +944,16 @@ class Machine extends Actor {
       });
       const trace = this.stack.slice(beforeLen);
       const tip = this.stack.length ? this.stack[this.stack.length - 1] : null;
-      const runCommitmentHex = this._program
-        ? this._program.runCommitmentHex({ tip, stack: trace })
-        : null;
-      return {
+      return commitRunId({
         ok: true,
+        accepts: true,
         stack: this.stack.slice(),
         tip,
         trace,
-        runCommitmentHex,
         programHash: this._program ? this._program.programHash : null,
-        program: this._program || null
-      };
+        program: this._program || null,
+        error: null
+      });
     } catch (err) {
       return {
         ok: false,
@@ -1356,19 +1355,22 @@ class Machine extends Actor {
     const child = spawned.parsed;
     const trace = Array.isArray(child.trace) ? child.trace : [];
     const tip = child.tip != null ? child.tip : null;
-    return {
+    const out = {
       ok: child.ok === true,
+      accepts: child.ok === true,
       stepsExecuted: child.stepsExecuted,
       stack: Array.isArray(child.stack) ? child.stack : [],
       tip,
       trace,
-      error: child.ok === true ? undefined : (child.error || spawned.error || 'isolate failed'),
+      error: child.ok === true ? null : (child.error || spawned.error || 'isolate failed'),
       programHash: built.programHash,
-      runCommitmentHex: child.ok === true
-        ? built.program.runCommitmentHex({ tip, stack: trace })
-        : null,
       program: built.program
     };
+    if (!out.ok) {
+      out.runCommitmentHex = null;
+      return out;
+    }
+    return commitRunId(out);
   }
 
   /**
@@ -1452,27 +1454,29 @@ class Machine extends Actor {
     const child = spawned.parsed;
     const trace = Array.isArray(child.trace) ? child.trace : [];
     const tip = child.tip != null ? child.tip : null;
-    let program = null;
-    let programHash = null;
-    let runCommitmentHex = null;
+    const out = {
+      ok: child.ok === true,
+      accepts: child.ok === true,
+      stack: Array.isArray(child.stack) ? child.stack : [],
+      tip,
+      trace,
+      program: null,
+      programHash: null,
+      error: child.ok === true ? null : (child.error || 'isolate failed')
+    };
     if (child.ok === true) {
       program = require('./program').from({ language: 'fabric-opcodes', steps: Array.isArray(steps) ? steps : [] });
       const compiled = program.compile();
       if (compiled.ok) {
-        programHash = program.programHash;
-        runCommitmentHex = program.runCommitmentHex({ tip, stack: trace });
+        out.program = program;
+        out.programHash = program.programHash;
       }
     }
-    return {
-      ok: child.ok === true,
-      stack: Array.isArray(child.stack) ? child.stack : [],
-      tip,
-      trace,
-      runCommitmentHex,
-      programHash,
-      program,
-      error: child.ok === true ? undefined : (child.error || 'isolate failed')
-    };
+    if (!out.ok) {
+      out.runCommitmentHex = null;
+      return out;
+    }
+    return commitRunId(out);
   }
 
   /**
@@ -2414,6 +2418,20 @@ function rememberRun (opts, result, transaction) {
     opts.contract._lastRun = result;
     opts.contract.transaction = transaction;
   }
+}
+
+/**
+ * Name a run by the txid of {@link Transaction.fromRun}. The returned record
+ * is what a later <code>fromRun</code> of that same record hashes.
+ * @param {Object} record
+ * @returns {Object}
+ */
+function commitRunId (record) {
+  const Transaction = require('./transaction');
+  const transaction = Transaction.fromRun(record);
+  record.runCommitmentHex = transaction.txid;
+  record.transaction = transaction;
+  return record;
 }
 
 /**

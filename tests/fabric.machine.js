@@ -214,6 +214,8 @@ describe('executionProgramRunner / Machine fabric-execution', function () {
     assert.ok(r.programHash);
     assert.ok(r.runCommitmentHex);
     assert.ok(r.program);
+    const Transaction = require('../types/transaction');
+    assert.strictEqual(r.runCommitmentHex, Transaction.fromRun(r).txid);
   });
 
   it('content-addresses via Program.programHash', function () {
@@ -673,14 +675,20 @@ describe('Fabric VM', function () {
     const bare = Script.execute(Buffer.from([0xba]), { kind: 'script' });
     assert.strictEqual(bare.ok, false);
     const flipped = Buffer.from(key.sig);
-    flipped[flipped.length - 1] = 0xff;
-    const badType = Script.execute('OP_CHECKSIG', {
+    flipped[flipped.length - 1] = 0x02;
+    const otherType = Script.execute('OP_CHECKSIG', {
       kind: 'script',
       witness: [flipped.toString('hex'), pubHex],
       context: ctx
     });
-    assert.strictEqual(badType.ok, false);
-    assert.match(badType.error, /NULLFAIL/);
+    assert.strictEqual(otherType.ok, false);
+    assert.match(otherType.error, /NULLFAIL/);
+    const named = Script.execute('OP_CHECKSIG', {
+      kind: 'script',
+      witness: [flipped.toString('hex'), pubHex],
+      context: Object.assign({ sighashType: 0x02 }, ctx)
+    });
+    assert.strictEqual(named.accepts, true, named.error);
   });
 
   it('counts and rejects disabled opcodes in an untaken branch', function () {
@@ -691,10 +699,28 @@ describe('Fabric VM', function () {
     assert.strictEqual(deadSuccess.accepts, true, deadSuccess.error);
     const unlocked = Script.execute('OP_1 OP_CHECKSEQUENCEVERIFY OP_1', {
       kind: 'script',
-      context: { txSequence: 0xffffffff }
+      context: { txVersion: 2, txSequence: 0xffffffff }
     });
     assert.strictEqual(unlocked.ok, false);
     assert.match(unlocked.error, /CHECKSEQUENCEVERIFY/);
+    const version1 = Script.execute('OP_1 OP_CHECKSEQUENCEVERIFY OP_DROP', {
+      kind: 'script',
+      context: { txVersion: 1, txSequence: 1 }
+    });
+    assert.strictEqual(version1.ok, false);
+    assert.match(version1.error, /CHECKSEQUENCEVERIFY/);
+    const version2 = Script.execute('OP_1 OP_CHECKSEQUENCEVERIFY', {
+      kind: 'script',
+      context: { txVersion: 2, txSequence: 1 }
+    });
+    assert.strictEqual(version2.accepts, true, version2.error);
+    assert.deepStrictEqual(version2.stack, ['01']);
+    const verif = Script.execute('OP_0 OP_IF OP_VERIF OP_ENDIF OP_1', { kind: 'script' });
+    assert.strictEqual(verif.ok, false);
+    assert.match(verif.error, /bad opcode/);
+    const vernotif = Script.execute('OP_0 OP_IF OP_VERNOTIF OP_ENDIF OP_1', { kind: 'tapscript' });
+    assert.strictEqual(vernotif.ok, false);
+    assert.match(vernotif.error, /bad opcode/);
   });
 
   it('runs tapscript with Schnorr, CHECKSIGADD, OP_SUCCESS, and a clean stack', function () {

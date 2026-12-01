@@ -89,7 +89,7 @@ class Script extends Stack {
    * @param {string} [opts.kind] <code>script</code> or <code>tapscript</code>
    * @param {Array} [opts.witness]
    * @param {boolean} [opts.cleanStack] P2SH and witness-v0 success rule
-   * @param {Object} [opts.context] sighash, txLocktime, sequence, txSequence
+   * @param {Object} [opts.context] sighash, sighashType, txLocktime, sequence, txSequence, txVersion
    * @param {number} [opts.steps] stop after this many opcodes
    * @param {Object} [opts.state] resume a {@link Script.debug} trace
    * @returns {Object}
@@ -390,6 +390,11 @@ function runScript (source, opts) {
         trace.push(snapshot(name));
         continue;
       }
+      // OP_VERIF and OP_VERNOTIF sit in the OP_IF..OP_ENDIF range. Bitcoin
+      // rejects them in both branches; they are not tapscript OP_SUCCESS.
+      if (op === OPS.OP_VERIF || op === OPS.OP_VERNOTIF) {
+        throw new Error('bad opcode ' + name);
+      }
       if (!live) {
         trace.push(snapshot(name));
         continue;
@@ -667,8 +672,8 @@ function applyOpcode (op, name, push, pop, popNum, stack, alt, ctx, kind) {
     }
     return push(ok ? encodeNum(1) : Buffer.alloc(0));
   }
-  if (op === OPS.OP_CHECKLOCKTIMEVERIFY) return checkLock(popNum(), ctx, 'locktime');
-  if (op === OPS.OP_CHECKSEQUENCEVERIFY) return checkLock(popNum(), ctx, 'sequence');
+  if (op === OPS.OP_CHECKLOCKTIMEVERIFY) return checkLock(peekNum(stack), ctx, 'locktime');
+  if (op === OPS.OP_CHECKSEQUENCEVERIFY) return checkLock(peekNum(stack), ctx, 'sequence');
   if (op === OPS.OP_CODESEPARATOR) return;
   throw new Error('opcode not defined: ' + name);
 }
@@ -683,6 +688,16 @@ function requireTop (stack) {
 }
 
 /**
+ * CLTV and CSV read the top item and leave it in place, as Bitcoin does.
+ * Locktimes may be 5-byte script numbers.
+ * @param {Array<Buffer>} stack
+ * @returns {number}
+ */
+function peekNum (stack) {
+  return bitcoin.script.number.decode(requireTop(stack), 5, true);
+}
+
+/**
  * BIP143 / BIP342 base sighash: ALL, NONE, or SINGLE. ANYONECANPAY is the high bit.
  * SIGHASH_DEFAULT is the 64-byte tapscript form, not a trailing zero byte.
  * @param {number} byte
@@ -691,6 +706,30 @@ function requireTop (stack) {
 function sighashTypeDefined (byte) {
   const base = byte & 0x1f;
   return base === 1 || base === 2 || base === 3;
+}
+
+/**
+ * The type byte on a signature. A 64-byte tapscript signature is SIGHASH_DEFAULT.
+ * @param {Buffer} sig
+ * @param {string} kind
+ * @returns {number}
+ */
+function declaredSighashType (sig, kind) {
+  if (kind === 'tapscript' && sig.length === 64) return 0x00;
+  return sig[sig.length - 1];
+}
+
+/**
+ * The type the supplied 32-byte hash was computed for. One hash covers one type.
+ * @param {Object} ctx
+ * @param {string} kind
+ * @param {Buffer} sig
+ * @returns {number}
+ */
+function hashSighashType (ctx, kind, sig) {
+  if (ctx && ctx.sighashType != null) return Number(ctx.sighashType) & 0xff;
+  if (kind === 'tapscript' && sig.length === 64) return 0x00;
+  return 0x01;
 }
 
 /**
@@ -713,6 +752,9 @@ function checkSig (sig, pub, ctx, kind) {
       if (!sighashTypeDefined(sig[64])) throw new Error('NULLFAIL');
       body = sig.subarray(0, 64);
     } else if (sig.length !== 64) throw new Error('bad tapscript signature');
+    if (declaredSighashType(sig, 'tapscript') !== hashSighashType(ctx, 'tapscript', sig)) {
+      throw new Error('NULLFAIL');
+    }
     let ok = false;
     try {
       ok = schnorr.verify(body, hash, pub) === true;
@@ -725,6 +767,9 @@ function checkSig (sig, pub, ctx, kind) {
   if (pub.length !== 33 && pub.length !== 65) throw new Error('bad pubkey');
   if (sig.length < 9) throw new Error('NULLFAIL');
   if (!sighashTypeDefined(sig[sig.length - 1])) throw new Error('NULLFAIL');
+  if (declaredSighashType(sig, 'script') !== hashSighashType(ctx, 'script', sig)) {
+    throw new Error('NULLFAIL');
+  }
   const der = sig.subarray(0, sig.length - 1);
   let ok = false;
   try {
@@ -803,6 +848,10 @@ function checkLock (value, ctx, mode) {
     return;
   }
   if (ctx.txSequence == null) throw new Error('sequence context required');
+  // BIP112: a version-1 transaction has no relative locktime.
+  if (ctx.txVersion == null || Number(ctx.txVersion) < 2) {
+    throw new Error('OP_CHECKSEQUENCEVERIFY failed');
+  }
   const tx = Number(ctx.txSequence) >>> 0;
   const lock = Number(value) >>> 0;
   // BIP112: the disable flag means the input is not relatively locked.

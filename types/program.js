@@ -2459,14 +2459,11 @@ function verifyWrongRun (artifacts = {}) {
   if (!out || out.ok !== true || !out.runCommitmentHex || !out.jobCommitmentHex) {
     return fail(out && out.error ? out.error : 'rerun failed');
   }
-  // Opcode reruns commit to the Transaction.fromRun txid. The JSON digest is
-  // the execution form, which runIsolated already returns.
-  if (prog.fabricForm === 'execution') {
-    const check = Program.verifyMachineRun({
-      program: out.program || prog,
-      run: { tip: out.tip, trace: out.trace, runCommitmentHex: out.runCommitmentHex }
-    });
-    if (!check.ok) return fail(check.error || 'rerun could not be checked');
+  // The protocol name of a run is the Bitcoin txid of Transaction.fromRun.
+  const Transaction = require('./transaction');
+  const sealed = Transaction.fromRun(out);
+  if (!sealed || String(sealed.txid).toLowerCase() !== String(out.runCommitmentHex).toLowerCase()) {
+    return fail('rerun commitment is not the transaction id');
   }
   if (claimed === out.jobCommitmentHex) {
     return fail('claimed run matches the rerun');
