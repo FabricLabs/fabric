@@ -357,7 +357,8 @@ describe('@fabric/core/types/chain', function () {
         bits: 0x1d00ffff,
         data: {}
       });
-      await assert.rejects(() => chain.append(rejected), /proof of work not met/);
+      const empty = new Chain({ network: 'mainnet' });
+      await assert.rejects(() => empty.append(rejected), /proof of work not met/);
       const pasted = new Block({
         id: '22'.repeat(32),
         parent: null,
@@ -370,7 +371,30 @@ describe('@fabric/core/types/chain', function () {
         headerHex: hex,
         data: { note: 'not the genesis payload' }
       });
-      await assert.rejects(() => chain.append(pasted), /does not commit to this block/);
+      const noted = new Chain({ network: 'mainnet' });
+      await assert.rejects(() => noted.append(pasted), /does not commit to this block/);
+      const injected = new Block({
+        id: parsed.blockHash,
+        parent: null,
+        merkleRoot: parsed.merkleRootHex,
+        bits: parsed.bits,
+        nonce: parsed.nonce,
+        timestamp: parsed.time,
+        version: parsed.version,
+        headerHex: hex,
+        data: ['injected']
+      });
+      const clean = new Chain({ network: 'mainnet' });
+      await assert.rejects(() => clean.append(injected), /does not commit to this block/);
+      assert.strictEqual(clean.chainwork, '0');
+      assert.strictEqual(clean.blocks.length, 0);
+      await assert.rejects(() => chain.append(block), /header already counted/);
+      assert.strictEqual(chain.blocks.length, 1);
+      const side = new Chain({ bits: 0x207fffff });
+      const mined = await side.generateBlock();
+      await assert.rejects(() => chain.append(mined), /does not extend the tip/);
+      assert.strictEqual(chain.chainwork, proof.toString(10));
+      assert.strictEqual(chain.tip, parsed.blockHash);
       const easy = new Chain({ bits: 0x1d00ffff });
       const loose = new Block({
         id: parsed.blockHash,

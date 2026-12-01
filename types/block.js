@@ -444,7 +444,7 @@ class Block extends Actor {
    */
   _boundProofOfWork (headerHex, chainBits) {
     const data = this._state.data;
-    if (data && typeof data === 'object' && !Array.isArray(data) && Object.keys(data).length) {
+    if (Array.isArray(data) || (data && typeof data === 'object' && Object.keys(data).length) || (data != null && typeof data !== 'object')) {
       return { ok: false, reason: 'header does not commit to this block' };
     }
     let parsed;

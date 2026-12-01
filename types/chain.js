@@ -779,6 +779,12 @@ class Chain extends Actor {
     const bits = block.bits;
     const compact = Block.targetFromBits(bits);
     if (headerHex || compact != null) {
+      if (this._state.blocks[block.id]) throw new Error('header already counted');
+      const tip = this._state.consensus;
+      const extendsTip = !tip
+        ? block.parent == null
+        : String(block.parent) === String(tip);
+      if (!extendsTip) throw new Error('header does not extend the tip');
       const check = block.validate({
         consensus: CONSENSUS_POW,
         bits: bits,

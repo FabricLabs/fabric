@@ -313,6 +313,7 @@ function runScript (source, opts) {
     alt = state.altstack ? bufStack(state.altstack) : [];
     assertElementSizes(stack);
     assertElementSizes(alt);
+    if (stack.length + alt.length > MAX_STACK) throw new Error('stack overflow');
   } catch (err) {
     return failResult(script, err.message || 'push exceeds 520 bytes', kind);
   }
@@ -362,6 +363,7 @@ function runScript (source, opts) {
       const op = step.op;
       const name = opName(op);
       const live = executing();
+      if (stack.length + alt.length > MAX_STACK) throw new Error('stack overflow');
       ran += 1;
       pc += 1;
 

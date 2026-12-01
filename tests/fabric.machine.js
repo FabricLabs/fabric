@@ -748,6 +748,11 @@ describe('Fabric VM', function () {
     const resumed = Script.execute('OP_1', { kind: 'script', state: { stack: [fat], altstack: [] } });
     assert.strictEqual(resumed.ok, false);
     assert.match(resumed.error, /520/);
+    const many = [];
+    for (let i = 0; i < 1001; i++) many.push('01');
+    const tall = Script.execute('OP_NOP', { kind: 'script', witness: many });
+    assert.strictEqual(tall.ok, false);
+    assert.match(tall.error, /stack overflow/);
   });
 
   it('runs tapscript with Schnorr, CHECKSIGADD, OP_SUCCESS, and a clean stack', function () {
