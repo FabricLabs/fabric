@@ -933,14 +933,6 @@ class Peer extends Service {
       sessionTtlMs: PEER_MUSIG_SESSION_TTL_MS
     }, config.musig2);
 
-    // Noise channel binding (H1): each side signs the Noise static keys it saw
-    // into P2P_SESSION_OFFER / P2P_SESSION_OPEN, so a relaying man in the middle
-    // (different statics on each leg) is caught. A mismatched binding always
-    // ends the session; `require: true` also refuses peers that send none.
-    this.settings.noiseBinding = Object.assign({
-      require: false
-    }, config.noiseBinding);
-
     // FABRIC_INTERFACE / FABRIC_PEER_INTERFACE override bind when set.
     this.settings.interface = resolveFabricPeerInterface({
       interface: this.settings.interface,
@@ -3149,25 +3141,19 @@ class Peer extends Service {
    * Check that a session offer / open was signed for this Noise session: its
    * `object.noiseBinding.local` must be the remote static we saw and `.remote`
    * our own. A frame relayed by a man in the middle carries the statics of the
-   * other leg and fails.
+   * other leg and fails; a frame with no binding is refused too.
    * @private
    * @param {Object} message Legacy JSON body
    * @param {string} originName Connection address
    * @param {string} kind Frame type, for messages
-   * @returns {boolean|null} `true` bound, `false` unbound legacy peer allowed, `null` refused
+   * @returns {boolean} True when the session is bound to this connection.
    */
   _checkSessionNoiseBinding (message, originName, kind) {
     const conn = originName && this.connections ? this.connections[originName] : null;
     const seen = conn && conn._fabricNoiseBinding;
     const claimed = message && message.object && message.object.noiseBinding;
     if (claimed == null) {
-      if (this.settings.noiseBinding && this.settings.noiseBinding.require) {
-        this.emit('warning', `[FABRIC:PEER] Refusing ${kind} from ${originName}: no Noise channel binding`);
-        if (conn && typeof conn._destroyFabric === 'function') conn._destroyFabric();
-        if (conn && typeof conn.destroy === 'function') conn.destroy();
-        return null;
-      }
-      if (seen) this.emit('warning', `[FABRIC:PEER] ${kind} from ${originName} has no Noise channel binding (older peer); session is not bound to its transport`);
+      this._punishPeerForSessionKeyViolation(originName, `${kind} has no Noise channel binding`);
       return false;
     }
     const norm = (v) => (typeof v === 'string' && /^[0-9a-fA-F]{64}$/.test(v)) ? v.toLowerCase() : null;
@@ -3175,16 +3161,16 @@ class Peer extends Service {
     const remote = norm(claimed && claimed.remote);
     if (!local || !remote) {
       this._punishPeerForSessionKeyViolation(originName, 'malformed Noise channel binding');
-      return null;
+      return false;
     }
     if (!seen) {
       // Not on a Noise connection we hold: nothing to check against.
       this.emit('warning', `[FABRIC:PEER] Refusing ${kind} from ${originName}: Noise channel binding on an unknown transport`);
-      return null;
+      return false;
     }
     if (local !== seen.remote || remote !== seen.local) {
       this._punishPeerForSessionKeyViolation(originName, 'Noise channel binding does not match this connection (relayed handshake)');
-      return null;
+      return false;
     }
     return true;
   }
@@ -4045,14 +4031,13 @@ class Peer extends Service {
         message, signerPubkeyHex, connAddress, { peeledForward: opts.peeledForward === true });
       if (!sessionClaim) return this;
     }
-    const offerBound = this._checkSessionNoiseBinding(message, connAddress, 'P2P_SESSION_OFFER');
-    if (offerBound === null) return this;
 
     // Self-dial / hairpin: remote presented a session signed with our own Fabric key.
     // (Actor-id alone is not enough — an attacker can claim our id with another key.)
     if (this._isOwnFabricPubkey(signerPubkeyHex)) {
       return this._abortSelfFabricSession(connAddress, 'P2P_SESSION_OFFER from own Fabric identity');
     }
+    if (!this._checkSessionNoiseBinding(message, connAddress, 'P2P_SESSION_OFFER')) return this;
 
     // If we've already bound this Fabric id to a key, reject key-mismatched offers.
     const existingPeer = (this._state.peers && this._state.peers[peerId]) || null;
@@ -4106,8 +4091,7 @@ class Peer extends Service {
       address: connAddress,
       id: peerId,
       publicKey: signerPubkeyHex,
-      direction: 'inbound',
-      transportBound: offerBound
+      direction: 'inbound'
     });
 
     // Send session open event
@@ -4161,8 +4145,7 @@ class Peer extends Service {
         return this;
       }
     }
-    const openBound = this._checkSessionNoiseBinding(message, origin && origin.name, 'P2P_SESSION_OPEN');
-    if (openBound === null) return this;
+    if (!this._checkSessionNoiseBinding(message, origin && origin.name, 'P2P_SESSION_OPEN')) return this;
     // Hairpin: OPEN signed with our own key (SESSION_OFFER path should catch first).
     // Note: object.initiator === our id is normal when we dialed and they accepted.
     if (this._isOwnFabricPubkey(signerPubkeyHex)) {
@@ -4193,8 +4176,7 @@ class Peer extends Service {
       address: origin.name,
       id: openPeerId,
       publicKey: signerPubkeyHex,
-      direction: 'outbound',
-      transportBound: openBound
+      direction: 'outbound'
     });
     return this;
   }

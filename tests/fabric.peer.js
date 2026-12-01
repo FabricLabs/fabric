@@ -11,6 +11,11 @@ const net = require('net');
 const { EventEmitter } = require('events');
 const { PassThrough } = require('stream');
 const SIGNING_TAGS = require('../types/key').TAGS;
+
+// Noise statics a fake connection "saw", and the mirrored binding the remote
+// signs into its session offer / open (Peer#_checkSessionNoiseBinding).
+const NOISE_SEEN = Object.freeze({ local: '11'.repeat(32), remote: '22'.repeat(32) });
+const NOISE_CLAIM = Object.freeze({ local: NOISE_SEEN.remote, remote: NOISE_SEEN.local });
 const Bech32 = require('../types/bech32');
 const Hash256 = require('../types/hash256');
 
@@ -2223,6 +2228,7 @@ describe('@fabric/core/types/peer', function () {
         const remoteProof = server._sessionKeyProofMessage(remotePeerId, remoteKey.pubkey, remoteKey.pubkey);
         let replyBuffer = null;
         server.connections[connAddress] = {
+          _fabricNoiseBinding: NOISE_SEEN,
           _writeFabric: (buf, socket) => { replyBuffer = buf; }
         };
 
@@ -2234,7 +2240,7 @@ describe('@fabric/core/types/peer', function () {
             parentPubkey: remoteKey.pubkey,
             parentSignature: remoteKey.signSchnorr(remoteProof, SIGNING_TAGS.SESSION_KEY).toString('hex')
           },
-          object: { challenge: 'cafebabe' }
+          object: { challenge: 'cafebabe', noiseBinding: NOISE_CLAIM }
         };
         const msg = Message.fromLegacyBody('P2P_SESSION_OFFER', content);
         msg.signWithKey(remoteKey);
@@ -2278,6 +2284,7 @@ describe('@fabric/core/types/peer', function () {
         server._addressToId = { [oldAddr]: remotePeerId };
 
         server.connections[newAddr] = {
+          _fabricNoiseBinding: NOISE_SEEN,
           _writeFabric: (buf) => { replyBuffer = buf; }
         };
 
@@ -2289,7 +2296,7 @@ describe('@fabric/core/types/peer', function () {
             parentPubkey: remoteKey.pubkey,
             parentSignature: remoteKey.signSchnorr(remoteProof, SIGNING_TAGS.SESSION_KEY).toString('hex')
           },
-          object: { challenge: 'challenge' }
+          object: { challenge: 'challenge', noiseBinding: NOISE_CLAIM }
         };
         const msg = Message.fromLegacyBody('P2P_SESSION_OFFER', content);
         msg.signWithKey(remoteKey);
@@ -2313,7 +2320,7 @@ describe('@fabric/core/types/peer', function () {
         const serverKey = new Key();
         const serverId = fabricIdOf(serverKey);
         const serverProof = peer._sessionKeyProofMessage(serverId, serverKey.pubkey, serverKey.pubkey);
-        peer.connections[connAddress] = { _writeFabric: () => {} };
+        peer.connections[connAddress] = { _fabricNoiseBinding: NOISE_SEEN, _writeFabric: () => {} };
 
         const content = {
           type: 'P2P_SESSION_OPEN',
@@ -2326,7 +2333,8 @@ describe('@fabric/core/types/peer', function () {
           object: {
             initiator: peer.identity.id,
             counterparty: serverId,
-            solution: 'challenge'
+            solution: 'challenge',
+            noiseBinding: NOISE_CLAIM
           }
         };
         const msg = Message.fromLegacyBody('P2P_SESSION_OPEN', content);
@@ -2345,7 +2353,7 @@ describe('@fabric/core/types/peer', function () {
         const serverKey = new Key();
         const serverId = fabricIdOf(serverKey);
         const serverProof = peer._sessionKeyProofMessage(serverId, serverKey.pubkey, serverKey.pubkey);
-        peer.connections[connAddress] = { _writeFabric: () => {} };
+        peer.connections[connAddress] = { _fabricNoiseBinding: NOISE_SEEN, _writeFabric: () => {} };
 
         const content = {
           type: 'P2P_SESSION_OPEN',
@@ -2358,7 +2366,8 @@ describe('@fabric/core/types/peer', function () {
           object: {
             initiator: peer.identity.id,
             counterparty: serverId,
-            solution: 'challenge'
+            solution: 'challenge',
+            noiseBinding: NOISE_CLAIM
           }
         };
         const msg = Message.fromLegacyBody('P2P_SESSION_OPEN', content);

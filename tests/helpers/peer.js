@@ -345,6 +345,13 @@ function corruptSignature (msgOrBuf) {
  * @param {string[]} [opts.otherEdges] other connection addresses to observe mesh writes
  * @returns {{ originName: string, edgeWrites: Record<string, Buffer[]>, forwarderKey: object }}
  */
+/**
+ * Noise statics a fake connection "saw", and the mirrored binding a remote
+ * signs into P2P_SESSION_OFFER / P2P_SESSION_OPEN (`object.noiseBinding`).
+ */
+const NOISE_SEEN = Object.freeze({ local: '11'.repeat(32), remote: '22'.repeat(32) });
+const NOISE_CLAIM = Object.freeze({ local: NOISE_SEEN.remote, remote: NOISE_SEEN.local });
+
 function deliver (opts = {}) {
   const authorKey = opts.authorKey || new Key();
   const forwarderKey = opts.forwarderKey || new Key();
@@ -355,6 +362,7 @@ function deliver (opts = {}) {
 
   const edgeWrites = {};
   peer.connections[originName] = wireConn([]);
+  peer.connections[originName]._fabricNoiseBinding = NOISE_SEEN;
   for (const edge of otherEdges) {
     edgeWrites[edge] = [];
     peer.connections[edge] = wireConn(edgeWrites[edge]);
@@ -487,6 +495,8 @@ function peelReadyPeer (overrides = {}) {
 module.exports = {
   NODEA,
   NODEB,
+  NOISE_SEEN,
+  NOISE_CLAIM,
   offlinePeerSettings,
   hubBaseSettings,
   memberBaseSettings,

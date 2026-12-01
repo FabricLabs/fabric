@@ -11,13 +11,23 @@ describe('@fabric/core/types/store (encrypted)', function () {
       assert.strictEqual(typeof Store.openEncrypted, 'function');
     });
 
+    it('refuses to open without key material', function () {
+      const saved = process.env.FABRIC_SEED;
+      delete process.env.FABRIC_SEED;
+      try {
+        assert.throws(() => Store.openEncrypted(), /key .*is required/);
+      } finally {
+        if (saved !== undefined) process.env.FABRIC_SEED = saved;
+      }
+    });
+
     it('can instantiate smoothly', async function () {
-      const store = Store.openEncrypted();
+      const store = Store.openEncrypted({ ephemeral: true });
       assert.ok(store);
     });
 
     it('can open and close smoothly', async function () {
-      const store = Store.openEncrypted();
+      const store = Store.openEncrypted({ ephemeral: true });
       await store.open();
       await store.close();
       assert.ok(store);
@@ -56,10 +66,13 @@ describe('@fabric/core/types/store (encrypted)', function () {
       await beforeStore.close();
 
       await afterStore.open();
+      const reread = await afterStore._getEncrypted('/sample');
       await afterStore.close();
 
       assert.ok(afterStore);
       assert.ok(afterStore.codec);
+      // A second instance from the same key material reads what the first wrote.
+      assert.strictEqual(JSON.parse(reread).content, 'Hello, world!');
     });
 
     it('can clear encrypted values by writing null', async function () {

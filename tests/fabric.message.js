@@ -1035,7 +1035,8 @@ const {
   deliver,
   assertLocalObserve,
   peelReadyPeer,
-  Key
+  Key,
+  NOISE_CLAIM
 } = require('./helpers/peer');
 const SIGNING_TAGS = require('../types/key').TAGS;
 const Bech32 = require('../types/bech32');
@@ -1053,7 +1054,7 @@ function buildSessionOfferBody (peer, authorKey, nonce) {
       parentPubkey: authorKey.pubkey,
       parentSignature: authorKey.signSchnorr(proof, SIGNING_TAGS.SESSION_KEY).toString('hex')
     },
-    object: { challenge: nonce }
+    object: { challenge: nonce, noiseBinding: NOISE_CLAIM }
   };
 }
 

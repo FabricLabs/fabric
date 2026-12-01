@@ -74,8 +74,8 @@ describe('@fabric/core/types/peer Noise channel binding', function () {
     await server.start();
     await client.start();
     const [inbound, outbound] = await both;
-    assert.strictEqual(inbound.transportBound, true);
-    assert.strictEqual(outbound.transportBound, true);
+    assert.strictEqual(inbound.id, client.identity.id);
+    assert.strictEqual(outbound.id, server.identity.id);
   });
 
   it('refuses a session relayed by a man in the middle', async function () {
@@ -141,29 +141,32 @@ describe('@fabric/core/types/peer Noise channel binding', function () {
       withConn(peer, { local: LOCAL, remote: REMOTE });
       const reasons = [];
       peer._punishPeerForSessionKeyViolation = (_o, reason) => reasons.push(reason);
-      assert.strictEqual(peer._checkSessionNoiseBinding(offer({ local: 'cc'.repeat(32), remote: LOCAL }), '1.2.3.4:7777', 'P2P_SESSION_OFFER'), null);
+      assert.strictEqual(peer._checkSessionNoiseBinding(offer({ local: 'cc'.repeat(32), remote: LOCAL }), '1.2.3.4:7777', 'P2P_SESSION_OFFER'), false);
       assert.match(reasons[0], /does not match/);
     });
 
-    it('allows an unbound legacy peer by default', function () {
+    it('punishes a session frame with no binding (no unbound sessions)', function () {
       const peer = new Peer(offline());
-      peer.on('warning', () => {});
       withConn(peer, { local: LOCAL, remote: REMOTE });
+      const reasons = [];
+      peer._punishPeerForSessionKeyViolation = (_o, reason) => reasons.push(reason);
       assert.strictEqual(peer._checkSessionNoiseBinding(offer(null), '1.2.3.4:7777', 'P2P_SESSION_OFFER'), false);
+      assert.match(reasons[0], /no Noise channel binding/);
     });
 
-    it('refuses an unbound peer when noiseBinding.require is set', function () {
-      const peer = new Peer(offline({ noiseBinding: { require: true } }));
-      peer.on('warning', () => {});
-      const conn = withConn(peer, { local: LOCAL, remote: REMOTE });
-      assert.strictEqual(peer._checkSessionNoiseBinding(offer(null), '1.2.3.4:7777', 'P2P_SESSION_OFFER'), null);
-      assert.ok(conn.destroyed);
+    it('punishes a malformed binding', function () {
+      const peer = new Peer(offline());
+      withConn(peer, { local: LOCAL, remote: REMOTE });
+      const reasons = [];
+      peer._punishPeerForSessionKeyViolation = (_o, reason) => reasons.push(reason);
+      assert.strictEqual(peer._checkSessionNoiseBinding(offer({ local: 'zz', remote: LOCAL }), '1.2.3.4:7777', 'P2P_SESSION_OFFER'), false);
+      assert.match(reasons[0], /malformed/);
     });
 
     it('refuses a binding when this transport has none to compare', function () {
       const peer = new Peer(offline());
       peer.on('warning', () => {});
-      assert.strictEqual(peer._checkSessionNoiseBinding(offer({ local: REMOTE, remote: LOCAL }), 'nowhere', 'P2P_SESSION_OFFER'), null);
+      assert.strictEqual(peer._checkSessionNoiseBinding(offer({ local: REMOTE, remote: LOCAL }), 'nowhere', 'P2P_SESSION_OFFER'), false);
     });
   });
 });
