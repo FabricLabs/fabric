@@ -3,7 +3,8 @@
 /**
  * @fileoverview Chain — ledger of Bitcoin-shaped Blocks with consensus policy:
  *
- * - `pow` (default) — parent-linked playnet / Bitcoin-style Block + mempool
+ * - `pow` (default) — parent-linked playnet / Bitcoin-style Block + mempool.
+ *   Every pow chain uses Bitcoin's proof-of-work function and comparison.
  * - `federation` — linear tip; Elements-style k-of-n block signatures (Beacon)
  * - `gossip` — content-addressed data blocks; merge = union by block id
  *
@@ -292,6 +293,17 @@ class Chain extends Actor {
     if (this.settings.network == null || String(this.settings.network).trim() === '') {
       this.settings.network = 'mainnet';
     }
+    if (this.consensusMode === CONSENSUS_POW && origin.work != null && String(origin.work) !== 'bitcoin') {
+      throw new Error('pow chains use the bitcoin work function');
+    }
+    this._chainwork = 0n;
+    if (this.consensusMode === CONSENSUS_POW && origin.chainwork != null) {
+      try {
+        this._chainwork = BigInt(origin.chainwork);
+      } catch (_) {
+        this._chainwork = 0n;
+      }
+    }
 
     this._state = {
       best: null,
@@ -394,6 +406,7 @@ class Chain extends Actor {
       version: 1,
       encoding: 'json',
       network: this.settings.network,
+      work: this.work,
       blocks,
       document: this.document()
     };
@@ -409,7 +422,8 @@ class Chain extends Actor {
       seal: SEAL_BLOCK,
       name: this.name,
       tip: this.tip,
-      height: this.height
+      height: this.height,
+      chainwork: this.chainwork
     });
   }
 
@@ -523,6 +537,53 @@ class Chain extends Actor {
 
   get length () {
     return this.height;
+  }
+
+  /**
+   * Work function for this chain. Every pow chain uses Bitcoin's.
+   * Federation and gossip chains have none.
+   * @returns {string|null}
+   */
+  get work () {
+    return this._isPolicyChain() ? null : 'bitcoin';
+  }
+
+  /**
+   * Cumulative Bitcoin work of the pow blocks appended so far, as a decimal string.
+   * @returns {string}
+   */
+  get chainwork () {
+    return (this._chainwork || 0n).toString(10);
+  }
+
+  /**
+   * Block subsidy in satoshis at `height` for this chain's network.
+   * @param {number} height
+   * @returns {bigint}
+   */
+  subsidyAt (height) {
+    const network = _subsidyNetwork(this.settings && this.settings.network);
+    return _blockSubsidySats(network, height);
+  }
+
+  /**
+   * Compare two pow chains by cumulative work. Greater work is ahead.
+   * @param {Chain|string|bigint} a
+   * @param {Chain|string|bigint} b
+   * @returns {number} `1` when `a` has more work, `-1` when `b` does, `0` when equal
+   */
+  static compareWork (a, b) {
+    const read = (value) => {
+      if (value == null) return 0n;
+      if (typeof value === 'bigint') return value;
+      if (typeof value === 'object' && value.chainwork != null) return BigInt(value.chainwork);
+      return BigInt(value);
+    };
+    const left = read(a);
+    const right = read(b);
+    if (left > right) return 1;
+    if (left < right) return -1;
+    return 0;
   }
 
   /**
@@ -714,10 +775,18 @@ class Chain extends Actor {
       }
     }
 
-    const bits = this.settings.bits;
-    if (bits != null) {
-      const check = block.validate({ consensus: CONSENSUS_POW, bits });
+    const headerHex = block._state && block._state.headerHex;
+    const bits = block.bits;
+    const compact = Block.targetFromBits(bits);
+    if (headerHex || compact != null) {
+      const check = block.validate({
+        consensus: CONSENSUS_POW,
+        bits: bits,
+        headerHex: headerHex || undefined
+      });
       if (!check.ok) throw new Error(check.reason || 'invalid block');
+      const workBits = headerHex ? Block.parseHeader(headerHex).bits : bits;
+      this._chainwork = (this._chainwork || 0n) + Block.blockProof(workBits);
     }
 
     if (this.blocks.length <= 0) {
@@ -1099,12 +1168,17 @@ class Chain extends Actor {
 
     const bits = this.settings.bits;
     if (bits != null && Number(bits) > 0) {
+      const compact = Block.targetFromBits(bits) != null ? (Number(bits) >>> 0) : 0x207fffff;
       let nonce = 0;
-      let block = new Block({ ...proposal, nonce, bits });
-      while (!Block.meetsProofOfWork(block.id, bits) && nonce < 1e6) {
+      let block = new Block({ ...proposal, nonce, bits: compact });
+      let hex = block.bitcoinHeaderHex();
+      while (!Block.headerMeetsTarget(hex) && nonce < 1e6) {
         nonce += 1;
-        block = new Block({ ...proposal, nonce, bits });
+        block = new Block({ ...proposal, nonce, bits: compact });
+        hex = block.bitcoinHeaderHex();
       }
+      if (!Block.headerMeetsTarget(hex)) throw new Error('proof of work not met');
+      block._state.headerHex = hex;
       await this.append(block);
       return block;
     }

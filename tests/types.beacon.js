@@ -1304,3 +1304,59 @@ describe('beaconNetworkGuard', function () {
     assert.ok(cleared.length >= 1);
   });
 });
+
+describe('Fabric Registry', function () {
+  it('applies a namespace locally when no signers are configured', function () {
+    const beacon = new Beacon({ regtest: false, mineOnStart: false, interval: 0, federationValidators: [] });
+    const result = beacon.acceptNamespace({
+      id: 'bitcoin',
+      digest: 'ab'.repeat(32),
+      interfaces: ['chain'],
+      height: 0
+    });
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.applied, true);
+    assert.strictEqual(beacon.registry().namespaces.bitcoin.digest, 'ab'.repeat(32));
+    assert.deepStrictEqual(beacon.registry().namespaces.bitcoin.interfaces, ['chain']);
+    const rule = beacon.acceptRule({ id: 'subsidy', digest: 'cd'.repeat(32), height: 0 });
+    assert.strictEqual(rule.applied, true);
+    assert.strictEqual(beacon.registry().namespaces.subsidy.digest, 'cd'.repeat(32));
+    assert.ok(beacon.registry().namespaces.subsidy.interfaces.includes(Beacon.PROTOCOL_RULE_INTERFACE));
+    assert.strictEqual(beacon.registry().namespaces.bitcoin.interfaces.includes(Beacon.PROTOCOL_RULE_INTERFACE), false);
+  });
+
+  it('keeps a namespace out until both signers agree', function () {
+    const Chain = require('../types/chain');
+    const k1 = new Key({ private: '71'.repeat(32) });
+    const k2 = new Key({ private: '72'.repeat(32) });
+    const beacon = new Beacon({
+      regtest: false,
+      mineOnStart: false,
+      interval: 0,
+      federationValidators: [k1.pubkey, k2.pubkey],
+      federationThreshold: 2
+    });
+    beacon.key = k1;
+    const empty = Chain.sidechain.stateDigest(beacon._registryState);
+    const proposed = beacon.acceptNamespace({
+      id: 'bitcoin',
+      digest: 'cd'.repeat(32),
+      interfaces: ['chain'],
+      height: 0
+    });
+    assert.strictEqual(proposed.applied, false);
+    assert.strictEqual(beacon.registry().namespaces.bitcoin, undefined);
+    const one = beacon.signRegistry(proposed.id);
+    assert.strictEqual(one.ok, true);
+    assert.strictEqual(one.applied, false);
+    assert.strictEqual(beacon.registry().namespaces.bitcoin, undefined);
+    const proposal = beacon._registryProposals.get(proposed.id);
+    const sig2 = k2.signSchnorr(Buffer.from(proposal.signing, 'utf8'), Beacon.FEDERATION_WITNESS_TAG);
+    const two = beacon.submitRegistrySignature(proposed.id, k2.pubkey, Buffer.from(sig2).toString('hex'));
+    assert.strictEqual(two.applied, true);
+    assert.strictEqual(beacon.registry().namespaces.bitcoin.digest, 'cd'.repeat(32));
+    const epoch = beacon._mergeSidechainIntoEpoch({ clock: 1, height: 1, blockHash: 'aa'.repeat(32) });
+    assert.strictEqual(epoch.contracts.kind, 'FabricRegistry');
+    assert.notStrictEqual(epoch.contracts.stateDigest, empty);
+  });
+});

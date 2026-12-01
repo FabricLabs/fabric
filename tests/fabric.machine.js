@@ -721,6 +721,23 @@ describe('Fabric VM', function () {
     const vernotif = Script.execute('OP_0 OP_IF OP_VERNOTIF OP_ENDIF OP_1', { kind: 'tapscript' });
     assert.strictEqual(vernotif.ok, false);
     assert.match(vernotif.error, /bad opcode/);
+    const oversized = Buffer.alloc(521, 0x11);
+    const deadPush = Buffer.concat([
+      Buffer.from([0x00, 0x63, 0x4d, 0x09, 0x02]),
+      oversized,
+      Buffer.from([0x68, 0x51])
+    ]);
+    const tooBig = Script.execute(deadPush, { kind: 'script' });
+    assert.strictEqual(tooBig.ok, false);
+    assert.match(tooBig.error, /520/);
+    const tooBigTap = Script.execute(deadPush, { kind: 'tapscript' });
+    assert.strictEqual(tooBigTap.ok, false);
+    assert.match(tooBigTap.error, /520/);
+    const nonMinimal = Script.execute(Buffer.from([0x4c, 0x01, 0x01]), { kind: 'tapscript' });
+    assert.strictEqual(nonMinimal.ok, false);
+    assert.match(nonMinimal.error, /non-minimal push/);
+    const legacyNonMinimal = Script.execute(Buffer.from([0x4c, 0x01, 0x01]), { kind: 'script' });
+    assert.strictEqual(legacyNonMinimal.accepts, true, legacyNonMinimal.error);
   });
 
   it('runs tapscript with Schnorr, CHECKSIGADD, OP_SUCCESS, and a clean stack', function () {

@@ -301,5 +301,71 @@ describe('@fabric/core/types/chain', function () {
       assert.strictEqual(channel.chain.toBitcoin().length, 1);
       assert.notStrictEqual(channel.chain, contract.chain);
     });
+
+    it('designates bitcoin work on every pow chain', function () {
+      const pow = new Chain({ consensus: 'pow', network: 'mainnet' });
+      const federation = Chain.create({ consensus: 'federation' });
+      const gossip = Chain.create({ consensus: 'gossip' });
+      assert.strictEqual(pow.work, 'bitcoin');
+      assert.strictEqual(pow.toJSON().work, 'bitcoin');
+      assert.strictEqual(federation.work, null);
+      assert.strictEqual(gossip.work, null);
+      assert.strictEqual(federation.toJSON().work, null);
+      assert.throws(() => new Chain({ work: 'sha1' }), /bitcoin work function/);
+      assert.strictEqual(Chain.compareWork(pow, federation), 0);
+    });
+
+    it('checks bitcoin header work and adds chainwork', async function () {
+      assert.strictEqual(Block.targetFromBits(0x1d00ffff), 0xffffn << 208n);
+      const header = Buffer.alloc(80);
+      header.writeInt32LE(1, 0);
+      Buffer.from('4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b', 'hex').reverse().copy(header, 36);
+      header.writeUInt32LE(1231006505, 68);
+      header.writeUInt32LE(0x1d00ffff, 72);
+      header.writeUInt32LE(2083236893, 76);
+      const hex = header.toString('hex');
+      const parsed = Block.parseHeader(hex);
+      assert.strictEqual(parsed.blockHash, '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f');
+      assert.strictEqual(Block.headerMeetsTarget(hex), true);
+      const bad = Buffer.from(header);
+      bad.writeUInt32LE(0, 76);
+      assert.strictEqual(Block.headerMeetsTarget(bad.toString('hex')), false);
+
+      const chain = new Chain({ network: 'mainnet' });
+      const block = new Block({
+        id: parsed.blockHash,
+        parent: null,
+        height: 0,
+        merkleRoot: parsed.merkleRootHex,
+        bits: parsed.bits,
+        nonce: parsed.nonce,
+        timestamp: parsed.time,
+        version: parsed.version,
+        headerHex: hex,
+        data: {}
+      });
+      await chain.append(block);
+      const proof = Block.blockProof(0x1d00ffff);
+      assert.strictEqual(chain.chainwork, proof.toString(10));
+      assert.strictEqual(chain.toJSON().chainwork, proof.toString(10));
+      assert.strictEqual(Chain.compareWork(chain, new Chain()), 1);
+      assert.strictEqual(chain.subsidyAt(0), 5000000000n);
+
+      const rejected = new Block({
+        id: '11'.repeat(32),
+        headerHex: bad.toString('hex'),
+        bits: 0x1d00ffff,
+        data: {}
+      });
+      await assert.rejects(() => chain.append(rejected), /proof of work not met/);
+      assert.strictEqual(chain.chainwork, proof.toString(10));
+    });
+
+    it('mines a compact target with the bitcoin header check', async function () {
+      const chain = new Chain({ bits: 0x207fffff });
+      const block = await chain.generateBlock();
+      assert.strictEqual(Block.headerMeetsTarget(block._state.headerHex), true);
+      assert.ok(BigInt(chain.chainwork) > 0n);
+    });
   });
 });

@@ -141,6 +141,26 @@ function _bitcoinTime (value) {
 }
 
 /**
+ * 80-byte Bitcoin header. `parent` and `merkleRoot` are display-order hex.
+ * A missing parent is the genesis previous hash (32 zero bytes).
+ * @param {object} fields
+ * @returns {string} header hex
+ */
+function bitcoinHeaderHex (fields) {
+  const src = fields || {};
+  const header = Buffer.alloc(80);
+  const version = src.version != null ? Number(src.version) : 2;
+  header.writeInt32LE(version | 0, 0);
+  _bitcoinHash32(src.parent || src.prevHash).copy(header, 4);
+  _bitcoinHash32(src.merkleRoot || src.merkleRootHex).copy(header, 36);
+  const time = src.timestamp != null ? src.timestamp : src.time;
+  header.writeUInt32LE(_bitcoinTime(time) >>> 0, 68);
+  header.writeUInt32LE(Number(src.bits) >>> 0, 72);
+  header.writeUInt32LE(Number(src.nonce) >>> 0, 76);
+  return header.toString('hex');
+}
+
+/**
  * Compact target bits. Fabric's small playnet `bits` (leading zero nibbles)
  * is not a Bitcoin compact target, so those headers use the regtest pow limit.
  * @param {number|null} bits
@@ -277,6 +297,9 @@ class Block extends Actor {
       }
     }
 
+    if (src.headerHex) this._state.headerHex = String(src.headerHex).toLowerCase();
+    if (src.version != null) this._state.version = Number(src.version);
+
     Object.defineProperty(this, '_events', { enumerable: false });
     Object.defineProperty(this, '_eventCount', { enumerable: false });
     Object.defineProperty(this, 'observer', { enumerable: false });
@@ -375,6 +398,26 @@ class Block extends Actor {
 
   get timestamp () {
     return this._state.timestamp != null ? this._state.timestamp : null;
+  }
+
+  /**
+   * 80-byte Bitcoin header for this block. An explicit `headerHex` is kept.
+   * Otherwise the header is built from version, parent, merkle root, time,
+   * compact bits, and nonce.
+   * @returns {string}
+   */
+  bitcoinHeaderHex () {
+    if (this._state.headerHex && /^[0-9a-f]{160}$/.test(this._state.headerHex)) {
+      return this._state.headerHex;
+    }
+    return bitcoinHeaderHex({
+      version: this._state.version != null ? this._state.version : 2,
+      parent: this.parent,
+      merkleRoot: this.merkleRoot,
+      timestamp: this.timestamp,
+      bits: this.bits,
+      nonce: this.nonce
+    });
   }
 
   get tree () {
@@ -660,7 +703,9 @@ class Block extends Actor {
 
     if (consensus === CONSENSUS_POW) {
       const bits = opts.bits !== undefined ? opts.bits : this.bits;
-      if (!meetsProofOfWork(this.id, bits)) {
+      let headerHex = opts.headerHex || this._state.headerHex || null;
+      if (!headerHex && Block.targetFromBits(bits) != null) headerHex = this.bitcoinHeaderHex();
+      if (headerHex && !Block.headerMeetsTarget(headerHex)) {
         return { ok: false, reason: 'proof of work not met' };
       }
       return { ok: true };
@@ -723,7 +768,23 @@ Block.CONSENSUS_GOSSIP = CONSENSUS_GOSSIP;
 Block.signingStringForBlock = signingStringForBlock;
 Block.blockDigest = blockDigest;
 Block.meetsProofOfWork = meetsProofOfWork;
+Block.bitcoinHeaderHex = bitcoinHeaderHex;
 Block.isStructuredBlockInput = isStructuredBlockInput;
+
+/**
+ * Bitcoin block proof: `(~target / (target + 1)) + 1` over 256 bits.
+ * A bits value that is not a compact target is zero work.
+ * @param {number} bits
+ * @returns {bigint}
+ */
+function blockProof (bits) {
+  const target = Block.targetFromBits(bits);
+  if (target == null) return 0n;
+  const mask = (1n << 256n) - 1n;
+  const notTarget = mask ^ target;
+  return (notTarget / (target + 1n)) + 1n;
+}
+Block.blockProof = blockProof;
 
 module.exports = Block;
 

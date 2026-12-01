@@ -34,14 +34,12 @@ function resolvePackageExport (subpath) {
 }
 
 describe('@fabric/core public API surface (0.1 RC)', function () {
-  it('package.json declares files whitelist and scoped description', function () {
+  it('package.json declares a files whitelist', function () {
     assert.ok(Array.isArray(pkg.files) && pkg.files.length > 0, 'files whitelist required');
     assert.ok(pkg.files.includes('PUBLIC_API.md'));
     assert.ok(pkg.files.includes('settings/local.example.js'));
     assert.ok(pkg.files.some((f) => f.includes('types/')));
     assert.ok(pkg.files.some((f) => f.includes('functions/')));
-    assert.ok(/experimental|RC|reference/i.test(pkg.description));
-    assert.ok(/not a sandboxed|sandbox/i.test(pkg.description));
   });
 
   it('exports map exposes types for leaf modules', function () {

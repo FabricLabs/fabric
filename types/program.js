@@ -408,7 +408,11 @@ function buildExecutionRunOutput (opts = {}) {
   let fabricProgramRunCommitmentHex = null;
   let fabricProgramRun = null;
   if (programHash) {
-    if (opts.program && typeof opts.program.runCommitmentHex === 'function' && r.ok) {
+    const named = opts.result && opts.result.runCommitmentHex;
+    if (named && /^[0-9a-f]{64}$/i.test(String(named))) {
+      // Machine already named the run by its transaction id.
+      fabricProgramRunCommitmentHex = String(named).trim().toLowerCase();
+    } else if (opts.program && typeof opts.program.runCommitmentHex === 'function' && r.ok) {
       const tip = opts.result && opts.result.tip != null
         ? opts.result.tip
         : (r.stack.length ? r.stack[r.stack.length - 1] : null);
@@ -416,9 +420,6 @@ function buildExecutionRunOutput (opts = {}) {
         tip,
         stack: r.trace.length ? r.trace : r.stack
       })).toLowerCase();
-    } else if (opts.result && opts.result.runCommitmentHex &&
-        /^[0-9a-f]{64}$/i.test(String(opts.result.runCommitmentHex))) {
-      fabricProgramRunCommitmentHex = String(opts.result.runCommitmentHex).trim().toLowerCase();
     } else {
       fabricProgramRunCommitmentHex = computeFabricProgramRunFromExecution({
         programHash,
@@ -701,18 +702,17 @@ class Program extends Circuit {
     if (!/^[0-9a-f]{64}$/.test(programHash)) {
       return { ok: false, error: 'program.programHash unavailable' };
     }
-    const expected = String(program.runCommitmentHex({
-      tip: run.tip,
-      // Machine commits to the trace delta, not the full stack.
-      stack: run.trace || run.stack || []
-    })).toLowerCase();
+    // The name of a run is the txid Transaction.fromRun assigns. Recompute it
+    // from the same fields Machine committed, including a pre-seeded stack.
+    const Transaction = require('./transaction');
+    const expected = String(Transaction.fromRun(run).txid).toLowerCase();
     const got = run.runCommitmentHex != null
       ? String(run.runCommitmentHex).trim().toLowerCase()
       : null;
-    if (got && got !== expected) {
+    if (!got || got !== expected) {
       return {
         ok: false,
-        error: 'Machine runCommitmentHex does not match Program.runCommitmentHex({ tip, stack })'
+        error: 'Machine runCommitmentHex does not match the run transaction id'
       };
     }
     return {

@@ -216,9 +216,23 @@ function parseBytes (script) {
 }
 
 /**
- * @param {Array} witness
- * @returns {Array<Buffer>}
+ * BIP342 minimal push. A one-byte 1..16 is OP_1..OP_16, 0x81 is OP_1NEGATE,
+ * and a push uses the shortest opcode that can carry it.
+ * @param {number} op
+ * @param {Buffer} data
+ * @returns {boolean}
  */
+function minimalPush (op, data) {
+  const len = data.length;
+  if (len === 0) return false;
+  if (len === 1 && data[0] >= 1 && data[0] <= 16) return false;
+  if (len === 1 && data[0] === 0x81) return false;
+  if (len <= 75) return op === len;
+  if (len <= 255) return op === OPS.OP_PUSHDATA1;
+  if (len <= 65535) return op === OPS.OP_PUSHDATA2;
+  return true;
+}
+
 function witnessStack (witness) {
   const list = Array.isArray(witness) ? witness : [];
   return list.map((item) => {
@@ -334,7 +348,12 @@ function runScript (source, opts) {
       pc += 1;
 
       if ((op > 0 && op <= 75) || op === OPS.OP_PUSHDATA1 || op === OPS.OP_PUSHDATA2 || op === OPS.OP_PUSHDATA4) {
-        if (live) push(step.data);
+        // Bitcoin checks element size before fExec, so an untaken branch still
+        // rejects a 521-byte push. Tapscript minimal-push is consensus too.
+        const data = step.data ? Buffer.from(step.data) : Buffer.alloc(0);
+        if (data.length > MAX_ELEMENT) throw new Error('push exceeds 520 bytes');
+        if (kind === 'tapscript' && !minimalPush(op, data)) throw new Error('non-minimal push');
+        if (live) push(data);
         trace.push(snapshot(name));
         continue;
       }
