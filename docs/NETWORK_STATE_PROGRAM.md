@@ -247,6 +247,7 @@ Lightning ops) stay off the reduce path unless the Program maps them into
 
 ## 4. Simulator coverage
 
-`tests/simulator` exercises protocol flow with composable use-case packs
-(session/peering, chat, contracts, documents/inventory, state tips, Bitcoin tip
-gossip, chaos). See `tests/simulator/README.md` and scenario `protocol-flow`.
+A local simulator under `tests/simulator` (not part of this tree) exercises
+protocol flow with composable use-case packs (session/peering, chat, contracts,
+documents/inventory, state tips, Bitcoin tip gossip, chaos). See that tree's
+README and scenario `protocol-flow`.
