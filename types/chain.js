@@ -782,7 +782,8 @@ class Chain extends Actor {
       const check = block.validate({
         consensus: CONSENSUS_POW,
         bits: bits,
-        headerHex: headerHex || undefined
+        headerHex: headerHex || undefined,
+        chainBits: this.settings.bits
       });
       if (!check.ok) throw new Error(check.reason || 'invalid block');
       const workBits = headerHex ? Block.parseHeader(headerHex).bits : bits;
@@ -1178,7 +1179,12 @@ class Chain extends Actor {
         hex = block.bitcoinHeaderHex();
       }
       if (!Block.headerMeetsTarget(hex)) throw new Error('proof of work not met');
+      const mined = Block.parseHeader(hex);
       block._state.headerHex = hex;
+      block._state.merkleRoot = mined.merkleRootHex;
+      block._state.version = mined.version;
+      block._state.timestamp = mined.time;
+      block._ledgerId = mined.blockHash;
       await this.append(block);
       return block;
     }

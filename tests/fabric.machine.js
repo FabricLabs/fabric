@@ -738,6 +738,16 @@ describe('Fabric VM', function () {
     assert.match(nonMinimal.error, /non-minimal push/);
     const legacyNonMinimal = Script.execute(Buffer.from([0x4c, 0x01, 0x01]), { kind: 'script' });
     assert.strictEqual(legacyNonMinimal.accepts, true, legacyNonMinimal.error);
+    const fat = Buffer.alloc(521, 0xab).toString('hex');
+    const dropped = Script.execute('OP_DROP OP_1', { kind: 'script', witness: [fat] });
+    assert.strictEqual(dropped.ok, false);
+    assert.match(dropped.error, /520/);
+    const droppedTap = Script.execute('OP_DROP OP_1', { kind: 'tapscript', witness: [fat] });
+    assert.strictEqual(droppedTap.ok, false);
+    assert.match(droppedTap.error, /520/);
+    const resumed = Script.execute('OP_1', { kind: 'script', state: { stack: [fat], altstack: [] } });
+    assert.strictEqual(resumed.ok, false);
+    assert.match(resumed.error, /520/);
   });
 
   it('runs tapscript with Schnorr, CHECKSIGADD, OP_SUCCESS, and a clean stack', function () {

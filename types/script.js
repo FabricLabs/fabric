@@ -233,6 +233,16 @@ function minimalPush (op, data) {
   return true;
 }
 
+/**
+ * Bitcoin rejects a witness or resumed stack item over 520 bytes before any opcode runs.
+ * @param {Array<Buffer>} items
+ */
+function assertElementSizes (items) {
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].length > MAX_ELEMENT) throw new Error('push exceeds 520 bytes');
+  }
+}
+
 function witnessStack (witness) {
   const list = Array.isArray(witness) ? witness : [];
   return list.map((item) => {
@@ -296,8 +306,16 @@ function runScript (source, opts) {
     return failResult(script, err.message || 'script parse failed', kind);
   }
   const state = opts.state && typeof opts.state === 'object' ? opts.state : {};
-  const stack = state.stack ? bufStack(state.stack) : witnessStack(opts.witness);
-  const alt = state.altstack ? bufStack(state.altstack) : [];
+  let stack;
+  let alt;
+  try {
+    stack = state.stack ? bufStack(state.stack) : witnessStack(opts.witness);
+    alt = state.altstack ? bufStack(state.altstack) : [];
+    assertElementSizes(stack);
+    assertElementSizes(alt);
+  } catch (err) {
+    return failResult(script, err.message || 'push exceeds 520 bytes', kind);
+  }
   const frames = Array.isArray(state.frames) ? state.frames.slice() : [];
   let pc = state.pc != null ? Number(state.pc) : 0;
   let counted = state.counted != null ? Number(state.counted) : 0;

@@ -401,23 +401,79 @@ class Block extends Actor {
   }
 
   /**
-   * 80-byte Bitcoin header for this block. An explicit `headerHex` is kept.
-   * Otherwise the header is built from version, parent, merkle root, time,
-   * compact bits, and nonce.
+   * The header this block's own fields serialize to. A stored `headerHex` is
+   * not returned here; proof-of-work checks it against this encoding.
    * @returns {string}
    */
   bitcoinHeaderHex () {
-    if (this._state.headerHex && /^[0-9a-f]{160}$/.test(this._state.headerHex)) {
-      return this._state.headerHex;
-    }
     return bitcoinHeaderHex({
       version: this._state.version != null ? this._state.version : 2,
       parent: this.parent,
-      merkleRoot: this.merkleRoot,
+      merkleRoot: this._powMerkleRoot(),
       timestamp: this.timestamp,
       bits: this.bits,
       nonce: this.nonce
     });
+  }
+
+  /**
+   * Merkle root a Bitcoin header for this block must carry.
+   * Transaction ids win when the block has any.
+   * @returns {string}
+   * @private
+   */
+  _powMerkleRoot () {
+    const txids = Object.keys(this.transactions || {});
+    if (txids.length && typeof Block.merkleRootFromTxids === 'function') {
+      return Block.merkleRootFromTxids(txids);
+    }
+    if (this._state.merkleRoot != null) return String(this._state.merkleRoot).toLowerCase();
+    const computed = this.merkleRoot;
+    return computed != null ? String(computed).toLowerCase() : '';
+  }
+
+  /**
+   * Bitcoin work counts only when the header is this block: its hash is the
+   * block id, its previous hash is the parent, and its merkle root is this
+   * block's transactions. A stored header that disagrees with those fields
+   * is not work for this payload.
+   * @param {string} headerHex
+   * @param {number|null} [chainBits] compact target the chain requires
+   * @returns {{ok: boolean, reason: (string|undefined)}}
+   * @private
+   */
+  _boundProofOfWork (headerHex, chainBits) {
+    const data = this._state.data;
+    if (data && typeof data === 'object' && !Array.isArray(data) && Object.keys(data).length) {
+      return { ok: false, reason: 'header does not commit to this block' };
+    }
+    let parsed;
+    try {
+      parsed = Block.parseHeader(headerHex);
+    } catch (err) {
+      return { ok: false, reason: err && err.message ? err.message : 'invalid header' };
+    }
+    if (!Block.headerMeetsTarget(headerHex)) {
+      return { ok: false, reason: 'proof of work not met' };
+    }
+    if (String(headerHex).toLowerCase() !== this.bitcoinHeaderHex()) {
+      return { ok: false, reason: 'header does not commit to this block' };
+    }
+    if (parsed.blockHash !== String(this.id).toLowerCase()) {
+      return { ok: false, reason: 'header does not commit to this block' };
+    }
+    const parent = this.parent ? String(this.parent).toLowerCase() : '00'.repeat(32);
+    if (parsed.prevBlockHash !== parent) {
+      return { ok: false, reason: 'header does not commit to this block' };
+    }
+    if (chainBits != null && Block.targetFromBits(chainBits) != null) {
+      const limit = Block.targetFromBits(chainBits);
+      const claimed = Block.targetFromBits(parsed.bits);
+      if (claimed == null || claimed > limit) {
+        return { ok: false, reason: 'proof of work not met' };
+      }
+    }
+    return { ok: true };
   }
 
   get tree () {
@@ -705,9 +761,7 @@ class Block extends Actor {
       const bits = opts.bits !== undefined ? opts.bits : this.bits;
       let headerHex = opts.headerHex || this._state.headerHex || null;
       if (!headerHex && Block.targetFromBits(bits) != null) headerHex = this.bitcoinHeaderHex();
-      if (headerHex && !Block.headerMeetsTarget(headerHex)) {
-        return { ok: false, reason: 'proof of work not met' };
-      }
+      if (headerHex) return this._boundProofOfWork(headerHex, opts.chainBits);
       return { ok: true };
     }
 

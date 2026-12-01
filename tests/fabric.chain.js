@@ -358,6 +358,32 @@ describe('@fabric/core/types/chain', function () {
         data: {}
       });
       await assert.rejects(() => chain.append(rejected), /proof of work not met/);
+      const pasted = new Block({
+        id: '22'.repeat(32),
+        parent: null,
+        height: 1,
+        merkleRoot: parsed.merkleRootHex,
+        bits: parsed.bits,
+        nonce: parsed.nonce,
+        timestamp: parsed.time,
+        version: parsed.version,
+        headerHex: hex,
+        data: { note: 'not the genesis payload' }
+      });
+      await assert.rejects(() => chain.append(pasted), /does not commit to this block/);
+      const easy = new Chain({ bits: 0x1d00ffff });
+      const loose = new Block({
+        id: parsed.blockHash,
+        parent: null,
+        merkleRoot: parsed.merkleRootHex,
+        bits: 0x207fffff,
+        nonce: parsed.nonce,
+        timestamp: parsed.time,
+        version: parsed.version,
+        headerHex: hex,
+        data: {}
+      });
+      await assert.rejects(() => easy.append(loose), /proof of work not met|does not commit/);
       assert.strictEqual(chain.chainwork, proof.toString(10));
     });
 
