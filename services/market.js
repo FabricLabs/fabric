@@ -42,7 +42,7 @@ const DocumentBook = require('../types/documentBook');
 const Htlc = require('../types/htlc');
 const { networkForFabricName } = require('../types/policy');
 const { isTestNetwork, normalizeNetworkName } = require('../types/channel');
-const { contentHashHexFromObject } = require('../functions/documentPaymentHash');
+const { contentHashHexFromObject } = require('../types/document').resolveContentHash;
 
 /** @private */
 const HEX64 = /^[0-9a-f]{64}$/i;

@@ -9,7 +9,7 @@ const {
   beaconContractId,
   beaconRedeploySteps,
   normalizeValidatorPubkeys
-} = require('../functions/beaconContractDefinition');
+} = require('../types/beacon');
 const { normalizeGenesis, resolveSpend } = require('../types/contract');
 const { buildFederationVaultFromPolicy, DEFAULT_CSV_BLOCKS } = require('../types/policy');
 

@@ -203,7 +203,8 @@ Reassembly rules (the first frame never dictates the shape): every per-blob fram
 Presentation: `Document#compile([env, ui])` still emits the Jade fragment `extends <env> / block body / <ui>(state="<id>") {{state}}`; `@fabric/http` `components/document.js` (`fabric-document`) renders the hash-only record plus ranked offers, and only shows manifest / content client-side after the keys are held.
 
 ## Simulator
-Action packs live under `tests/simulator/scenarios/packs/` (e.g. `document-market`).
+The simulator is a local tree, `tests/simulator`, and is not part of this
+repository. Its action packs include `document-market`.
 - `document-swarm` — multi-seller blob plan + reassembly + sybil resistance
 - `document-relay-private` — multi-hop fee skim + unlinkability flag
 

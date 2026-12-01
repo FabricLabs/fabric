@@ -3,7 +3,7 @@
 /**
  * @fileoverview Delegation: one Fabric key holder asks another to sign.
  *
- * Participants (Passport, a Hub, GoonCitizen, any Fabric key) never share
+ * Participants never share
  * keys or storage. Everything between them is a signed Fabric Message frame,
  * carried as a `fabric:` string through a rendezvous or a mailbox:
  *
@@ -34,7 +34,7 @@
  * works without a participant.
  *
  * A `Delegation` instance is one participant's side: each participant
- * (Passport, a Hub, GoonCitizen) builds its own `Delegation` with its own
+ * builds its own `Delegation` with its own
  * key and its own store; nothing is shared between them. It keeps
  * every delegation frame it sends or receives (replayable as a
  * `FabricMessageCollection`), its pairings, the grants it made and received,
@@ -59,7 +59,7 @@ const Actor = require('./actor');
 const Message = require('./message');
 const { encodeFabricUri, decodeFabricUri } = require('./message');
 const { normalizeAccountNetwork, cosignerProof, verifyCosignerProof } = require('./key').Accounts;
-const { normalizeOrigin, readChallenge, signAssertion, verifyAssertion, PASSPORT_DISCLOSURES } = require('../functions/passport');
+const { normalizeOrigin, readChallenge, signAssertion, verifyAssertion, PASSPORT_DISCLOSURES } = require('./passport');
 const {
   DELEGATION_LINK_MAX_TTL_MS,
   DELEGATION_REQUEST_MAX_TTL_MS

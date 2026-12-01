@@ -13,7 +13,7 @@ const Key = require('../../types/key');
 const Message = require('../../types/message');
 const {
   CONTRACT_BODY_TYPES
-} = require('../../functions/applicationNamespaces');
+} = require('../../types/contract').namespaces;
 const { pubkeyXOnly } = require('../../types/key');
 const {
   finalizeSpendPsbt
@@ -21,7 +21,7 @@ const {
 const {
   createCollection,
   ingest
-} = require('../../functions/fabricMessageCollection');
+} = require('../../types/block').messages;
 
 bitcoin.initEccLib(ecc);
 

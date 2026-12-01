@@ -7,7 +7,7 @@ experiments and demos.
 **Bitcoin-settled document market helpers**, and **local** `Program` / `Machine`
 execution. Distributed Beacon / federation orchestration is Hub-composed and
 **experimental**. This package is **not** a sandboxed remote contract VM —
-untrusted `fabric-execution` programs run on a Worker thread (`Machine.runIsolated`
+untrusted `fabric` programs (`fabricForm` `execution`) run on a Worker thread (`Machine.runIsolated`
 in `types/machine.js`: `worker_threads` on Node, a browser `Worker` otherwise)
 with no parent environment and no host `define()` functions. A synchronous
 verifier blocks on Node and fails closed in the browser; `Machine.runProgram`
@@ -29,32 +29,33 @@ decisions), not Yao GC/OT. New blinded-execution publishes set
 | Wire message | `@fabric/core/types/message` | JS protocol oracle |
 | P2P node | `@fabric/core/types/peer` | TCP/NOISE; `Peer.Swarm` |
 | Opcodes / constants | `@fabric/core/constants` | Shared with Hub |
-| Document exchange | `@fabric/core/functions/cliDocumentExchange` | Headless + CLI packs |
+| Document exchange | `@fabric/core/types/documentBook` | `DocumentBook.exchange` (`CliDocumentExchange`) |
 | HTLC | `@fabric/core/types/htlc` | P2TR claim / refund HTLC (`Htlc`) |
 | Spend policy | `@fabric/core/types/policy` | Contract failover ladder → P2TR, leaves, PSBTs (`Policy`) |
 | Sealed delivery | `@fabric/core/types/document` | AES-GCM + content key (convergent by default, or random) |
 | Sealed document | `@fabric/core/types/document` | Per-chunk sealed Tree (`Document.seal`, `fromRecord`) |
-| Publish envelope | `@fabric/core/functions/publishedDocumentEnvelope` | DocumentPublish binding |
-| Payment hash | `@fabric/core/functions/documentPaymentHash` | `contentHashHex` |
+| Publish envelope | `@fabric/core/types/document` | `Document.publishEnvelope` |
+| Payment hash | `@fabric/core/types/document` | `Document.resolveContentHash` |
 | Onion forward | `@fabric/core/functions/fabricOnion` | `P2P_FORWARD` wrap / decode; `Peer#sendOnion` |
-| Gossip catalog | `@fabric/core/functions/gossipNetwork` | Public flood vs directed/session; `gossipRelayPeerSettings` |
+| Gossip catalog | `@fabric/core/types/network` | Public flood vs directed/session; `gossipRelayPeerSettings` |
 | AMP parent | `@fabric/core/types/message` | `Message.ZERO_PARENT`, `normalizeParent`, `setMessageParent`, … for header `parent` (previous `Message.id` or genesis zeros) |
-| Programs | `@fabric/core/types/program` | Multi-language artifact |
-| Local VM | `@fabric/core/types/machine` | Opcode runner (host-defined ops) |
-| Sidechain document | `@fabric/core/functions/sidechainState` | Patches, digests, journal |
-| Program manifest | `@fabric/core/functions/fabricProgramManifest` | Manifest v1 parse |
-| Passport sign-in | `@fabric/core/functions/passport` | `PASSPORT_CHALLENGE` / `PASSPORT_ASSERTION` frames ([docs/PASSPORT.md](docs/PASSPORT.md)) |
+| Programs | `@fabric/core/types/program` | Multi-language artifact; `Program.parseProgramManifestV1` |
+| Local VM | `@fabric/core/types/machine` | `Machine.run` verifies `script`, Tapscript, Simplicity, and `fabric`. `Machine.runner` runs the `fabric` execution form |
+| Script / Tapscript | `@fabric/core/types/script` | On-chain stack machine. `Script.execute` / `Script.debug`; `kind` is `script` or `tapscript` |
+| Simplicity | `@fabric/core/types/simplicity` | Nine combinators and the Bit Machine. Not Liquid consensus and not a hardened sandbox |
+| Federation | `@fabric/core/types/federation` | Multi-party signing and execution. A sequencer such as `RoundRobin` is opt-in |
+| Channel | `@fabric/core/types/channel` | Private L2 state for a Contract. Off-chain data stays in the channel |
+| Sidechain document | `@fabric/core/types/chain` | `Chain.sidechain` patches, digests, journal |
+| Passport sign-in | `@fabric/core/types/passport` | `PASSPORT_CHALLENGE` / `PASSPORT_ASSERTION` frames ([docs/PASSPORT.md](docs/PASSPORT.md)) |
 | Delegation | `@fabric/core/types/delegation` | Pairing (commit-then-reveal code), grants, revokes, requests and results as `DELEGATION_*` frames; `Delegation` keeps one participant's state on its own key and store ([docs/DELEGATION.md](docs/DELEGATION.md)) |
 
-### Common supporting leaves (stable enough for Hub / HTTP)
-
+### Common supporting leaves
 `@fabric/core/types/actor`, `service`, `store`, `chain`, `block`, `collection`,
 `contract`, `filesystem`, `hash256`, `entity`, `token`, `worker`, `environment`,
-`beacon` — used heavily by Hub and `@fabric/http`. Still prefer explicit leaf
-requires; do not rely on `Fabric.*` statics in production.
+`beacon`. Prefer explicit leaf requires; do not rely on `Fabric.*` statics in production.
 
 Password-sealed JSON and in-memory lock sessions (CLI / setup wallets):
-`@fabric/core/functions/sealedBlob`, `@fabric/core/functions/identityLock`.
+`Key.seal` and `Key.lock` on `@fabric/core/types/key`.
 New seals use 600000 PBKDF2 iterations; `needsReseal` flags older envelopes
 (which still open) so callers seal them again on unlock.
 
@@ -99,8 +100,8 @@ peer.start();
 ## Document exchange
 
 Operator flows: [docs/L1_DOCUMENT_EXCHANGE.md](docs/L1_DOCUMENT_EXCHANGE.md).
-Programmatic surface: `CliDocumentExchange` from
-`@fabric/core/functions/cliDocumentExchange`.
+Programmatic surface: `CliDocumentExchange` on `DocumentBook.exchange` from
+`@fabric/core/types/documentBook`.
 
 `Document.seal` is **convergent** by default: the same bytes seal to the same
 chunks and root for every seller who uses no `convergenceSecret` (or the same
@@ -123,10 +124,15 @@ with `Peer#seedDocument`. These market surfaces are experimental.
 by design: `tests/`, `reports/`, coverage trees, `_book/`, local `stores/`, and
 operator `settings/local.js` (use `settings/local.example.js`).
 
-Modules moved from `functions/` into a Type (`types/<type>/<name>.js`) keep their
-`functions/<name>` path as a re-export of the same module, so existing imports
-resolve unchanged. `npm run check:downstream` resolves every
-`@fabric/core/...` import in the sibling Fabric repositories against this tree.
+Passport, directory libraries, script running, and compute jobs are the types
+`types/passport`, `types/directory` (`Directory.library`), `types/program`,
+and `types/machine`. Contract journals, proposals, and namespace sidechains are
+`Contract` (`types/contract`). Group-change signing is `Federation.governance`.
+Document payment hashes, publish envelopes, and the registry sidechain are
+`Document`. The headless exchange is `DocumentBook.exchange`. The sidechain
+document is `Chain.sidechain`. Beacon network binding is `Beacon.networkGuard`.
+Password seals are `Key.seal` and `Key.lock`. There is no `functions/` re-export
+for any of these.
 
 ## Wire and runtime limits (`constants.js`)
 
@@ -154,7 +160,6 @@ facade still exposes:
 | Alias | Prefer |
 |-------|--------|
 | `Fabric.Scribe` | `State` |
-| `Fabric.DistributedExecution` | `Machine` / `Program` / beacon + canonical-JSON helpers |
 | `Reader` (`types/reader.js`) | Peer / Message ingest (not on `Fabric.*`) |
 
 ## Out of scope for “stable API”

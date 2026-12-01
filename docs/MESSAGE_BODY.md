@@ -65,8 +65,7 @@ names** in a schema registered for that wire type.
 
 API: `types/message.js` body codec helpers (`Message.encodeBody` /
 `Message.decodeBody` / `Message.getBodySchema`), and `Message.fromFields` /
-`message.toFields()`. Compatibility re-export:
-`require('@fabric/core/functions/messageBodyCodec')` (same helpers).
+`message.toFields()`.
 
 ## JSON belongs in `@fabric/http`
 
@@ -348,7 +347,7 @@ in [MESSAGE_BODY.md](#legacy-json-objects--fields). In short:
   canonical object.
 - Core's own senders use fields: keepalive ping/pong (fresh nonce per ping),
   `Contract#deploy` / `Contract#commit`, `buildSignedSidechainPatchMessage`.
-- Tests: `tests/types.message.legacyBody.js`, the field-encoded fixture variant in
+- Tests: `tests/fabric.message.js`, the field-encoded fixture variant in
   `tests/fabric.hub.mesh.integration.js`, and the updated sidechain tests.
 
 Verified on 2026-10-24: `npm run ci` in core (2960 passing). GoonCitizen
@@ -431,7 +430,7 @@ terms) survive the round trip. Unlike the Phase 1 types, nothing is dropped.
 Receivers in core accept both encodings: the generic Peer path through
 `LEGACY_BODY_TYPES`, and the `DOCUMENT_PUBLISH` / `DOCUMENT_REQUEST` handlers
 through `tryParseLegacyBody`. Payment hashes and registration keys match
-across encodings (`tests/types.message.legacyBody.js`).
+across encodings (`tests/fabric.message.js`).
 
 **Senders switched in core.** Peer sends all seven with
 `Message.fromLegacyBody`: the session offer and open, inventory requests and
@@ -500,7 +499,7 @@ deprecation window was skipped.
 - There is no opt-out: the `acceptJsonBodies` setting is gone, so old JSON
   frames can't be replayed over the wire.
 - Stored frames still replay: `Message.tryParseLegacyBody`,
-  `fabricMessageCollection`, `contractMessageAccumulate` and the queue read
+  `Block.messages`, `contractMessageAccumulate` and the queue read
   JSON frames unchanged. The committed JSON fixture chain
   (`tests/fixtures/application-contract-chain.json`) is now the negative test:
   a Peer registers nothing from it, while the stored chain still folds to the

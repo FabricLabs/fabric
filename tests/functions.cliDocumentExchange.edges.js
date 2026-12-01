@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const { describe, it } = require('mocha');
 
-const { CliDocumentExchange } = require('../functions/cliDocumentExchange');
+const { CliDocumentExchange } = require('../types/documentBook').exchange;
 const {
   DocumentBook,
   createDocumentPurchaseSession

@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fabric: a contract, the messages, and the peers</title>
+  <style>
+    :root {
+      --bg: #10140f;
+      --bg-2: #171d16;
+      --ink: #e7e2d4;
+      --muted: #9aa392;
+      --line: #2c362b;
+      --l1: #e2b340;
+      --l2: #7dbea8;
+      --l3: #e08a62;
+      --paper: #222a21;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "Iowan Old Style", Palatino, "Palatino Linotype", Georgia, serif;
+      line-height: 1.5;
+    }
+    a { color: var(--l2); }
+    .layout { display: block; }
+    .stage-wrap {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      height: 52vh;
+      background: var(--bg);
+      border-bottom: 1px solid var(--line);
+    }
+    .beats { padding: 0 1.25rem 6rem; }
+    .beat {
+      min-height: 78vh;
+      max-width: 38rem;
+      margin: 0 auto;
+      padding: 2.2rem 0 3rem;
+    }
+    .kicker {
+      margin: 0 0 0.4rem;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 0.72rem;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .beat h2 {
+      margin: 0 0 0.8rem;
+      font-size: 1.7rem;
+      font-weight: 500;
+      letter-spacing: -0.02em;
+    }
+    .beat p { margin: 0 0 0.85rem; }
+    .beat .note { color: var(--muted); }
+    .stage {
+      height: 100%;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      padding: 0.75rem 1rem 0.7rem;
+    }
+    .chrome {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.75rem;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 0.72rem;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .chrome strong { color: var(--ink); font-weight: 500; }
+    .chapter { display: none; min-height: 0; height: 100%; }
+    .stage[data-chapter="map"] .chapter-map,
+    .stage[data-chapter="contract"] .chapter-contract,
+    .stage[data-chapter="message"] .chapter-message,
+    .stage[data-chapter="peer"] .chapter-peer { display: block; }
+    .map {
+      display: grid;
+      grid-template-rows: 1fr 1fr 1fr;
+      gap: 0.45rem;
+      height: 100%;
+    }
+    .map article {
+      border: 1px solid var(--line);
+      background: var(--bg-2);
+      padding: 0.55rem 0.7rem;
+    }
+    .map h3 {
+      margin: 0 0 0.25rem;
+      font-family: ui-monospace, Menlo, Consolas, monospace;
+      font-size: 0.68rem;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      font-weight: 500;
+    }
+    .map p { margin: 0; color: var(--muted); font-size: 0.9rem; }
+    .map .c h3 { color: var(--l3); }
+    .map .m h3 { color: var(--l2); }
+    .map .p h3 { color: var(--l1); }
+    .layers {
+      display: grid;
+      grid-template-rows: 1fr 1fr 1fr;
+      gap: 0.45rem;
+      height: 100%;
+      min-height: 0;
+      transition: grid-template-rows 0.55s ease;
+    }
+    .stage[data-layer="l1"] .layers { grid-template-rows: 0.42fr 0.42fr 1.7fr; }
+    .stage[data-layer="l2"] .layers { grid-template-rows: 0.42fr 1.7fr 0.62fr; }
+    .stage[data-layer="l3"] .layers { grid-template-rows: 1.7fr 0.5fr 0.5fr; }
+    .plate {
+      min-height: 0;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      background: var(--bg-2);
+      padding: 0.45rem 0.65rem;
+      opacity: 0.45;
+      transition: opacity 0.45s ease, border-color 0.45s ease;
+    }
+    .stage[data-layer="overview"] .plate { opacity: 1; }
+    .stage[data-layer="l1"] .plate.l1,
+    .stage[data-layer="l2"] .plate.l2,
+    .stage[data-layer="l3"] .plate.l3 { opacity: 1; }
+    .plate.l1 { border-color: color-mix(in srgb, var(--l1) 55%, var(--line)); }
+    .plate.l2 { border-color: color-mix(in srgb, var(--l2) 55%, var(--line)); }
+    .plate.l3 { border-color: color-mix(in srgb, var(--l3) 55%, var(--line)); }
+    .plate h3, .frame-title, .peer-title {
+      margin: 0;
+      font-family: ui-monospace, Menlo, Consolas, monospace;
+      font-size: 0.68rem;
+      font-weight: 500;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+    .plate.l1 h3, .peer-title { color: var(--l1); }
+    .plate.l2 h3 { color: var(--l2); }
+    .plate.l3 h3, .frame-title { color: var(--l3); }
+    .plate .body {
+      margin-top: 0.35rem;
+      height: calc(100% - 1.1rem);
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-start;
+    }
+    .detail { display: none; }
+    .stage[data-scene="overview"] .detail[data-show~="overview"],
+    .stage[data-scene="play"] .detail[data-show~="play"],
+    .stage[data-scene="channel"] .detail[data-show~="channel"],
+    .stage[data-scene="watch"] .detail[data-show~="watch"],
+    .stage[data-scene="msg"] .detail[data-show~="msg"],
+    .stage[data-scene="carry"] .detail[data-show~="carry"],
+    .stage[data-scene="peers"] .detail[data-show~="peers"],
+    .stage[data-scene="known"] .detail[data-show~="known"],
+    .stage[data-scene="session"] .detail[data-show~="session"] { display: block; }
+    .stage[data-scene="bond"] .detail[data-show~="bond"],
+    .stage[data-scene="settle"] .detail[data-show~="settle"],
+    .stage[data-scene="name"] .detail[data-show~="name"] { display: grid; }
+    .stage[data-scene="publish"] .detail[data-show~="publish"],
+    .stage[data-scene="rules"] .detail[data-show~="rules"],
+    .stage[data-scene="kinds"] .detail[data-show~="kinds"],
+    .stage[data-scene="offer"] .detail[data-show~="offer"] { display: flex; }
+    .quiet { margin: 0; color: var(--muted); font-size: 0.82rem; }
+    .peers, .chain, .nodes {
+      display: flex;
+      gap: 0.35rem;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .kinds { gap: 0.35rem; align-items: center; flex-wrap: wrap; }
+    .methods, .msgs { gap: 0.35rem; flex-wrap: wrap; }
+    .block, .peer, .method, .msg, .kind, .node {
+      border: 1px solid var(--line);
+      background: var(--paper);
+      color: var(--ink);
+      font-family: ui-monospace, Menlo, Consolas, monospace;
+      font-size: 0.68rem;
+      padding: 0.28rem 0.4rem;
+    }
+    .tx { grid-template-columns: 1fr auto; gap: 0.5rem; align-items: start; }
+    .tx .card, .sig {
+      border: 1px solid var(--line);
+      padding: 0.4rem 0.5rem;
+      font-family: ui-monospace, Menlo, Consolas, monospace;
+      font-size: 0.68rem;
+    }
+    .tx .card { border-color: var(--l1); }
+    .sig { color: var(--muted); }
+    .peers, .nodes { justify-content: space-between; }
+    .peer, .node { min-width: 5.5rem; text-align: center; }
+    .peer small, .block small, .node small { display: block; color: var(--muted); }
+    .channel-bar, .hop {
+      height: 2px;
+      background: var(--l2);
+      margin: 0.45rem 0;
+      flex: 1;
+    }
+    .chain .block { border-color: var(--l2); }
+    .arrow {
+      color: var(--l1);
+      font-family: ui-monospace, Menlo, Consolas, monospace;
+      font-size: 0.68rem;
+    }
+    .watch .peer.bad { border-color: var(--l3); color: var(--l3); }
+    .methods { flex-direction: column; align-items: stretch; max-width: 16rem; }
+    .method.on, .kind.on { border-color: var(--l3); color: var(--l3); }
+    .msgs .msg.state, .kind.state { border-color: var(--l2); }
+    .msgs .msg.rule { border-color: var(--l3); }
+    .frame {
+      list-style: none;
+      margin: 0.6rem 0 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+    .frame li {
+      border: 1px solid var(--line);
+      background: var(--paper);
+      padding: 0.4rem 0.55rem;
+      font-family: ui-monospace, Menlo, Consolas, monospace;
+      font-size: 0.72rem;
+    }
+    .frame li span { display: block; color: var(--muted); font-size: 0.64rem; letter-spacing: 0.08em; text-transform: uppercase; }
+    .stage[data-scene="frame"] .frame li,
+    .stage[data-scene="kinds"] .frame li[data-part="kind"],
+    .stage[data-scene="kinds"] .frame li[data-part="body"],
+    .stage[data-scene="carry"] .frame li[data-part="body"] {
+      border-color: var(--l2);
+      color: var(--ink);
+    }
+    .inner-note { margin-top: 0.55rem; }
+    .node.offer { border-color: var(--l1); }
+    .rail { display: flex; gap: 0.8rem; flex-wrap: wrap; }
+    .rail span { opacity: 0.4; }
+    .stage[data-chapter="contract"] .rail .contract,
+    .stage[data-chapter="message"] .rail .message,
+    .stage[data-chapter="peer"] .rail .peer-tab,
+    .stage[data-chapter="map"] .rail span { opacity: 1; }
+    .stage[data-layer="l1"] .rail .n1,
+    .stage[data-layer="l2"] .rail .n2,
+    .stage[data-layer="l3"] .rail .n3 { opacity: 1; }
+    .live {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+    }
+    @media (min-width: 960px) {
+      .layout {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(22rem, 34rem);
+        align-items: start;
+      }
+      .stage-wrap {
+        order: 2;
+        height: 100vh;
+        border-bottom: 0;
+        border-left: 1px solid var(--line);
+      }
+      .beats { order: 1; padding: 0 2.5rem 8rem 3rem; }
+      .beat { margin: 0; min-height: 100vh; display: flex; flex-direction: column; justify-content: center; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      .layers, .plate { transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <div class="stage-wrap">
+      <div class="stage" id="stage" data-chapter="map" data-scene="map" data-layer="overview">
+        <div class="chrome">
+          <span>Fabric</span>
+          <strong id="scene-label">A contract, the messages, the peers</strong>
+        </div>
+        <div class="chapter chapter-map" aria-hidden="true">
+          <div class="map">
+            <article class="c">
+              <h3>Contract</h3>
+              <p>The rules, the Bitcoin bond, and the friends who run it.</p>
+            </article>
+            <article class="m">
+              <h3>Messages</h3>
+              <p>How a published contract and a move travel.</p>
+            </article>
+            <article class="p">
+              <h3>Peering</h3>
+              <p>How you find the friends who receive those messages.</p>
+            </article>
+          </div>
+        </div>
+        <div class="chapter chapter-contract" aria-hidden="true">
+          <div class="layers">
+            <section class="plate l3">
+              <h3>L3 · Contract</h3>
+              <div class="body">
+                <p class="detail quiet" data-show="overview">The rules you publish.</p>
+                <div class="detail methods" data-show="publish">
+                  <span class="method on">you publish the contract</span>
+                  <span class="method">your friends join it</span>
+                </div>
+                <div class="detail msgs" data-show="rules">
+                  <span class="msg state">a move inside the rules</span>
+                  <span class="msg rule">a change to the rules</span>
+                </div>
+              </div>
+            </section>
+            <section class="plate l2">
+              <h3>L2 · Channel</h3>
+              <div class="body">
+                <p class="detail quiet" data-show="overview">Where you and your friends run it.</p>
+                <div class="detail" data-show="play">
+                  <div class="peers">
+                    <div class="peer">you<small>your copy</small></div>
+                    <div class="peer">friends<small>their copies</small></div>
+                  </div>
+                  <div class="channel-bar"></div>
+                  <p class="quiet">a private channel for this contract</p>
+                </div>
+                <div class="detail" data-show="channel">
+                  <div class="chain">
+                    <div class="block">move<small>between you</small></div>
+                    <div class="block">move</div>
+                    <div class="block">move</div>
+                  </div>
+                  <p class="arrow">Bitcoin moves only when money should</p>
+                </div>
+                <div class="detail watch" data-show="watch">
+                  <div class="peers">
+                    <div class="peer bad">a broken move<small>on one copy</small></div>
+                    <div class="peer">a friend<small>checks it</small></div>
+                  </div>
+                  <p class="arrow">the bond can be claimed on Bitcoin</p>
+                </div>
+              </div>
+            </section>
+            <section class="plate l1">
+              <h3>L1 · Bitcoin</h3>
+              <div class="body">
+                <p class="detail quiet" data-show="overview">Where the bond sits.</p>
+                <div class="detail tx" data-show="bond">
+                  <div class="card">your bond<br>Bitcoin locked to the contract</div>
+                  <div class="sig">still yours<br>while you follow the rules</div>
+                </div>
+                <div class="detail tx" data-show="settle">
+                  <div class="card">Bitcoin<br>the bond can be claimed here</div>
+                  <div class="sig">if the contract<br>was broken</div>
+                </div>
+                <div class="detail tx" data-show="name">
+                  <div class="card">a Bitcoin transaction<br>the public name of this run</div>
+                  <div class="sig">anyone can<br>point to it later</div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+        <div class="chapter chapter-message" aria-hidden="true">
+          <p class="frame-title">A Fabric message</p>
+          <ol class="frame">
+            <li data-part="author"><span>Author</span>who sent it</li>
+            <li data-part="kind"><span>Kind</span>what this message is for</li>
+            <li data-part="body"><span>Body</span>the contract, the move, or the offer</li>
+            <li data-part="check"><span>Check</span>the body is the body that was signed</li>
+            <li data-part="sign"><span>Signature</span>the author’s own key</li>
+          </ol>
+          <p class="detail quiet inner-note" data-show="carry">The body can be another message, passed along.</p>
+        </div>
+        <div class="chapter chapter-peer" aria-hidden="true">
+          <p class="peer-title">Peers</p>
+          <div class="nodes">
+            <div class="node">you<small>your node</small></div>
+            <div class="hop"></div>
+            <div class="node offer">a known peer<small>introduces others</small></div>
+            <div class="hop"></div>
+            <div class="node">a friend<small>their node</small></div>
+          </div>
+          <p class="detail quiet" data-show="peers">Someone running Fabric, whom you can reach.</p>
+          <p class="detail quiet" data-show="known">You start from a friend, or from a peer that already knows many.</p>
+          <div class="detail kinds" data-show="offer">
+            <span class="kind on">where to connect</span>
+            <span class="kind">the key they will sign with</span>
+          </div>
+          <p class="detail quiet" data-show="session">Once connected, messages move directly between you.</p>
+        </div>
+        <div class="rail" aria-hidden="true">
+          <span class="contract">Contract</span>
+          <span class="message">Messages</span>
+          <span class="peer-tab">Peering</span>
+        </div>
+      </div>
+      <p class="live" id="live" aria-live="polite"></p>
+    </div>
+
+    <main class="beats">
+      <section class="beat" data-chapter="map" data-scene="map" data-layer="overview" data-label="A contract, the messages, the peers">
+        <p class="kicker">Fabric</p>
+        <h2>A contract you can run, a way to say so, and a way to find each other.</h2>
+        <p>Publishing a contract, bonding Bitcoin, and playing it with friends only works if those friends can hear you. Fabric is three things at once: the agreement, the messages that carry it, and the peers who pass the messages along.</p>
+        <p>The contract is the rules and the stake. A message is one signed thing you send. A peer is someone running Fabric whom you can reach. The rest of this page walks those in that order. The contract, on its own, is also <a href="vm.html">its own page</a>.</p>
+        <p class="note">Scroll. The picture changes with the section.</p>
+      </section>
+
+      <section class="beat" data-chapter="contract" data-scene="overview" data-layer="overview" data-label="A contract, a bond, your friends">
+        <p class="kicker">Contract</p>
+        <h2>Publish a contract. Bond some Bitcoin. Run it with your friends.</h2>
+        <p>That is the use of a Fabric contract. You publish the rules. You lock some Bitcoin to those rules. Then you and your friends carry the contract out together, each of you able to check the others.</p>
+        <p>Three places hold that.</p>
+        <p><strong>The contract</strong> is what you publish. It is the agreement.</p>
+        <p><strong>The channel</strong> is where you and your friends run it, in private. Each of you keeps a copy.</p>
+        <p><strong>Bitcoin</strong> is where the bond sits. If someone breaks the contract, the bond can be claimed there.</p>
+      </section>
+
+      <section class="beat" data-chapter="contract" data-scene="publish" data-layer="l3" data-label="Publish the contract">
+        <p class="kicker">The contract</p>
+        <h2>You publish the rules.</h2>
+        <p>A contract is the agreement, written so every friend is held to the same rules. You publish it. Your friends join it. From then on you share one contract: who is in it, what you owe each other, and how a result is judged.</p>
+        <p>A group on one contract is a federation. There is one agreement, one bond, and one set of rules, even when more than two of you take part.</p>
+      </section>
+
+      <section class="beat" data-chapter="contract" data-scene="bond" data-layer="l1" data-label="Bond some Bitcoin">
+        <p class="kicker">The bond</p>
+        <h2>You lock Bitcoin to the contract.</h2>
+        <p>The bond is Bitcoin you put at stake for that contract. While you follow the rules, the bond remains yours. If you break the contract, your friends can claim it.</p>
+        <p>The claim happens on Bitcoin, in public. The private work between you does not have to be posted for the bond to mean something. Bitcoin already knows how to hold coins until a condition is met. The contract is that condition.</p>
+      </section>
+
+      <section class="beat" data-chapter="contract" data-scene="play" data-layer="l2" data-label="Run it with your friends">
+        <p class="kicker">With your friends</p>
+        <h2>You carry the contract out together.</h2>
+        <p>Execution is the contract being lived. You take turns, or you act at once, according to the rules you published. Each friend keeps a copy of where things stand, so any of you can check the others.</p>
+        <p>You do this in a channel: a private session for that contract. Every move does not have to appear on Bitcoin. The bond stays there. The play stays between you.</p>
+      </section>
+
+      <section class="beat" data-chapter="contract" data-scene="settle" data-layer="l1" data-label="Bitcoin settles the bond">
+        <p class="kicker">Bitcoin</p>
+        <h2>Bitcoin holds the stake, and settles a broken contract.</h2>
+        <p>The bond is a real Bitcoin output, locked so that it pays only when the contract says it may. If you keep the contract, that Bitcoin can come back to the people who posted it. If you break the contract, your friends can claim it on the public chain.</p>
+        <p>They do not have to publish the whole game to do that. They show that the contract was broken. Bitcoin pays the bond to them. The private moves stay private. The settlement is public.</p>
+      </section>
+
+      <section class="beat" data-chapter="contract" data-scene="name" data-layer="l1" data-label="A finished run has a public name">
+        <p class="kicker">A finished run</p>
+        <h2>A finished run is named by a Bitcoin transaction.</h2>
+        <p>When a run is finished, Fabric can write it down as a Bitcoin transaction. The transaction’s id is the public name of that run. Anyone who has the id can point back to the same outcome, later, without asking the people who played.</p>
+        <p>A signature can travel with that transaction, so a friend can show it was theirs. The signature sits beside the transaction. The name stays the id Bitcoin already gave it.</p>
+      </section>
+
+      <section class="beat" data-chapter="contract" data-scene="channel" data-layer="l2" data-label="The private record">
+        <p class="kicker">The channel</p>
+        <h2>Between settlements, the record stays among you.</h2>
+        <p>A channel is the private session for one contract. It keeps your moves in order, on a small chain that each friend holds. That chain is the memory of the game. Bitcoin does not store it.</p>
+        <p>Money crosses the edge in two directions. Putting Bitcoin into the contract, and paying someone back out, are Bitcoin transactions. The channel is where you agree that the moment has come. Bitcoin is what moves the coins.</p>
+      </section>
+
+      <section class="beat" data-chapter="contract" data-scene="watch" data-layer="l2" data-label="Friends check each other">
+        <p class="kicker">Checking</p>
+        <h2>Every friend can replay the contract.</h2>
+        <p>Because each of you keeps a copy, any friend can replay the moves and see whether they follow the contract you published. Agreement is all of those copies reaching the same place. A broken move shows up on the copy that checked it.</p>
+        <p>That check is what makes the bond real. The friend who finds the break can take it to Bitcoin and claim the stake. The channel carries the game. Bitcoin carries the consequence.</p>
+      </section>
+
+      <section class="beat" data-chapter="contract" data-scene="rules" data-layer="l3" data-label="Play inside the rules">
+        <p class="kicker">The contract</p>
+        <h2>You play inside the rules you published.</h2>
+        <p>A move the contract already allows is the next entry in the shared record. You make it. Your friends’ copies accept it when it follows the rules, and refuse it when it does not. Ordinary play never asks Bitcoin to notice.</p>
+        <p>Changing the contract is a different act. Who may take part, how many of you must agree, or what the rules require: someone proposes that, and it takes effect only when enough of the group adopts it. Until then, the contract you published is still the one you are playing.</p>
+      </section>
+
+      <section class="beat" data-chapter="message" data-scene="msg" data-layer="overview" data-label="Messages carry the contract">
+        <p class="kicker">Messages</p>
+        <h2>A message is how Fabric speaks.</h2>
+        <p>Publishing the contract, joining it, making a move, and telling someone how to reach you are all messages. Bitcoin moves the coins. Messages move everything else.</p>
+        <p>Each message is one signed note from one author. Your friends can check who sent it, what kind of note it is, and that the contents were not changed on the way. A message that fails those checks is dropped. It never becomes part of the contract.</p>
+      </section>
+
+      <section class="beat" data-chapter="message" data-scene="frame" data-layer="overview" data-label="What a message carries">
+        <p class="kicker">The frame</p>
+        <h2>Every message has the same outer shape.</h2>
+        <p>The outside of a message names its author and its kind. The kind says what the note is for: a contract being published, a move inside one, an introduction to a peer, a short reply that you are still there.</p>
+        <p>The body is the content. A check on the body lets anyone confirm these are the bytes that were signed. The signature is the author’s own key. A message can also name the message before it, so a conversation has an order and a gap is visible.</p>
+      </section>
+
+      <section class="beat" data-chapter="message" data-scene="kinds" data-layer="overview" data-label="Different kinds of message">
+        <p class="kicker">Kinds</p>
+        <h2>The kind tells a peer what to do with the body.</h2>
+        <p>A published contract is a message whose body is the agreement. A move your friends can check is another message, naming that same contract. An offer of where to connect is a third. The peers who receive them do not guess. The kind is part of the message.</p>
+        <p>The same shape carries a private move between friends and a note meant for a wider group. What changes is who it is sent to, and whether they pass it on.</p>
+      </section>
+
+      <section class="beat" data-chapter="message" data-scene="carry" data-layer="overview" data-label="A message can carry a message">
+        <p class="kicker">Passing a message on</p>
+        <h2>Friends in the middle can pass a message along.</h2>
+        <p>You will not be connected to everyone who should hear you. A message can contain another message. The peer who receives the outer one passes the inner one onward, toward the friend it names, or shares it with the peers they themselves know.</p>
+        <p>A message meant for one path names the next peer and is not shown to the whole mesh. A message meant for the group is shared more widely, and every peer along the way can read that outer frame. The contract’s private moves stay on the narrower path. The published contract can travel the wider one.</p>
+      </section>
+
+      <section class="beat" data-chapter="peer" data-scene="peers" data-layer="overview" data-label="A peer is someone you can reach">
+        <p class="kicker">Peering</p>
+        <h2>A peer is someone running Fabric.</h2>
+        <p>Your contract does not move by itself. It moves because a peer you can reach accepts the message and, when it should, sends it on. You are a peer when you run Fabric. Your friends are peers. A public meeting point that introduces people to one another is a peer too.</p>
+        <p>The connection between two peers is private to them. What they choose to pass on is a message, checked the same way as any other. Bitcoin is not that connection. Bitcoin is where the bond already sits.</p>
+      </section>
+
+      <section class="beat" data-chapter="peer" data-scene="known" data-layer="overview" data-label="You start from peers you know">
+        <p class="kicker">Where you start</p>
+        <h2>You begin with a few peers you already know.</h2>
+        <p>That may be a friend, or a well-known peer whose job is to introduce others. You do not need a list of everyone. The peers you start with tell you about the peers they know, and those introductions are themselves messages.</p>
+        <p>From there the set grows. A friend of a friend becomes someone you can try to reach. You can stop trusting an introduction. The contract you already share does not depend on staying connected to the peer who first carried it.</p>
+      </section>
+
+      <section class="beat" data-chapter="peer" data-scene="offer" data-layer="overview" data-label="An offer says how to connect">
+        <p class="kicker">An offer</p>
+        <h2>A peering offer says how to reach someone.</h2>
+        <p>An offer is a signed message. It names where that peer can be connected, and the key they will use to sign the messages that follow. Anyone who receives it can check the signature before they try the connection.</p>
+        <p>The offer is not the session. It is the introduction. Your node can keep it, ignore it, or use it to open a connection. A peer who no longer wants to be found simply stops offering.</p>
+      </section>
+
+      <section class="beat" data-chapter="peer" data-scene="session" data-layer="overview" data-label="Then the messages move">
+        <p class="kicker">A connection</p>
+        <h2>Once you are connected, the contract can travel.</h2>
+        <p>Two peers who have connected exchange messages directly. The link between them is encrypted for that pair. Publishing the contract, joining it, and sending a move are messages on that link, or messages a peer in the middle passes on.</p>
+        <p>The bond does not travel with them. It remains a Bitcoin output. When a run finishes, or a friend claims the bond, that settlement is a Bitcoin transaction. Peering is how the friends hear one another. Bitcoin is how the stake is kept and paid.</p>
+      </section>
+    </main>
+  </div>
+  <script>
+    (function () {
+      var stage = document.getElementById('stage');
+      var label = document.getElementById('scene-label');
+      var live = document.getElementById('live');
+      var beats = Array.prototype.slice.call(document.querySelectorAll('.beat'));
+      var current = '';
+
+      function show (beat) {
+        var scene = beat.getAttribute('data-scene');
+        var chapter = beat.getAttribute('data-chapter') || 'contract';
+        var key = chapter + ':' + scene;
+        if (key === current) return;
+        current = key;
+        stage.setAttribute('data-scene', scene);
+        stage.setAttribute('data-chapter', chapter);
+        stage.setAttribute('data-layer', beat.getAttribute('data-layer') || 'overview');
+        var text = beat.getAttribute('data-label');
+        label.textContent = text;
+        live.textContent = text;
+      }
+
+      var frame = 0;
+      function pick () {
+        var line = window.innerHeight * 0.46;
+        var best = null;
+        var bestDist = Infinity;
+        beats.forEach(function (beat) {
+          var rect = beat.getBoundingClientRect();
+          if (rect.bottom < 0 || rect.top > window.innerHeight) return;
+          var dist = Math.abs((rect.top + rect.height / 2) - line);
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = beat;
+          }
+        });
+        if (best) show(best);
+      }
+      window.addEventListener('scroll', function () {
+        if (frame) return;
+        frame = window.requestAnimationFrame(function () {
+          frame = 0;
+          pick();
+        });
+      }, { passive: true });
+      pick();
+    }());
+  </script>
+</body>
+</html>

@@ -8,7 +8,7 @@ const {
   isDocumentInventoryRequestType,
   isDocumentInventoryResponseType,
   normalizeFabricDocumentOfferEnvelopeForHandlers
-} = require('../functions/publishedDocumentEnvelope');
+} = require('../types/document').publishEnvelope;
 
 describe('@fabric/core publishedDocumentEnvelope (document-offer aliases)', function () {
   it('accepts legacy and Fabric document-offer request types', function () {

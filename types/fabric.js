@@ -147,13 +147,6 @@ class Fabric extends Service {
   /** @returns {Function} */
   static get Federation () { return require('./federation'); }
 
-  /**
-   * @deprecated Not a Fabric type. Use {@link Machine}, {@link Program},
-   * `Beacon` epoch signing, and `functions/fabricCanonicalJson`.
-   * @returns {object}
-   */
-  static get DistributedExecution () { return require('./distributedExecution'); }
-
   static sha256 (data) {
     return crypto.createHash('sha256').update(data).digest('hex');
   }

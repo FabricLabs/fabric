@@ -54,7 +54,7 @@ describe('@fabric/core/types/promise', function () {
     });
 
     it('applies the size limit to a restored plaintext', function () {
-      const { sealJson } = require('../functions/sealedBlob');
+      const { sealJson } = require('../types/key').seal;
       const seal = sealJson('x'.repeat(Math.pow(2, 21) + (64 * 1000) + 1), PASSWORD, { type: 'EncryptedPromise' });
       const restored = new EncryptedPromise({ seal });
       assert.throws(() => restored.decrypt(PASSWORD), /input too large/);
@@ -72,7 +72,7 @@ describe('@fabric/core/types/promise', function () {
     });
 
     it('accepts envelopes at the PBKDF2 iteration cap', function () {
-      const { sealJson } = require('../functions/sealedBlob');
+      const { sealJson } = require('../types/key').seal;
       const seal = sealJson('at cap', PASSWORD, { type: 'EncryptedPromise', iterations: EncryptedPromise.MAX_PBKDF2_ITERATIONS });
       assert.strictEqual(new EncryptedPromise({ seal }).decrypt(PASSWORD), 'at cap');
     });

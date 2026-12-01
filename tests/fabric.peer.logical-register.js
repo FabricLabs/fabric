@@ -11,7 +11,7 @@ const Peer = require('../types/peer');
 const {
   documentPublishEnvelopeBuffer,
   purchaseContentHashHex
-} = require('../functions/publishedDocumentEnvelope');
+} = require('../types/document').publishEnvelope;
 
 describe('@fabric/core Peer logical first-writer-wins registration', function () {
   function offlinePeer (overrides = {}) {

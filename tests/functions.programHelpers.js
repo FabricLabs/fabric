@@ -13,7 +13,7 @@ const {
   verifyFederationWitnessOnMessage,
   BEACON_EPOCH_SIGNING_KIND
 } = require('../types/beacon');
-const { parseProgramManifestV1 } = require('../functions/fabricProgramManifest');
+const { parseProgramManifestV1 } = require('../types/program');
 const SIGNING_TAGS = require('../types/key').TAGS;
 
 describe('@fabric/core federation / program helpers (ex-distributedExecution)', function () {

@@ -8,7 +8,7 @@ const {
   verifyProposalVote,
   applyGroupChangeAction,
   foldProposals
-} = require('../functions/groupChangeGovernance');
+} = require('../types/federation').governance;
 const { pubkeyXOnly } = require('../types/key');
 
 describe('@fabric/core groupChangeGovernance', function () {

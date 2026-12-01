@@ -16,12 +16,14 @@ In contrast to an **anchor chain**, a **sidechain** is only shared between a set
 ## The Elements Project
 To reduce complexity in sidechain implementations, [the Elements Project][elements-project] is forked from the Bitcoin Core source code — thereby retaining the same APIs as Bitcoin itself, but adding any new features or functionality as new RPC methods.
 
-## Fabric sidechain documents
-Fabric utilizes sidechains as **shared mutual-state documents** (Hub: “sidechain
-state”), enabling proof-by-authorization modification of a shared JSON value
-validated against rules pre-determined by the initial contract.
+## Fabric sidechains
+Fabric sidechains are chains of blocks shared by the parties to a contract.
+Proof-by-authorization changes the chain. `document()` is the JSON encoding of
+those changes. `toBitcoin()` is the standard encoding.
 
-**Implementation:** `@fabric/core/functions/sidechainState` — see
+**Implementation:** a [`Chain`](../types/chain.js) of blocks. `toBitcoin()` is the
+standard encoding. `document()` is the JSON encoding. `Chain.sidechain` folds
+that JSON. See
 [docs/DISTRIBUTED_EXECUTION.md](../docs/DISTRIBUTED_EXECUTION.md). Hub binds state
 digests to Beacon epochs and persists `sidechain/STATE`, `SNAPSHOTS`, and
 `JOURNAL`. Not a Fabric type.

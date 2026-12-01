@@ -73,7 +73,7 @@ const {
 } = require('../functions/onionChatSeal');
 const { individualPk } = require('../functions/musig2');
 const musig2Session = require('../functions/musig2Session');
-const sidechainState = require('../functions/sidechainState');
+const sidechainState = require('./chain').sidechain;
 const { epochCommitmentDigestHex } = require('./beacon');
 const Federation = require('./federation');
 
@@ -559,17 +559,17 @@ if ((EventEmitter.defaultMaxListeners || 10) < 64) {
 const {
   fabricCanonicalJson,
   documentPublishMessage
-} = require('../functions/publishedDocumentEnvelope');
+} = require('./document').publishEnvelope;
 const {
   purchaseContentHashHex,
   resolveDocumentContentHashHex,
   contentHashHexFromObject
-} = require('../functions/documentPaymentHash');
+} = require('./document').resolveContentHash;
 const {
   normalizeFabricDocumentOfferEnvelopeForHandlers,
   isDocumentInventoryRequestType,
   isDocumentInventoryResponseType
-} = require('../functions/publishedDocumentEnvelope');
+} = require('./document').publishEnvelope;
 const Htlc = require('./htlc');
 const { resolveFabricPeerInterface } = require('../functions/fabricListenInterface');
 const DocumentBook = require('./documentBook');
@@ -579,7 +579,7 @@ const {
 } = DocumentBook;
 const DocumentBlobTransferBook = require('./documentBook').DocumentBlobTransferBook;
 const Document = require('./document');
-const { prepareLibrary, readLibraryBlob } = require('../functions/documentLibrary');
+const { prepareLibrary, readLibraryBlob } = require('./directory');
 const {
   KEY_REVEAL_TYPE,
   BLOB_QUOTE_TYPE,
@@ -622,7 +622,7 @@ const Message = require('./message');
 const Service = require('./service');
 
 // Contract negotiation payload verification (CONTRACT_PROPOSAL wire frames)
-const { verifyContractProposalPayload } = require('../functions/contractProposal');
+const { verifyContractProposalPayload } = require('./contract').proposal;
 // const Wallet = require('./wallet');
 
 // Constants
@@ -775,8 +775,8 @@ function isRelayAsIsGenericCarrier (message) {
 
 /**
  * @classdesc P2P node: TCP/NOISE sessions, gossip, and relay of {@link Message} (AMP) frames. Extends {@link Service}
- * (hence {@link Actor}). Opcode and receipt semantics must stay aligned with <strong>@fabric/http</strong> and Hub when you add types —
- * see {@link Message} wire vs friendly names and <code>constants</code> opcodes.
+ * (hence {@link Actor}). Opcode and receipt semantics use {@link Message} wire
+ * names and the opcodes in <code>constants</code>.
  * @class Peer
  * @extends Service
  */
@@ -1006,6 +1006,8 @@ class Peer extends Service {
      * Populated only after verified settlement (never from public hash echo).
      */
     this._authorizedDocumentKeyReveals = new Map();
+    /** Priced library spans: `"documentId|blobIndex"` → settlement, after `authorizeSpanDelivery`. */
+    this._authorizedSpanDeliveries = new Map();
     /** contractId → Set of lowercase compressed pubkeys allowed to apply state ops. */
     this._contractPatchAllowList = Object.create(null);
     /** contractId → original CONTRACT_PUBLISH body (ARC genesis for ingest). */
@@ -5089,7 +5091,7 @@ class Peer extends Service {
   }
 
   /**
-   * Items for Hub-style `kind: 'documents'` inventory (Fabric UI / `@fabric/hub` merge expects `object.kind`).
+   * Items for a `kind: 'documents'` inventory (`object.kind`).
    * Documents a catalog row marks unpublished (private, bought, or unlisted) are left out.
    * @param {Object} [req] request object subset
    * @returns {object[]}
@@ -5172,8 +5174,8 @@ class Peer extends Service {
   }
 
   /**
-   * Write {@link INVENTORY_RESPONSE} (`P2P_INVENTORY_RESPONSE`) compatible with `@fabric/hub` Bridge merging
-   * (body includes `kind: 'documents'` so the browser can merge `object.items`).
+   * Write {@link INVENTORY_RESPONSE} (`P2P_INVENTORY_RESPONSE`).
+   * The body includes `kind: 'documents'` so a client can merge `object.items`.
    * Items are split across as many responses as needed so each frame fits the
    * requester's frame cap; every page carries `inventoryId`, `page` (1-based), and `pages`.
    * @param {string} originName connection key {@link Peer#connections}
@@ -7406,6 +7408,7 @@ class Peer extends Service {
     if (row.parsed && row.parsed.blobIndex != null) {
       sendOpts.blobIndex = Number(row.parsed.blobIndex);
     }
+    if (opts.forceReveal === true) sendOpts.forceReveal = true;
     const sealedMeta = this._getDocumentSealedMeta(row.documentId);
     // Sealed key reveal requires prior authorizeDocumentKeyReveal (or explicit force).
     if (sealedMeta && this._mayRevealDocumentContentKey(row.documentId, sealedMeta.paymentHashHex, row.parsed || {}, opts)) {
@@ -7458,6 +7461,45 @@ class Peer extends Service {
     }
     this.emit('documentKeyRevealAuthorized', this._authorizedDocumentKeyReveals.get(key));
     return { ok: true, key };
+  }
+
+  /**
+   * Record that settlement for one priced library chunk was verified.
+   * Plaintext span bytes stay on disk until this runs.
+   * @param {object} opts
+   * @param {string} opts.documentId
+   * @param {number} opts.blobIndex
+   * @param {string} [opts.settlementId]
+   * @param {string} [opts.txid]
+   * @returns {{ ok: boolean, error: (string|undefined), key: (string|undefined) }}
+   */
+  authorizeSpanDelivery (opts = {}) {
+    const documentId = String(opts.documentId || '').trim();
+    const blobIndex = Math.round(Number(opts.blobIndex));
+    if (!documentId) return { ok: false, error: 'documentId required' };
+    if (!Number.isSafeInteger(blobIndex) || blobIndex < 0) return { ok: false, error: 'blobIndex required' };
+    const settlementId = opts.settlementId != null ? String(opts.settlementId).trim() : '';
+    const txid = opts.txid != null ? String(opts.txid).trim() : '';
+    if (!settlementId && !txid) {
+      return { ok: false, error: 'settlementId or txid required to authorize span delivery' };
+    }
+    const key = `${documentId}|${blobIndex}`;
+    this._authorizedSpanDeliveries.set(key, {
+      documentId,
+      blobIndex,
+      settlementId: settlementId || null,
+      txid: txid || null,
+      authorizedAt: Date.now()
+    });
+    while (this._authorizedSpanDeliveries.size > 4096) {
+      this._authorizedSpanDeliveries.delete(this._authorizedSpanDeliveries.keys().next().value);
+    }
+    this.emit('spanDeliveryAuthorized', this._authorizedSpanDeliveries.get(key));
+    return { ok: true, key };
+  }
+
+  _spanDeliveryAuthorized (documentId, blobIndex) {
+    return this._authorizedSpanDeliveries.has(`${String(documentId)}|${Math.round(Number(blobIndex))}`);
   }
 
   /**
@@ -7828,9 +7870,8 @@ class Peer extends Service {
   /**
    * Publish a Directory library. Directory records are the market tree (JSON
    * buyers fetch and check). File chunks stay on disk and are sold by their
-   * document root; the price is sats per chunk, paid over Bitcoin, and is not
-   * the BitTorrent infohash the bytes may have arrived with.
-   * @param {object} library from {@link module:functions/documentLibrary.indexPath}
+   * document root. The price is sats per chunk, paid over Bitcoin.
+   * @param {object} library from {@link Directory.indexPath}
    * @returns {{ root: string, documents: number, directories: number }}
    */
   publishLibrary (library) {
@@ -7887,9 +7928,15 @@ class Peer extends Service {
     if (!conn || !conn._writeFabric) return false;
     const only = opts.blobIndex != null ? Math.round(Number(opts.blobIndex)) : null;
     const blobs = Array.isArray(span.blobs) ? span.blobs : [];
+    const priced = Math.floor(Number(span.rateSats) || 0) > 0;
+    const force = opts.forceReveal === true && this.settings.allowForceDocumentKeyReveal === true;
     let wrote = 0;
     for (let i = 0; i < blobs.length; i++) {
       if (only != null && blobs[i].index !== only) continue;
+      if (priced && !force && !this._spanDeliveryAuthorized(documentId, blobs[i].index)) {
+        this.emit('warning', `[FABRIC:PEER] priced span ${documentId} blob ${blobs[i].index} needs settlement before delivery`);
+        continue;
+      }
       let bytes;
       try {
         bytes = readLibraryBlob(span, blobs[i].index);
@@ -8265,6 +8312,17 @@ class Peer extends Service {
       sendOpts.revealKey = true;
     } else if (!sealedMeta && this._mayRevealSealedBlobKey(docId, parsed, { peerAddress: origin && origin.name })) {
       sendOpts.revealKey = true;
+    }
+    const span = this._documentSpan(docId);
+    const spanIndex = parsed.blobIndex != null ? Math.round(Number(parsed.blobIndex)) : null;
+    if (span && Math.floor(Number(span.rateSats) || 0) > 0 &&
+        (spanIndex == null || !this._spanDeliveryAuthorized(docId, spanIndex))) {
+      if (!pendingKey) {
+        const pending = this._queuePendingDocumentRequest(docId, origin, parsed);
+        pendingKey = pending.key;
+      }
+      this.emit('warning', `[FABRIC:PEER] priced span ${docId} needs settlement before delivery`);
+      return;
     }
     if (!this._sendP2pFileSendToPeer(docId, origin.name, sendOpts)) {
       this.emit('warning', `[FABRIC:PEER] DOCUMENT_REQUEST: could not send P2P_FILE_SEND to ${origin && origin.name}`);

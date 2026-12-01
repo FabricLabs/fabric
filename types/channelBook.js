@@ -42,8 +42,8 @@ function sha256Hex (buf) {
 }
 
 /**
- * @classdesc Local registry of {@link ChannelSession}s for a host (Hub,
- * GoonCitizen, Passport): looks a channel up by counterparty, routes inbound
+ * @classdesc Local registry of {@link ChannelSession}s. Looks a channel up by
+ * counterparty, routes inbound
  * `Channel*` `CONTRACT_MESSAGE` bodies to the right session, forwards
  * multi-hop HTLCs, ticks sessions on new chain tips, and returns the bodies
  * and on-chain actions the host must handle. Shape expected by the market
@@ -645,6 +645,7 @@ open (opts = {}) {
       paymentHash: paymentHashHex,
       refundLocktime: refundLockHeight
     });
+    if (session.state.outbox) session.state.outbox.hold = opts.publish === false;
     if (opts.publish !== false) this.publish(body, session);
     return {
       counterparty: String(opts.counterparty || ''),
@@ -686,20 +687,36 @@ open (opts = {}) {
       refundPubkey: counterparty,
       publish: false
     });
-    if (opts.fundedTxHex) this.confirmSwapIn(prepared, opts.fundedTxHex);
+    if (opts.fundedTxHex) {
+      try {
+        this.confirmSwapIn(prepared, opts.fundedTxHex);
+      } catch (err) {
+        // The offer is already on the local session. A failed check must not
+        // leave that proposal pending, or the channel stays busy and the
+        // caller never received the descriptor to retry.
+        const session = this._openSession(prepared.counterparty);
+        if (session.state && session.state.pending) session._rollback();
+        throw err;
+      }
+    }
     return prepared;
   }
 
   /**
    * Publish the channel HTLC for a prepared swap-in once the funding
-   * transaction pays the on-chain output. The counterparty already knows
-   * the preimage, so the channel update waits for that payment.
+   * transaction pays the on-chain output and the book's `confirmations`
+   * source reports that txid confirmed. A parsed hex is not enough: the
+   * counterparty already knows the preimage, so the channel update waits
+   * for that payment to be seen.
    * @param {Object} prepared result of {@link ChannelBook#swapIn}
    * @param {string} fundedTxHex
    * @returns {Object} the same descriptor
    */
   confirmSwapIn (prepared, fundedTxHex) {
     if (!prepared || !prepared.htlc || !prepared.body) throw new Error('ChannelBook: swap is not prepared');
+    if (!this._confirmations) {
+      throw new Error('ChannelBook: swap-in needs a confirmations source (confirmations option)');
+    }
     const bitcoin = require('bitcoinjs-lib');
     let tx;
     try {
@@ -708,20 +725,28 @@ open (opts = {}) {
       throw new Error('ChannelBook: funding transaction is not hex');
     }
     const want = Buffer.from(prepared.onchain.output);
+    const amountSats = prepared.htlc.amountSats;
     let paid = -1;
+    let matched = false;
     for (let i = 0; i < tx.outs.length; i++) {
       const script = tx.outs[i].script;
-      if (script && Buffer.from(script).equals(want)) {
-        paid = Number(tx.outs[i].value);
+      if (!script || !Buffer.from(script).equals(want)) continue;
+      matched = true;
+      const value = Number(tx.outs[i].value);
+      if (Number.isSafeInteger(value) && value >= amountSats) {
+        paid = value;
         break;
       }
     }
-    if (paid < 0) throw new Error('ChannelBook: funding tx does not pay the on-chain HTLC');
-    if (!Number.isSafeInteger(paid) || paid < prepared.htlc.amountSats) {
-      throw new Error('ChannelBook: funding tx pays less than amountSats');
+    if (!matched) throw new Error('ChannelBook: funding tx does not pay the on-chain HTLC');
+    if (paid < 0) throw new Error('ChannelBook: funding tx pays less than amountSats');
+    const depth = Number(this._confirmations(tx.getId()));
+    if (!Number.isSafeInteger(depth) || depth < 1) {
+      throw new Error('ChannelBook: funding tx is not confirmed');
     }
     const session = this._openSession(prepared.counterparty);
     this.publish(prepared.body, session);
+    if (session.state.outbox) session.state.outbox.hold = false;
     return prepared;
   }
 

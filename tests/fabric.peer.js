@@ -1984,7 +1984,7 @@ describe('@fabric/core/types/peer', function () {
       it('CONTRACT_PUBLISH Beacon/ARC members.signers rejects non-validator front-run', function () {
         const peer = new Peer({ listen: false, peersDb: null });
         const Key = require('../types/key');
-        const { beaconContractDefinition } = require('../functions/beaconContractDefinition');
+        const { beaconContractDefinition } = require('../types/beacon');
         const owner = new Key();
         const attacker = new Key();
         const ownerPub = String(owner.pubkey).toLowerCase();
@@ -3096,3 +3096,1395 @@ describe('@fabric/core Peer P2P_MUSIG_*', function () {
     });
   });
 });
+
+// Moved from tests/protocol-v1/noise.typed-storm.js.
+{
+
+/**
+ * Strict Protocol V1 — live TCP+NOISE storm of typed, signed Fabric Messages.
+ * Extends chaosPeers: uses first-class opcodes (not only P2P_BASE_MESSAGE).
+ */
+
+const assert = require('assert');
+const crypto = require('crypto');
+const { describe, it, afterEach } = require('mocha');
+
+const Message = require('../types/message');
+const Peer = require('../types/peer');
+const { fuzzPeerChaosIterations } = require('./fuzz/helpers');
+const {
+  NODEB,
+  hubBaseSettings,
+  memberBaseSettings,
+  waitUntil,
+  getFreePort
+} = require('./helpers/peer');
+const { BASE_V1_TYPES, defaultOkBody, signFrame, signUnknownOpcode } = require('./helpers/peer');
+
+function connectionKeys (peer) {
+  return Object.keys(peer.connections || {});
+}
+
+function writeFabric (peer, label, buf) {
+  const keys = connectionKeys(peer);
+  assert.ok(keys.length >= 1, `${label}: expected an open Fabric connection`);
+  const conn = peer.connections[keys[0]];
+  assert.ok(conn && typeof conn._writeFabric === 'function', `${label}: missing _writeFabric`);
+  conn._writeFabric(buf);
+}
+
+function typedBody (type, i) {
+  return defaultOkBody(type, {
+    nonce: `noise-${type}-${i}`,
+    host: `203.0.113.${(i % 200) + 1}`,
+    port: 20000 + (i % 1000)
+  });
+}
+
+describe('protocol-v1 live NOISE typed storm', function () {
+  this.timeout(180000);
+
+  const peers = [];
+
+  afterEach(async function () {
+    for (const p of peers.splice(0)) {
+      try {
+        if (p && typeof p.stop === 'function') await p.stop();
+      } catch (err) {
+        console.warn('[PROTOCOL-V1:NOISE] cleanup stop:', err && err.message);
+      }
+    }
+  });
+
+  it('bidirectional typed opcode storm keeps session up and bounds candidates', async function () {
+    const port = await getFreePort();
+    const hub = new Peer(hubBaseSettings(port, {
+      debug: false,
+      reconnectToKnownPeers: false,
+      peering: { maxCandidates: 16 },
+      constraints: { peers: { max: 32 } }
+    }));
+    const client = new Peer(memberBaseSettings(hub, NODEB, {
+      debug: false,
+      reconnectToKnownPeers: false,
+      peering: { maxCandidates: 16 }
+    }));
+    peers.push(hub, client);
+
+    const hardErrors = [];
+    const onHard = (name) => (err) => {
+      const msg = err && (err.message || String(err));
+      if (msg && /Attempted to write to a closed|ECONNRESET|EPIPE/i.test(msg)) return;
+      hardErrors.push({ name, msg });
+    };
+    hub.on('error', onHard('hub'));
+    client.on('error', onHard('client'));
+
+    await hub.start();
+    await client.start();
+
+    await waitUntil(
+      () => connectionKeys(hub).length >= 1 && connectionKeys(client).length >= 1,
+      30000
+    );
+
+    const n = fuzzPeerChaosIterations(80);
+    const types = BASE_V1_TYPES.filter((t) => t !== 'P2P_SESSION_OFFER');
+
+    for (let i = 0; i < n; i++) {
+      const sender = (i % 2 === 0) ? hub : client;
+      const label = sender === hub ? 'hub' : 'client';
+      const roll = crypto.randomInt(0, 10);
+      let buf;
+      if (roll === 0) {
+        buf = signUnknownOpcode(sender.key, 0x00abcdef + (i % 16), { i }).toBuffer();
+      } else {
+        const type = types[i % types.length];
+        buf = signFrame(sender.key, type, typedBody(type, i)).toBuffer();
+      }
+      writeFabric(sender, label, buf);
+      if ((i & 7) === 7) await new Promise((r) => setImmediate(r));
+    }
+
+    assert.strictEqual(hardErrors.length, 0, `unexpected peer errors: ${JSON.stringify(hardErrors)}`);
+    assert.ok(connectionKeys(hub).length >= 1, 'hub connection dropped during typed storm');
+    assert.ok(connectionKeys(client).length >= 1, 'client connection dropped during typed storm');
+    assert.ok(hub.candidates.length <= 16, 'hub candidates exceeded cap');
+    assert.ok(client.candidates.length <= 16, 'client candidates exceeded cap');
+
+    await hub.stop();
+    await client.stop();
+  });
+
+  it('typed storm does not treat UNKNOWN_MESSAGE as P2P_BASE_MESSAGE on the wire', async function () {
+    const port = await getFreePort();
+    const hub = new Peer(hubBaseSettings(port, { debug: false, reconnectToKnownPeers: false }));
+    const client = new Peer(memberBaseSettings(hub, NODEB, { debug: false, reconnectToKnownPeers: false }));
+    peers.push(hub, client);
+
+    await hub.start();
+    await client.start();
+    await waitUntil(
+      () => connectionKeys(hub).length >= 1 && connectionKeys(client).length >= 1,
+      30000
+    );
+
+    const unk = signUnknownOpcode(client.key, 0x00abcdef, { live: true });
+    assert.strictEqual(Message.fromBuffer(unk.toBuffer()).type, 'UNKNOWN_MESSAGE');
+    writeFabric(client, 'client', unk.toBuffer());
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.ok(connectionKeys(hub).length >= 1);
+    assert.ok(connectionKeys(client).length >= 1);
+
+    await hub.stop();
+    await client.stop();
+  });
+});
+}
+
+// Moved from tests/protocol-v1/collusion.mesh.js.
+{
+
+/**
+ * Strict Protocol V1 — multi-peer collusion: amplify budgets, forwarder non-ban, candidate Sybil FIFO.
+ */
+
+const assert = require('assert');
+const { describe, it } = require('mocha');
+const Message = require('../types/message');
+const {
+  offlinePeer,
+  wireConn,
+  signFrame,
+  defaultOkBody,
+  Key
+} = require('./helpers/peer');
+
+describe('protocol-v1 collusion mesh', function () {
+  it('independent origins cannot share gossip budgets to amplify past per-origin cap', function () {
+    const peer = offlinePeer({
+      gossip: { maxRelaysPerOriginPerMinute: 2 },
+      constraints: { peers: { max: 32 } }
+    });
+    const sink = '127.0.0.1:19099';
+    const sinkWrites = [];
+    peer.connections[sink] = wireConn(sinkWrites);
+
+    const origins = [];
+    for (let i = 0; i < 3; i++) {
+      const author = new Key();
+      const name = `127.0.0.1:${19100 + i}`;
+      peer.connections[name] = wireConn([]);
+      peer.peers[name] = { publicKey: author.pubkey };
+      origins.push({ name, author });
+    }
+
+    for (const { name, author } of origins) {
+      for (let n = 0; n < 4; n++) {
+        const body = defaultOkBody('P2P_PEER_GOSSIP', { nonce: `${name}-${n}` });
+        const wire = signFrame(author, 'P2P_PEER_GOSSIP', body).toBuffer();
+        peer._handleFabricMessage(wire, { name }, null);
+      }
+    }
+
+    // 3 origins × 2 budget = 6 relays max to sink
+    assert.ok(sinkWrites.length <= 6, `expected ≤6 gossip relays, got ${sinkWrites.length}`);
+    assert.ok(sinkWrites.length >= 3, 'each origin should relay at least once');
+  });
+
+  it('foreign-signed RELAY with bad nested inner does not ban honest forwarder', function () {
+    const peer = offlinePeer({
+      peerScore: { maxRelayNestDepth: 1, banTtlMs: 60000 }
+    });
+    const attacker = new Key();
+    const forwarder = new Key();
+    const a = '127.0.0.1:19200';
+    let destroyed = false;
+    peer.connections[a] = {
+      _writeFabric () {},
+      destroy () { destroyed = true; }
+    };
+    peer.connections['127.0.0.1:19201'] = wireConn([]);
+    peer._addressToId[a] = 'honest-fwd';
+    peer._state.peers = {
+      'honest-fwd': { id: 'honest-fwd', address: a, score: 220, publicKey: forwarder.pubkey }
+    };
+    peer.peers[a] = { publicKey: forwarder.pubkey };
+
+    const leaf = signFrame(attacker, 'P2P_PING', { nest: true });
+    const mid = Message.fromVector(['P2P_RELAY', leaf.toBuffer()]).signWithKey(attacker);
+    const outer = Message.fromVector(['P2P_RELAY', mid.toBuffer()]).signWithKey(attacker);
+    peer._handleFabricMessage(outer.toBuffer(), { name: a }, null);
+
+    assert.strictEqual(destroyed, false);
+    assert.strictEqual(peer._isPeerBanned(a), false);
+    assert.strictEqual(peer._state.peers['honest-fwd'].score, 220);
+  });
+
+  it('candidate Sybil flood is FIFO-capped across announce + peering offer', function () {
+    const peer = offlinePeer({
+      peering: { maxCandidates: 3 },
+      constraints: { peers: { max: 32 } }
+    });
+
+    for (let i = 0; i < 5; i++) {
+      const author = new Key();
+      const origin = `127.0.0.1:${19300 + i}`;
+      peer.connections[origin] = wireConn([]);
+      peer.peers[origin] = { publicKey: author.pubkey };
+      const type = (i % 2 === 0) ? 'P2P_PEERING_OFFER' : 'P2P_PEER_ANNOUNCE';
+      const body = type === 'P2P_PEERING_OFFER'
+        ? { transport: 'fabric', host: `198.51.100.${i + 1}`, port: 7777, peeringHop: 5 }
+        : { host: `198.51.100.${i + 1}`, port: 7777 };
+      peer._handleFabricMessage(
+        signFrame(author, type, body).toBuffer(),
+        { name: origin },
+        null
+      );
+    }
+
+    assert.strictEqual(peer.candidates.length, 3);
+    const hosts = peer.candidates.map((c) => c.host).sort();
+    // Newest three of 198.51.100.1..5 → .3 .4 .5
+    assert.deepStrictEqual(hosts, ['198.51.100.3', '198.51.100.4', '198.51.100.5']);
+  });
+
+  it('five-origin chat storm stays within per-origin relay budgets', function () {
+    const peer = offlinePeer({
+      chat: { maxRelaysPerOriginPerMinute: 2 },
+      constraints: { peers: { max: 64 } }
+    });
+    const sink = '127.0.0.1:19499';
+    const sinkWrites = [];
+    peer.connections[sink] = wireConn(sinkWrites);
+
+    let chats = 0;
+    peer.on('chat', () => { chats++; });
+
+    for (let i = 0; i < 5; i++) {
+      const author = new Key();
+      const name = `127.0.0.1:${19400 + i}`;
+      peer.connections[name] = wireConn([]);
+      peer.peers[name] = { publicKey: author.pubkey };
+      for (let n = 0; n < 4; n++) {
+        peer._handleFabricMessage(
+          signFrame(author, 'P2P_CHAT_MESSAGE', `storm-${i}-${n}`).toBuffer(),
+          { name },
+          null
+        );
+      }
+    }
+
+    assert.strictEqual(chats, 20, 'all chats emit locally');
+    assert.ok(sinkWrites.length <= 10, `expected ≤10 chat relays (5×2), got ${sinkWrites.length}`);
+  });
+});
+}
+
+// Moved from tests/protocol-v1/contract-ops.delivery.js.
+{
+
+/**
+ * Strict Protocol V1 — CONTRACT_MESSAGE forbidden ops × delivery trust boundary.
+ */
+
+const assert = require('assert');
+const { describe, it } = require('mocha');
+const Message = require('../types/message');
+const { PEER_SCORE_CONTRACT_OPS_FORBIDDEN_PENALTY } = require('../constants');
+const {
+  offlinePeer,
+  signFrame,
+  deliver,
+  assertLocalObserve,
+  peelReadyPeer,
+  Key
+} = require('./helpers/peer');
+
+function seedContractNamespace (peer, contractId, ownerKey) {
+  const ownerPub = String(ownerKey.pubkey).toLowerCase();
+  peer._state.content.contracts = peer._state.content.contracts || {};
+  peer._state.content.contracts[contractId] = { value: 1 };
+  peer._mergeContractPatchAllowList(contractId, {
+    parties: [ownerPub]
+  }, ownerPub);
+}
+
+function forbiddenOpsBody (contractId) {
+  return {
+    contract: contractId,
+    ops: [{ op: 'replace', path: '/value', value: 99 }]
+  };
+}
+
+describe('protocol-v1 CONTRACT_MESSAGE forbidden ops', function () {
+  this.timeout(30000);
+
+  it('direct: hard-punishes attributable TCP peer and does not apply ops', function () {
+    const peer = offlinePeer({ peerScore: { banTtlMs: 60000 } });
+    const owner = new Key();
+    const attacker = new Key();
+    const contractId = 'v1-ops-direct';
+    seedContractNamespace(peer, contractId, owner);
+
+    const originName = '127.0.0.1:17700';
+    const inner = signFrame(attacker, 'CONTRACT_MESSAGE', forbiddenOpsBody(contractId));
+    let emits = 0;
+    peer.on('contract:message', () => { emits++; });
+
+    const { after } = deliver({
+      peer,
+      inner,
+      mode: 'direct',
+      authorKey: attacker,
+      originName,
+      otherEdges: ['127.0.0.1:17701']
+    });
+
+    assert.strictEqual(peer._state.content.contracts[contractId].value, 1);
+    assert.strictEqual(emits, 0);
+    assert.strictEqual(after.banned, true);
+    assert.ok(after.destroyed || after.banned);
+    const reg = peer._state.peers[peer._addressToId[originName]];
+    assert.ok(reg.score <= 200 - PEER_SCORE_CONTRACT_OPS_FORBIDDEN_PENALTY);
+  });
+
+  it('foreignRelay: does not ban honest forwarder or apply ops', function () {
+    const peer = offlinePeer({ peerScore: { banTtlMs: 60000 } });
+    const owner = new Key();
+    const attacker = new Key();
+    const contractId = 'v1-ops-relay';
+    seedContractNamespace(peer, contractId, owner);
+
+    const originName = '127.0.0.1:17710';
+    const inner = signFrame(attacker, 'CONTRACT_MESSAGE', forbiddenOpsBody(contractId));
+    let emits = 0;
+    peer.on('contract:message', () => { emits++; });
+
+    const { before, after, edgeWrites } = deliver({
+      peer,
+      inner,
+      mode: 'foreignRelay',
+      authorKey: attacker,
+      originName,
+      otherEdges: ['127.0.0.1:17711']
+    });
+
+    assert.strictEqual(peer._state.content.contracts[contractId].value, 1);
+    assert.strictEqual(emits, 0);
+    assertLocalObserve(before, after, { allowMesh: true });
+    for (const bufs of Object.values(edgeWrites)) {
+      if (bufs.length === 1) {
+        assert.strictEqual(Message.fromBuffer(bufs[0]).type, 'P2P_RELAY');
+      }
+    }
+  });
+
+  it('peel: does not ban honest last hop or apply ops', function () {
+    const { peer, destKey } = peelReadyPeer({ peerScore: { banTtlMs: 60000 } });
+    const owner = new Key();
+    const attacker = new Key();
+    const contractId = 'v1-ops-peel';
+    seedContractNamespace(peer, contractId, owner);
+
+    const originName = '127.0.0.1:17720';
+    const inner = signFrame(attacker, 'CONTRACT_MESSAGE', forbiddenOpsBody(contractId));
+    let emits = 0;
+    peer.on('contract:message', () => { emits++; });
+
+    const { before, after } = deliver({
+      peer,
+      inner,
+      mode: 'peel',
+      authorKey: attacker,
+      destKey,
+      originName,
+      otherEdges: ['127.0.0.1:17721']
+    });
+
+    assert.strictEqual(peer._state.content.contracts[contractId].value, 1);
+    assert.strictEqual(emits, 0);
+    assertLocalObserve(before, after, { allowMesh: false });
+  });
+
+  it('authorized party may patch on direct without ban', function () {
+    const peer = offlinePeer();
+    const owner = new Key();
+    const contractId = 'v1-ops-ok';
+    seedContractNamespace(peer, contractId, owner);
+
+    const originName = '127.0.0.1:17730';
+    const inner = signFrame(owner, 'CONTRACT_MESSAGE', forbiddenOpsBody(contractId));
+    let emits = 0;
+    peer.on('contract:message', () => { emits++; });
+
+    const { after } = deliver({
+      peer,
+      inner,
+      mode: 'direct',
+      authorKey: owner,
+      originName,
+      otherEdges: ['127.0.0.1:17731']
+    });
+
+    assert.strictEqual(peer._state.content.contracts[contractId].value, 99);
+    assert.strictEqual(emits, 1);
+    assert.strictEqual(after.banned, false);
+    assert.strictEqual(after.destroyed, false);
+  });
+});
+}
+
+// Moved from tests/protocol-v1/musig2.delivery.js.
+{
+
+const assert = require('assert');
+const { describe, it } = require('mocha');
+const {
+  deliver,
+  peelReadyPeer,
+  signFrame,
+  assertLocalObserve,
+  Key
+} = require('./helpers/peer');
+
+describe('protocol-v1 P2P_MUSIG_* delivery', function () {
+  it('peel and foreignRelay START do not create a session', function () {
+    const { peer, destKey } = peelReadyPeer();
+    const author = new Key();
+    const body = {
+      sessionId: Buffer.alloc(32, 1).toString('hex'),
+      msg: Buffer.from('v1-musig').toString('hex'),
+      pubkeys: Buffer.concat([
+        Buffer.from(author.pubkey, 'hex'),
+        Buffer.from(destKey.pubkey, 'hex')
+      ]).toString('hex'),
+      pubnonce: Buffer.concat([
+        Buffer.from(author.pubkey, 'hex'),
+        Buffer.from(author.pubkey, 'hex')
+      ]).toString('hex'),
+      purpose: 'v1'
+    };
+    const inner = signFrame(author, 'P2P_MUSIG_START', body);
+    for (const mode of ['peel', 'foreignRelay']) {
+      const beforeSize = peer._musigSessions.size;
+      const result = deliver({
+        peer,
+        inner,
+        mode,
+        authorKey: author,
+        destKey,
+        originName: `127.0.0.1:${mode === 'peel' ? 18001 : 18002}`
+      });
+      assert.strictEqual(peer._musigSessions.size, beforeSize, `${mode} must not open a session`);
+      assertLocalObserve(result.before, result.after, {
+        allowMesh: mode === 'foreignRelay'
+      });
+    }
+  });
+});
+}
+
+// Moved from tests/fabric.peer.wire.js.
+{
+
+const assert = require('assert');
+const net = require('net');
+const { PassThrough } = require('stream');
+
+const Document = require('../types/document');
+const Message = require('../types/message');
+const Peer = require('../types/peer');
+const {
+  HEADER_SIZE,
+  MAX_MESSAGE_SIZE,
+  MAX_FRAME_BYTES,
+  MAX_DOCUMENT_ID_LENGTH,
+  INVENTORY_RESPONSE_PAGE_BYTES
+} = require('../constants');
+const { paginateInventoryItems } = require('../types/documentBook');
+const {
+  NODEB,
+  offlinePeerSettings,
+  hubBaseSettings,
+  memberBaseSettings,
+  waitUntil,
+  getFreePort
+} = require('./helpers/peer');
+const crypto = require('crypto');
+const WireReplayFilter = require('../types/peer').WireReplayFilter;
+const { BITCOIN_L1_BLOCK_BYTES, BITCOIN_L1_BLOCK_INTERVAL_MS, MAX_PEERS } = require('../constants');
+const { aggregatePeerBandwidth, peerBandwidthByteLength, peerBandwidthSnapshot, perPeerBandwidthBudgetBytes, recordPeerBandwidth } = require('../types/peer');
+
+function offlinePeer (overrides = {}) {
+  return new Peer(offlinePeerSettings(overrides));
+}
+
+function frameOfBodyBytes (bytes) {
+  return Message.fromVector(['P2P_BASE_MESSAGE', 'x'.repeat(bytes)]).toBuffer();
+}
+
+function sealedLikeItem (id, blobCount) {
+  const blobs = [];
+  for (let i = 0; i < blobCount; i++) {
+    blobs.push({ index: i, hash: i.toString(16).padStart(64, '0'), size: 24576, rateSats: 716 });
+  }
+  return {
+    id,
+    contentHash: 'ab'.repeat(32),
+    rateSats: 716 * blobCount,
+    blobTotal: blobCount,
+    blobs,
+    documentBlobIndex: { root: 'cd'.repeat(32), leavesInline: true, blobs: blobs.map((b) => b.hash) }
+  };
+}
+
+function smallItems (count) {
+  const items = [];
+  for (let i = 0; i < count; i++) {
+    items.push({ id: `doc-${i}`, contentHash: 'ef'.repeat(32), rateSats: 1000 + i, note: 'n'.repeat(400) });
+  }
+  return items;
+}
+
+function parsePages (writes) {
+  return writes.map((buf) => {
+    const msg = Message.fromBuffer(buf);
+    assert.strictEqual(msg.type, 'P2P_INVENTORY_RESPONSE');
+    const parsed = Message.tryParseLegacyBody(msg);
+    assert.ok(parsed.ok && parsed.encoding === 'fields');
+    return parsed.value;
+  });
+}
+
+function socketClosed (socket, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    if (socket.destroyed) return resolve();
+    const timer = setTimeout(() => reject(new Error(`socket still open after ${timeoutMs}ms`)), timeoutMs);
+    socket.once('close', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+describe('@fabric/core Peer wire limits', function () {
+  this.timeout(60000);
+
+  describe('DocumentBook.paginateInventoryItems', function () {
+    it('packs small items into pages under the byte budget', function () {
+      const items = smallItems(200);
+      const { pages, skipped } = paginateInventoryItems(items, { pageBytes: 8192 });
+      assert.strictEqual(skipped.length, 0);
+      assert.ok(pages.length > 1);
+      for (const page of pages) assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 8192);
+      assert.deepStrictEqual(pages.flat(), items);
+    });
+
+    it('splits a many-blob item into blobsPartial slices that merge back', function () {
+      const item = sealedLikeItem('sealed-installer', 400);
+      const { pages, skipped } = paginateInventoryItems([item], { pageBytes: 4096 });
+      assert.strictEqual(skipped.length, 0);
+      assert.ok(pages.length > 1);
+      const slices = pages.flat();
+      for (const page of pages) assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 4096);
+      for (const slice of slices) {
+        assert.strictEqual(slice.id, item.id);
+        assert.strictEqual(slice.blobsPartial, true);
+        assert.strictEqual(slice.blobTotal, 400);
+        assert.strictEqual(slice.documentBlobIndex.root, item.documentBlobIndex.root);
+        assert.strictEqual(slice.documentBlobIndex.leavesInline, false);
+      }
+      assert.deepStrictEqual(slices.flatMap((s) => s.blobs), item.blobs);
+    });
+
+    it('skips an item that cannot fit even one blob per page', function () {
+      const item = { id: 'huge', note: 'z'.repeat(5000) };
+      const { pages, skipped } = paginateInventoryItems([item, { id: 'ok' }], { pageBytes: 1024 });
+      assert.deepStrictEqual(skipped, [item]);
+      assert.deepStrictEqual(pages, [[{ id: 'ok' }]]);
+    });
+  });
+
+  describe('inventory response pagination', function () {
+    function collect (peer, name, remoteCap) {
+      const writes = [];
+      const conn = { _writeFabric (buf) { writes.push(Buffer.from(buf)); return true; } };
+      if (remoteCap) conn._fabricRemoteMaxFrameBytes = remoteCap;
+      peer.connections[name] = conn;
+      return writes;
+    }
+
+    // A peer may advertise a cap below ours; pages must fit either.
+    for (const [label, cap] of [['full-size', MAX_FRAME_BYTES], ['small-cap', 4096]]) {
+      it(`pages fit a ${label} peer's frame cap and merge to the original items`, function () {
+        const peer = offlinePeer();
+        const writes = collect(peer, '127.0.0.1:1', cap);
+        // The sealed item is larger than one full-size page, so it must be sliced.
+        const items = smallItems(150).concat([sealedLikeItem('sealed', 700)]);
+        assert.strictEqual(peer._sendLocalInventoryDocumentsWireResponse('127.0.0.1:1', items), true);
+        assert.ok(writes.length > 1);
+        for (const buf of writes) assert.ok(buf.length <= cap, `${buf.length} > ${cap}`);
+        const pages = parsePages(writes);
+        const inventoryId = pages[0].inventoryId;
+        assert.match(inventoryId, /^[0-9a-f]{16}$/);
+        pages.forEach((page, i) => {
+          assert.strictEqual(page.kind, 'documents');
+          assert.strictEqual(page.inventoryId, inventoryId);
+          assert.strictEqual(page.page, i + 1);
+          assert.strictEqual(page.pages, pages.length);
+        });
+        const received = pages.flatMap((p) => p.items);
+        const plain = received.filter((it) => !it.blobsPartial);
+        assert.deepStrictEqual(plain, items.slice(0, 150));
+        const slices = received.filter((it) => it.blobsPartial);
+        assert.deepStrictEqual(slices.flatMap((s) => s.blobs), items[150].blobs);
+      });
+    }
+
+    it('keeps the page budget inside INVENTORY_RESPONSE_PAGE_BYTES without a known remote cap', function () {
+      const peer = offlinePeer();
+      const writes = collect(peer, '127.0.0.1:2');
+      peer._sendLocalInventoryDocumentsWireResponse('127.0.0.1:2', smallItems(400));
+      for (const buf of writes) assert.ok(buf.length - HEADER_SIZE <= INVENTORY_RESPONSE_PAGE_BYTES + 256);
+    });
+
+    it('sends one empty page when allowEmpty is set', function () {
+      const peer = offlinePeer();
+      const writes = collect(peer, '127.0.0.1:3', 4096);
+      assert.strictEqual(peer._sendLocalInventoryDocumentsWireResponse('127.0.0.1:3', [], { allowEmpty: true }), true);
+      const pages = parsePages(writes);
+      assert.strictEqual(pages.length, 1);
+      assert.deepStrictEqual(pages[0].items, []);
+      assert.strictEqual(pages[0].pages, 1);
+    });
+  });
+
+  describe('frame-size negotiation', function () {
+    function noisePair () {
+      return { encrypt: new PassThrough(), decrypt: new PassThrough() };
+    }
+
+    it('treats a session without maxFrameBytes as a full-size peer', function () {
+      const peer = offlinePeer();
+      const stream = noisePair();
+      peer.connections['127.0.0.1:9'] = { _noiseClient: stream };
+      assert.strictEqual(peer._recordRemoteFrameCap('127.0.0.1:9', { challenge: 'x' }), MAX_FRAME_BYTES);
+      assert.strictEqual(stream._fabricRemoteMaxFrameBytes, MAX_FRAME_BYTES);
+      const sent = [];
+      stream.encrypt.on('data', (chunk) => sent.push(chunk.length));
+      assert.strictEqual(peer._writeFabric(frameOfBodyBytes(MAX_MESSAGE_SIZE), stream), true);
+      assert.deepStrictEqual(sent, [MAX_FRAME_BYTES]);
+    });
+
+    it('a full-size frame fits one Noise transport message', function () {
+      const { NOISE_MAX_MESSAGE_BYTES, NOISE_MAC_BYTES } = require('../constants');
+      assert.ok(MAX_FRAME_BYTES + NOISE_MAC_BYTES <= NOISE_MAX_MESSAGE_BYTES);
+      assert.strictEqual(frameOfBodyBytes(MAX_MESSAGE_SIZE).length, MAX_FRAME_BYTES);
+    });
+
+    it('refuses frames over a smaller cap the remote advertised', function () {
+      const peer = offlinePeer();
+      const stream = noisePair();
+      peer.connections['127.0.0.1:11'] = { _noiseClient: stream };
+      assert.strictEqual(peer._recordRemoteFrameCap('127.0.0.1:11', { maxFrameBytes: 4096 }), 4096);
+      const warnings = [];
+      peer.on('warning', (w) => warnings.push(String(w)));
+      assert.strictEqual(peer._writeFabric(frameOfBodyBytes(4096 - HEADER_SIZE), stream), true);
+      assert.strictEqual(peer._writeFabric(frameOfBodyBytes(4096 - HEADER_SIZE + 1), stream), false);
+      assert.ok(warnings.some((w) => w.includes('over remote frame cap 4096')), warnings.join(' | '));
+    });
+
+    it('emits documentDeliveryRefused when a blob frame exceeds the cap a peer advertised', function () {
+      const peer = offlinePeer();
+      const writes = [];
+      peer.connections['127.0.0.1:12'] = {
+        _fabricRemoteMaxFrameBytes: 4096,
+        _writeFabric (buf) { writes.push(buf); return true; }
+      };
+      peer._publishDocument('doc-cap', 'x'.repeat(20000), 0);
+      writes.length = 0; // publishing announces the document; only the delivery counts here
+      const refused = [];
+      peer.on('documentDeliveryRefused', (ev) => refused.push(ev));
+      peer.on('warning', () => {});
+      assert.strictEqual(peer._sendP2pFileSendToPeer('doc-cap', '127.0.0.1:12'), false);
+      assert.strictEqual(writes.length, 0);
+      assert.ok(refused.length >= 1);
+      assert.strictEqual(refused[0].documentId, 'doc-cap');
+      assert.strictEqual(refused[0].remoteCap, 4096);
+      assert.ok(refused[0].frameBytes > 4096);
+    });
+
+    it('refuses a many-blob document once per peer, not once per blob', function () {
+      const peer = offlinePeer();
+      const writes = [];
+      peer.connections['127.0.0.1:13'] = {
+        _fabricRemoteMaxFrameBytes: 4096,
+        _writeFabric (buf) { writes.push(buf); return true; }
+      };
+      peer._state.content.documents = { 'doc-many': 'y'.repeat(4 * Document.CHUNK_BYTES) };
+      const refused = [];
+      const warnings = [];
+      peer.on('documentDeliveryRefused', (ev) => refused.push(ev));
+      peer.on('warning', (w) => warnings.push(String(w)));
+      assert.strictEqual(peer._sendP2pFileSendToPeer('doc-many', '127.0.0.1:13'), false);
+      assert.strictEqual(writes.length, 0);
+      assert.strictEqual(refused.length, 1);
+      assert.strictEqual(warnings.filter((w) => w.includes('Not delivering doc-many')).length, 1);
+    });
+
+    it('refuses a sealed many-blob document once per peer', function () {
+      const peer = offlinePeer();
+      const writes = [];
+      peer.connections['127.0.0.1:14'] = {
+        _fabricRemoteMaxFrameBytes: 4096,
+        _writeFabric (buf) { writes.push(buf); return true; }
+      };
+      const doc = Document.seal(Buffer.alloc(3 * Document.SEALED_CHUNK_BYTES, 5));
+      assert.ok(doc.blobs.length > 1);
+      const refused = [];
+      peer.on('documentDeliveryRefused', (ev) => refused.push(ev));
+      peer.on('warning', () => {});
+      assert.strictEqual(peer._sendSealedBlobsToPeer(doc, 'doc-sealed', '127.0.0.1:14', { revealKey: true }), false);
+      assert.strictEqual(writes.length, 0);
+      assert.strictEqual(refused.length, 1);
+      assert.strictEqual(refused[0].documentId, 'doc-sealed');
+    });
+
+    it('clamps an advertised cap to MAX_FRAME_BYTES', function () {
+      const peer = offlinePeer();
+      const stream = noisePair();
+      peer.connections['127.0.0.1:10'] = { _noiseHandler: stream };
+      assert.strictEqual(peer._recordRemoteFrameCap('127.0.0.1:10', { maxFrameBytes: 10 * MAX_FRAME_BYTES }), MAX_FRAME_BYTES);
+      assert.strictEqual(peer._recordRemoteFrameCap('127.0.0.1:10', { maxFrameBytes: 'big' }), MAX_FRAME_BYTES);
+      assert.strictEqual(peer._recordRemoteFrameCap('127.0.0.1:10', { maxFrameBytes: 8192 }), 8192);
+      assert.strictEqual(stream._fabricRemoteMaxFrameBytes, 8192);
+    });
+
+    it('advertises its own cap from maxMessageSize', function () {
+      assert.strictEqual(offlinePeer()._localMaxFrameBytes(), MAX_FRAME_BYTES);
+      assert.strictEqual(offlinePeer({ maxMessageSize: 1000 })._localMaxFrameBytes(), HEADER_SIZE + 1000);
+      assert.strictEqual(offlinePeer({ maxMessageSize: 10 * MAX_MESSAGE_SIZE })._localMaxFrameBytes(), MAX_FRAME_BYTES);
+    });
+  });
+
+  describe('document id cap', function () {
+    const longId = 'd'.repeat(MAX_DOCUMENT_ID_LENGTH + 1);
+
+    it('requestDocument refuses ids over MAX_DOCUMENT_ID_LENGTH', function () {
+      const peer = offlinePeer();
+      const writes = [];
+      peer.connections['127.0.0.1:20'] = { _writeFabric (buf) { writes.push(buf); return true; } };
+      assert.strictEqual(peer.requestDocument(longId, '127.0.0.1:20'), false);
+      assert.strictEqual(writes.length, 0);
+    });
+
+    it('_publishDocument refuses ids over MAX_DOCUMENT_ID_LENGTH', function () {
+      const peer = offlinePeer();
+      assert.strictEqual(peer._publishDocument(longId, 'body'), false);
+      assert.ok(!peer._state.content.documents || !peer._state.content.documents[longId]);
+      peer._publishDocument('d'.repeat(MAX_DOCUMENT_ID_LENGTH), 'body');
+      assert.strictEqual(peer._state.content.documents['d'.repeat(MAX_DOCUMENT_ID_LENGTH)], 'body');
+    });
+
+    it('ignores DOCUMENT_REQUEST for an over-long id', function () {
+      const peer = offlinePeer({ autoFulfillDocumentRequests: true });
+      peer._state.content.documents = { [longId]: 'x' };
+      const warnings = [];
+      peer.on('warning', (w) => warnings.push(String(w)));
+      const writes = [];
+      peer.connections['127.0.0.1:21'] = { _writeFabric (buf) { writes.push(buf); return true; } };
+      peer._handleDocumentRequestWire({ data: JSON.stringify({ document: longId }) }, { name: '127.0.0.1:21' }, null);
+      assert.ok(warnings.some((w) => w.includes('invalid document id')), warnings.join(' | '));
+      assert.strictEqual(writes.length, 0);
+    });
+  });
+
+  describe('live NOISE transport', function () {
+    let hub = null;
+    let member = null;
+
+    afterEach(async function () {
+      for (const peer of [member, hub]) {
+        if (peer) await peer.stop().catch(() => {});
+      }
+      hub = null;
+      member = null;
+    });
+
+    async function startHub (overrides = {}) {
+      const port = await getFreePort();
+      hub = new Peer(hubBaseSettings(port, overrides));
+      hub.on('error', () => {});
+      hub.on('warning', () => {});
+      await hub.start();
+      return port;
+    }
+
+    function dial (port) {
+      return new Promise((resolve, reject) => {
+        const socket = net.connect(port, '127.0.0.1', () => resolve(socket));
+        socket.on('error', () => {});
+        socket.once('error', reject);
+      });
+    }
+
+    it('drops a raw client announcing a huge NOISE message without allocating it', async function () {
+      const port = await startHub();
+      const socket = await dial(port);
+      const before = process.memoryUsage().arrayBuffers;
+      // varint(0xFFFFFFFF): announces a 4 GiB handshake message.
+      socket.write(Buffer.from([0xff, 0xff, 0xff, 0xff, 0x0f]));
+      await socketClosed(socket, 5000);
+      assert.ok(process.memoryUsage().arrayBuffers - before < 16 * 1024 * 1024);
+    });
+
+    it('enforces an absolute handshake deadline against a trickling client', async function () {
+      const port = await startHub({ handshakeTimeout: 400 });
+      const socket = await dial(port);
+      // Announce a 1000-byte handshake message, then trickle bytes to keep the idle timer alive.
+      socket.write(Buffer.from([0xe8, 0x07]));
+      const drip = setInterval(() => {
+        if (!socket.destroyed) socket.write(Buffer.from([0x00]));
+      }, 100);
+      const started = Date.now();
+      try {
+        await socketClosed(socket, 5000);
+      } finally {
+        clearInterval(drip);
+      }
+      assert.ok(Date.now() - started < 3000);
+    });
+
+    it('records MAX_FRAME_BYTES for both ends of a live session and carries a full frame', async function () {
+      const port = await startHub();
+      member = new Peer(memberBaseSettings(hub, NODEB));
+      member.on('error', () => {});
+      member.on('warning', () => {});
+      await member.start();
+
+      const capOf = (peer) => Object.values(peer.connections).map((c) => c && c._fabricRemoteMaxFrameBytes);
+      await waitUntil(() => capOf(hub).includes(MAX_FRAME_BYTES) && capOf(member).includes(MAX_FRAME_BYTES), 20000);
+
+      const arrived = [];
+      const handle = hub._handleFabricMessage;
+      hub._handleFabricMessage = function (buffer, ...rest) {
+        if (Buffer.isBuffer(buffer)) arrived.push(buffer.length);
+        return handle.call(this, buffer, ...rest);
+      };
+      const memberConn = Object.values(member.connections).find((c) => c && c._fabricRemoteMaxFrameBytes === MAX_FRAME_BYTES);
+      const frame = Message.fromVector(['P2P_BASE_MESSAGE', 'q'.repeat(MAX_MESSAGE_SIZE)]).signWithKey(member.key).toBuffer();
+      assert.strictEqual(frame.length, MAX_FRAME_BYTES);
+      assert.notStrictEqual(memberConn._writeFabric(frame), false);
+      await waitUntil(() => arrived.includes(MAX_FRAME_BYTES), 10000);
+    });
+  });
+});
+
+const h = (i) => crypto.createHash('sha256').update(String(i)).digest('hex');
+
+describe('@fabric/core/functions/wireReplayFilter', function () {
+  it('remembers hashes and does not report unseen ones', function () {
+    const f = new WireReplayFilter({ capacity: 1000 });
+    for (let i = 0; i < 1000; i++) f.add(h(i));
+    for (let i = 0; i < 1000; i++) assert.ok(f.has(h(i)), `seen ${i}`);
+    let fp = 0;
+    for (let i = 1000; i < 11000; i++) if (f.has(h(i))) fp++;
+    assert.ok(fp <= 2, `false positives ${fp}`);
+  });
+
+  it('keeps a flooded-out hash for a full generation after rotating on capacity', function () {
+    const f = new WireReplayFilter({ capacity: 100 });
+    f.add(h('victim'));
+    for (let i = 0; i < 150; i++) f.add(h(i));
+    assert.ok(f.has(h('victim')), 'still in the previous generation');
+  });
+
+  it('rotates and evicts on capacity', function () {
+    const f = new WireReplayFilter({ capacity: 1, now: () => 0 });
+    const victim = h('victim');
+    const first = f._current;
+    f.add(victim);
+    assert.ok(f._test(first, f._positions(victim)), 'in the current generation');
+    assert.ok(f.has(victim));
+    assert.strictEqual(f._previous, first);
+    assert.notStrictEqual(f._current, first);
+    f.add(h('other'));
+    assert.strictEqual(f._test(f._current, f._positions(victim)), false);
+    assert.strictEqual(f.has(victim), false);
+    assert.notStrictEqual(f._previous, first);
+  });
+
+  it('a repeated hash does not count toward rotation', function () {
+    const f = new WireReplayFilter({ capacity: 2, now: () => 0 });
+    f.add(h('victim'));
+    for (let i = 0; i < 4; i++) f.add(h('repeat'));
+    assert.ok(f.has(h('victim')));
+    for (let i = 0; i < 4; i++) f.add(h('repeat'));
+    assert.ok(f.has(h('victim')), 'still within two generations');
+  });
+
+  it('a saturating filter rotates on its fill and keeps admitting new frames', function () {
+    const f = new WireReplayFilter({ capacity: 100, falsePositiveRate: 0.8, now: () => 0 });
+    assert.strictEqual(f.falsePositiveRate, 0.5, 'the rate is capped');
+    assert.ok(f.maxSetBits < f.bits);
+    for (let i = 0; i < 5000; i++) {
+      f.add(h(i));
+      assert.ok(f._current.set <= f.maxSetBits + f.hashes, `generation fill ${f._current.set}`);
+    }
+    let seen = 0;
+    for (let i = 5000; i < 6000; i++) if (f.has(h(i))) seen++;
+    // Each generation calls at most about half of new frames seen.
+    assert.ok(seen < 850, `new frames taken for replays: ${seen}`);
+    for (let i = 4990; i < 5000; i++) assert.ok(f.has(h(i)), 'recent frames are still caught');
+  });
+
+  it('forgets after two windows', function () {
+    let now = 0;
+    const f = new WireReplayFilter({ capacity: 100, maxAgeMs: 1000, now: () => now });
+    f.add(h('x'));
+    now = 1500;
+    assert.ok(f.has(h('x')), 'previous generation');
+    now = 4000;
+    assert.strictEqual(f.has(h('x')), false);
+  });
+});
+
+describe('Peer wire replay filter', function () {
+  const Peer = require('../types/peer');
+  it('drops a frame replayed after the FIFO cache evicted it', function () {
+    const peer = new Peer({ listen: false, gossip: { maxWireHashCache: 2 } });
+    peer._rememberWireHash(h('old'));
+    peer._rememberWireHash(h('a'));
+    peer._rememberWireHash(h('b'));
+    assert.strictEqual(peer.messages[h('old')], undefined, 'evicted from the FIFO cache');
+    assert.ok(peer._wireReplayFilter.has(h('old')), 'still caught by the filter');
+  });
+
+  it('can be turned off', function () {
+    const peer = new Peer({ listen: false, gossip: { replayFilter: false } });
+    assert.strictEqual(peer._wireReplayFilter, null);
+  });
+});
+
+describe('@fabric/core/functions/peerBandwidth', function () {
+  it('splits the L1 1 MiB / 10 min window across MAX_PEERS', function () {
+    assert.strictEqual(BITCOIN_L1_BLOCK_BYTES, 1024 * 1024);
+    assert.strictEqual(BITCOIN_L1_BLOCK_INTERVAL_MS, 10 * 60 * 1000);
+    assert.strictEqual(MAX_PEERS, 32);
+    assert.strictEqual(perPeerBandwidthBudgetBytes(), 32768);
+    assert.strictEqual(perPeerBandwidthBudgetBytes(1024, 4), 256);
+    assert.strictEqual(perPeerBandwidthBudgetBytes(1024, 0.5), 1024);
+    assert.strictEqual(aggregatePeerBandwidth([], { maxPeers: 0.5 }).maxPeers, 1);
+  });
+
+  it('counts Buffer and numeric lengths', function () {
+    assert.strictEqual(peerBandwidthByteLength(Buffer.from('abcd')), 4);
+    assert.strictEqual(peerBandwidthByteLength(12.9), 12);
+    assert.strictEqual(peerBandwidthByteLength(null), 0);
+  });
+
+  it('rolls the window and snapshots budget share', function () {
+    const t0 = 1_000_000;
+    let slot = recordPeerBandwidth(null, 'in', 100, t0, 1000);
+    slot = recordPeerBandwidth(slot, 'out', 50, t0 + 10, 1000);
+    const snap = peerBandwidthSnapshot(slot, t0 + 10, {
+      windowMs: 1000,
+      budgetBytes: 200
+    });
+    assert.strictEqual(snap.bytesIn, 100);
+    assert.strictEqual(snap.bytesOut, 50);
+    assert.strictEqual(snap.windowBytes, 150);
+    assert.strictEqual(snap.overBudget, false);
+    slot = recordPeerBandwidth(slot, 'in', 100, t0 + 20, 1000);
+    const hot = peerBandwidthSnapshot(slot, t0 + 20, { windowMs: 1000, budgetBytes: 200 });
+    assert.strictEqual(hot.windowBytes, 250);
+    assert.strictEqual(hot.overBudget, true);
+    const rolled = recordPeerBandwidth(slot, 'out', 8, t0 + 2000, 1000);
+    assert.strictEqual(rolled.bytesIn, 200);
+    assert.strictEqual(rolled.windowBytesIn, 0);
+    assert.strictEqual(rolled.windowBytesOut, 8);
+  });
+
+  it('aggregates node-wide usage against the L1 window', function () {
+    const a = peerBandwidthSnapshot(
+      recordPeerBandwidth(null, 'in', 10, 1, 600000),
+      1,
+      { windowMs: 600000, windowBytes: 100, maxPeers: 2 }
+    );
+    const b = peerBandwidthSnapshot(
+      recordPeerBandwidth(null, 'out', 90, 1, 600000),
+      1,
+      { windowMs: 600000, windowBytes: 100, maxPeers: 2 }
+    );
+    const sum = aggregatePeerBandwidth([a, b], {
+      windowMs: 600000,
+      windowBytes: 100,
+      maxPeers: 2
+    });
+    assert.strictEqual(sum.windowBytes, 100);
+    assert.strictEqual(sum.peerBudgetBytes, 50);
+    assert.strictEqual(sum.overBudget, false);
+  });
+});
+
+describe('@fabric/core Peer bandwidth overlay', function () {
+  it('knownPeers and bandwidthSummary include L1 budget fields', function () {
+    const peer = new Peer({ listen: false, networking: false, peersDb: null, upnp: false, peers: [] });
+    peer._recordPeerBandwidth('127.0.0.1:7777', 'in', 1024);
+    peer._recordPeerBandwidth('127.0.0.1:7777', 'out', 2048);
+    peer._state.peers = {
+      id1: { id: 'id1', address: '127.0.0.1:7777', score: 1 }
+    };
+    const row = peer.knownPeers.find((p) => p.address === '127.0.0.1:7777');
+    assert.ok(row);
+    assert.strictEqual(row.bytesIn, 1024);
+    assert.strictEqual(row.bytesOut, 2048);
+    assert.strictEqual(row.windowBytes, 3072);
+    assert.strictEqual(row.budgetBytes, 32768);
+    assert.strictEqual(row.overBudget, false);
+    const sum = peer.bandwidthSummary;
+    assert.strictEqual(sum.peerBudgetBytes, 32768);
+    assert.strictEqual(sum.windowBudgetBytes, 1024 * 1024);
+    assert.strictEqual(sum.bytesIn, 1024);
+    assert.strictEqual(sum.bytesOut, 2048);
+    assert.strictEqual(sum.maxPeers, 32);
+  });
+});
+}
+
+// Moved from tests/peer.sidechainPatch.auth.js.
+{
+
+const assert = require('assert');
+const Key = require('../types/key');
+const Message = require('../types/message');
+const Peer = require('../types/peer');
+const sidechainState = require('../types/chain').sidechain;
+const bfs = require('../types/beacon');
+const { offlinePeerSettings } = require('./helpers/peer');
+
+function legacyBody (msg) {
+  return Message.tryParseLegacyBody(Message.fromBuffer(msg.toBuffer())).value;
+}
+
+describe('Peer SIDECHAIN_STATE_PATCH authorization', function () {
+  it('fail-closes when no federation validators are configured', function () {
+    const peer = new Peer(offlinePeerSettings());
+    let emitted = false;
+    peer.on('sidechain:patch', () => { emitted = true; });
+    peer._handleGenericMessage({
+      type: 'SIDECHAIN_STATE_PATCH',
+      object: {
+        type: sidechainState.SIDECHAIN_STATE_PATCH_TYPE,
+        basisClock: 0,
+        basisDigest: 'aa'.repeat(32),
+        patches: [{ op: 'add', path: '/x', value: 1 }]
+      }
+    }, { name: 'peer@127.0.0.1:7777' }, null, null, {});
+    assert.strictEqual(emitted, false);
+  });
+
+  it('rejects malformed SIDECHAIN_STATE_PATCH bodies', function () {
+    const key = new Key({ private: '1111111111111111111111111111111111111111111111111111111111111111' });
+    const peer = new Peer(offlinePeerSettings({
+      distributed: { federation: { validators: [key.pubkey], threshold: 1 } }
+    }));
+    let emitted = false;
+    peer.on('sidechain:patch', () => { emitted = true; });
+    peer._handleGenericMessage({
+      type: 'SIDECHAIN_STATE_PATCH',
+      object: { not: 'a patch' }
+    }, { name: 'peer@127.0.0.1:7777' }, null, null, {});
+    assert.strictEqual(emitted, false);
+  });
+
+  it('rejects missing or invalid federationWitness even when validators are set', function () {
+    const key = new Key({ private: '1111111111111111111111111111111111111111111111111111111111111111' });
+    const peer = new Peer(offlinePeerSettings({
+      distributed: { federation: { validators: [key.pubkey], threshold: 1 } }
+    }));
+    let emitted = false;
+    peer.on('sidechain:patch', () => { emitted = true; });
+    peer._handleGenericMessage({
+      type: 'SIDECHAIN_STATE_PATCH',
+      object: {
+        type: sidechainState.SIDECHAIN_STATE_PATCH_TYPE,
+        basisClock: 0,
+        basisDigest: 'aa'.repeat(32),
+        patches: [{ op: 'add', path: '/x', value: 1 }]
+      }
+    }, { name: 'peer@127.0.0.1:7777' }, null, null, {});
+    assert.strictEqual(emitted, false);
+
+    const attacker = new Key({ private: '2222222222222222222222222222222222222222222222222222222222222222' });
+    const signed = sidechainState.buildSignedSidechainPatchMessage({
+      proposal: {
+        basisClock: 0,
+        basisDigest: 'aa'.repeat(32),
+        patches: [{ op: 'add', path: '/x', value: 1 }]
+      },
+      signKey: attacker
+    });
+    peer._handleGenericMessage({
+      type: 'SIDECHAIN_STATE_PATCH',
+      object: legacyBody(signed)
+    }, { name: 'peer@127.0.0.1:7777' }, null, null, {});
+    assert.strictEqual(emitted, false);
+  });
+
+  it('emits sidechain:patch when federationWitness meets threshold', function () {
+    const key = new Key({ private: '1111111111111111111111111111111111111111111111111111111111111111' });
+    const peer = new Peer(offlinePeerSettings({
+      distributed: {
+        federation: {
+          validators: [key.pubkey],
+          threshold: 1
+        }
+      }
+    }));
+    const proposal = {
+      basisClock: 0,
+      basisDigest: 'aa'.repeat(32),
+      patches: [{ op: 'add', path: '/x', value: 1 }]
+    };
+    const signed = sidechainState.buildSignedSidechainPatchMessage({
+      proposal,
+      signKey: key
+    });
+    const body = legacyBody(signed);
+    let got = null;
+    peer.on('sidechain:patch', (ev) => { got = ev; });
+    peer._handleGenericMessage({
+      type: 'SIDECHAIN_STATE_PATCH',
+      object: body
+    }, { name: 'peer@127.0.0.1:7777' }, null, null, {});
+    assert.ok(got);
+    assert.ok(got.proposal);
+    assert.ok(got.federationWitness);
+  });
+
+  it('suppresses replay of the same patch under a differently signed envelope', function () {
+    const key = new Key({ private: '1111111111111111111111111111111111111111111111111111111111111111' });
+    const key2 = new Key({ private: '2222222222222222222222222222222222222222222222222222222222222222' });
+    const peer = new Peer(offlinePeerSettings({
+      distributed: {
+        federation: {
+          validators: [key.pubkey, key2.pubkey],
+          threshold: 1
+        }
+      }
+    }));
+    const proposal = {
+      basisClock: 0,
+      basisDigest: 'cc'.repeat(32),
+      patches: [{ op: 'add', path: '/replay', value: 1 }]
+    };
+    const first = sidechainState.buildSignedSidechainPatchMessage({ proposal, signKey: key });
+    const second = sidechainState.buildSignedSidechainPatchMessage({ proposal, signKey: key2 });
+    let count = 0;
+    peer.on('sidechain:patch', () => { count += 1; });
+    peer._handleGenericMessage({
+      type: 'SIDECHAIN_STATE_PATCH',
+      object: legacyBody(first)
+    }, { name: 'peer@127.0.0.1:7777' }, null, null, {});
+    peer._handleGenericMessage({
+      type: 'SIDECHAIN_STATE_PATCH',
+      object: legacyBody(second)
+    }, { name: 'peer@127.0.0.1:7778' }, null, null, {});
+    assert.strictEqual(count, 1);
+  });
+
+  it('honors FABRIC_DISTRIBUTED_FEDERATION_VALIDATORS for patch authz', function () {
+    const key = new Key({ private: '3333333333333333333333333333333333333333333333333333333333333333' });
+    const prevV = process.env.FABRIC_DISTRIBUTED_FEDERATION_VALIDATORS;
+    const prevT = process.env.FABRIC_DISTRIBUTED_FEDERATION_THRESHOLD;
+    process.env.FABRIC_DISTRIBUTED_FEDERATION_VALIDATORS = key.pubkey;
+    process.env.FABRIC_DISTRIBUTED_FEDERATION_THRESHOLD = '1';
+    try {
+      const peer = new Peer(offlinePeerSettings());
+      const signed = sidechainState.buildSignedSidechainPatchMessage({
+        proposal: {
+          basisClock: 0,
+          basisDigest: 'bb'.repeat(32),
+          patches: [{ op: 'add', path: '/env', value: 1 }]
+        },
+        signKey: key
+      });
+      let got = null;
+      peer.on('sidechain:patch', (ev) => { got = ev; });
+      peer._handleGenericMessage({
+        type: 'SIDECHAIN_STATE_PATCH',
+        object: legacyBody(signed)
+      }, { name: 'peer@127.0.0.1:7777' }, null, null, {});
+      assert.ok(got);
+    } finally {
+      if (prevV == null) delete process.env.FABRIC_DISTRIBUTED_FEDERATION_VALIDATORS;
+      else process.env.FABRIC_DISTRIBUTED_FEDERATION_VALIDATORS = prevV;
+      if (prevT == null) delete process.env.FABRIC_DISTRIBUTED_FEDERATION_THRESHOLD;
+      else process.env.FABRIC_DISTRIBUTED_FEDERATION_THRESHOLD = prevT;
+    }
+  });
+
+  it('reads FABRIC_DISTRIBUTED_FEDERATION_THRESHOLD when validators come from settings', function () {
+    const key = new Key({ private: '4444444444444444444444444444444444444444444444444444444444444444' });
+    const other = new Key({ private: '5555555555555555555555555555555555555555555555555555555555555555' });
+    const prevT = process.env.FABRIC_DISTRIBUTED_FEDERATION_THRESHOLD;
+    const prevV = process.env.FABRIC_DISTRIBUTED_FEDERATION_VALIDATORS;
+    delete process.env.FABRIC_DISTRIBUTED_FEDERATION_VALIDATORS;
+    process.env.FABRIC_DISTRIBUTED_FEDERATION_THRESHOLD = '2';
+    try {
+      const peer = new Peer(Object.assign(offlinePeerSettings(), {
+        distributed: {
+          federation: {
+            validators: [key.pubkey, other.pubkey],
+            threshold: 1
+          }
+        }
+      }));
+      assert.strictEqual(peer._distributedFederationThresholdFromSettings(), 2);
+    } finally {
+      if (prevV == null) delete process.env.FABRIC_DISTRIBUTED_FEDERATION_VALIDATORS;
+      else process.env.FABRIC_DISTRIBUTED_FEDERATION_VALIDATORS = prevV;
+      if (prevT == null) delete process.env.FABRIC_DISTRIBUTED_FEDERATION_THRESHOLD;
+      else process.env.FABRIC_DISTRIBUTED_FEDERATION_THRESHOLD = prevT;
+    }
+  });
+
+  it('defaults the threshold to a strict majority when none is configured', function () {
+    const prevT = process.env.FABRIC_DISTRIBUTED_FEDERATION_THRESHOLD;
+    const prevV = process.env.FABRIC_DISTRIBUTED_FEDERATION_VALIDATORS;
+    delete process.env.FABRIC_DISTRIBUTED_FEDERATION_VALIDATORS;
+    delete process.env.FABRIC_DISTRIBUTED_FEDERATION_THRESHOLD;
+    try {
+      const validators = ['11', '22', '33'].map((b) => new Key({ private: b.repeat(32) }).pubkey);
+      const peer = new Peer(Object.assign(offlinePeerSettings(), {
+        distributed: { federation: { validators } }
+      }));
+      assert.strictEqual(peer._distributedFederationThresholdFromSettings(), 2);
+    } finally {
+      if (prevV == null) delete process.env.FABRIC_DISTRIBUTED_FEDERATION_VALIDATORS;
+      else process.env.FABRIC_DISTRIBUTED_FEDERATION_VALIDATORS = prevV;
+      if (prevT == null) delete process.env.FABRIC_DISTRIBUTED_FEDERATION_THRESHOLD;
+      else process.env.FABRIC_DISTRIBUTED_FEDERATION_THRESHOLD = prevT;
+    }
+  });
+});
+
+function signedFederationCarrier (key, type, object) {
+  const body = Object.assign({ type }, object);
+  return Message.fromVector(['GenericMessage', JSON.stringify(body)]).signWithKey(key);
+}
+
+function carrierObject (wire) {
+  const raw = wire && (wire.data != null ? wire.data : wire.raw && wire.raw.data);
+  return JSON.parse(typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8'));
+}
+
+describe('Peer FederationSignRequest / FederationSignResponse', function () {
+  it('ignores FederationSign* when no validators are configured', function () {
+    const peer = new Peer(offlinePeerSettings());
+    let req = null;
+    let res = null;
+    peer.on('federation:sign-request', (ev) => { req = ev; });
+    peer.on('federation:sign-response', (ev) => { res = ev; });
+    peer._handleGenericMessage({
+      type: 'FederationSignRequest',
+      object: { type: 'FederationSignRequest', commitmentDigest: 'aa', epoch: { clock: 1 } }
+    }, { name: 'peer@127.0.0.1:7777' }, null, null, {});
+    peer._handleGenericMessage({
+      type: 'FederationSignResponse',
+      object: { type: 'FederationSignResponse', commitmentDigest: 'aa', pubkey: 'bb', signature: 'cc' }
+    }, { name: 'peer@127.0.0.1:7777' }, null, null, {});
+    assert.strictEqual(req, null);
+    assert.strictEqual(res, null);
+  });
+
+  it('rejects FederationSign* from non-validator AMP signers', function () {
+    const validator = new Key({ private: '4444444444444444444444444444444444444444444444444444444444444444' });
+    const outsider = new Key({ private: '5555555555555555555555555555555555555555555555555555555555555555' });
+    const peer = new Peer(offlinePeerSettings({
+      distributed: { federation: { validators: [validator.pubkey], threshold: 1 } }
+    }));
+    const epoch = { clock: 2, height: 2, blockHash: 'ee'.repeat(32) };
+    const digest = bfs.epochCommitmentDigestHex(epoch);
+    let req = null;
+    peer.on('federation:sign-request', (ev) => { req = ev; });
+    const wire = signedFederationCarrier(outsider, 'FederationSignRequest', {
+      commitmentDigest: digest,
+      epoch,
+      validators: [validator.pubkey],
+      threshold: 1
+    });
+    peer._handleGenericMessage({
+      type: 'FederationSignRequest',
+      object: carrierObject(wire)
+    }, { name: 'peer@127.0.0.1:7777' }, null, wire, {});
+    assert.strictEqual(req, null);
+  });
+
+  it('emits federation:sign-request and federation:sign-response when validator-signed', function () {
+    const key = new Key({ private: '4444444444444444444444444444444444444444444444444444444444444444' });
+    const peer = new Peer(offlinePeerSettings({
+      distributed: { federation: { validators: [key.pubkey], threshold: 1 } }
+    }));
+    const epoch = { clock: 2, height: 2, blockHash: 'ee'.repeat(32) };
+    const digest = bfs.epochCommitmentDigestHex(epoch);
+    let req = null;
+    let res = null;
+    let relayed = 0;
+    peer.relayFrom = () => { relayed += 1; };
+    peer.on('federation:sign-request', (ev) => { req = ev; });
+    peer.on('federation:sign-response', (ev) => { res = ev; });
+
+    const reqWire = signedFederationCarrier(key, 'FederationSignRequest', {
+      commitmentDigest: digest,
+      epoch,
+      validators: [key.pubkey],
+      threshold: 1
+    });
+    peer._handleGenericMessage({
+      type: 'FederationSignRequest',
+      object: carrierObject(reqWire)
+    }, { name: 'peer@127.0.0.1:7777' }, null, reqWire, {});
+
+    const resWire = signedFederationCarrier(key, 'FederationSignResponse', {
+      commitmentDigest: digest,
+      pubkey: key.pubkey,
+      signature: 'ff'.repeat(32)
+    });
+    peer._handleGenericMessage({
+      type: 'FederationSignResponse',
+      object: carrierObject(resWire)
+    }, { name: 'peer@127.0.0.1:7777' }, null, resWire, {});
+
+    assert.ok(req && req.request);
+    assert.ok(res && res.response);
+    assert.strictEqual(req.request.threshold, 1);
+    assert.strictEqual(res.response.pubkey, key.pubkey);
+    assert.strictEqual(relayed, 0);
+  });
+
+  it('rejects FederationSignRequest when commitmentDigest mismatches epoch', function () {
+    const key = new Key({ private: '6666666666666666666666666666666666666666666666666666666666666666' });
+    const peer = new Peer(offlinePeerSettings({
+      distributed: { federation: { validators: [key.pubkey], threshold: 1 } }
+    }));
+    const epoch = { clock: 3, height: 3, blockHash: '11'.repeat(32) };
+    let req = null;
+    peer.on('federation:sign-request', (ev) => { req = ev; });
+    const wire = signedFederationCarrier(key, 'FederationSignRequest', {
+      commitmentDigest: '00'.repeat(32),
+      epoch,
+      validators: [key.pubkey],
+      threshold: 1
+    });
+    peer._handleGenericMessage({
+      type: 'FederationSignRequest',
+      object: carrierObject(wire)
+    }, { name: 'peer@127.0.0.1:7777' }, null, wire, {});
+    assert.strictEqual(req, null);
+  });
+});
+}

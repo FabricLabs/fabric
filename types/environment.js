@@ -10,12 +10,12 @@ const {
   openSealedJson,
   isPasswordProtectedDocument,
   SEAL_SCHEME
-} = require('../functions/sealedBlob');
+} = require('./key').seal;
 const {
   IdentityLock,
   clampLockTimeoutMinutes,
   DEFAULT_LOCK_TIMEOUT_MINUTES
-} = require('../functions/identityLock');
+} = require('./key').lock;
 
 // Dependencies
 const crypto = require('crypto');
@@ -35,6 +35,9 @@ const any = (candidate => (candidate && typeof candidate !== 'undefined'));
 
 /**
  * Interact with the user's Environment.
+ *
+ * Operator home files (`~/.fabric/env`, the Hub admin token) are statics on
+ * this class. The implementation is `types/environment/home.js`.
  */
 class Environment extends Entity {
   /**
@@ -818,7 +821,7 @@ class Environment extends Entity {
    * @returns {Environment}
    */
   loadWallet (opts = {}) {
-    // Wallet-file fallback (ensure-home-env / fabricWalletIdentity) must not
+    // Wallet-file fallback (Key.loadIdentityFromWalletFile) must not
     // inherit ambient FABRIC_SEED / NODE_ENV=test fixture identity.
     if (opts.fromFile === true) return this._loadWalletFromPath(opts);
 
@@ -1123,3 +1126,41 @@ class Environment extends Entity {
 }
 
 module.exports = Environment;
+
+const {
+  HOME_ENV_KEYS,
+  HOME_ENV_FILENAME,
+  HUB_ADMIN_TOKEN_FILENAME,
+  WALLET_FILE_MODE,
+  fabricHomeDir,
+  fabricHomeEnvPath,
+  fabricHubAdminTokenPath,
+  writePrivateFile,
+  parseDotEnvText,
+  loadDotEnvFile,
+  loadFabricHomeEnv,
+  mintHubAdminToken,
+  writeHubAdminToken,
+  readTokenFile,
+  readHubAdminToken,
+  upsertFabricHomeEnv,
+  runEnsureHomeEnvCli
+} = require('./environment/home');
+
+Environment.HOME_ENV_KEYS = HOME_ENV_KEYS;
+Environment.HOME_ENV_FILENAME = HOME_ENV_FILENAME;
+Environment.HUB_ADMIN_TOKEN_FILENAME = HUB_ADMIN_TOKEN_FILENAME;
+Environment.WALLET_FILE_MODE = WALLET_FILE_MODE;
+Environment.fabricHomeDir = fabricHomeDir;
+Environment.fabricHomeEnvPath = fabricHomeEnvPath;
+Environment.fabricHubAdminTokenPath = fabricHubAdminTokenPath;
+Environment.writePrivateFile = writePrivateFile;
+Environment.parseDotEnvText = parseDotEnvText;
+Environment.loadDotEnvFile = loadDotEnvFile;
+Environment.loadFabricHomeEnv = loadFabricHomeEnv;
+Environment.mintHubAdminToken = mintHubAdminToken;
+Environment.writeHubAdminToken = writeHubAdminToken;
+Environment.readTokenFile = readTokenFile;
+Environment.readHubAdminToken = readHubAdminToken;
+Environment.upsertFabricHomeEnv = upsertFabricHomeEnv;
+Environment.runEnsureHomeEnvCli = runEnsureHomeEnvCli;

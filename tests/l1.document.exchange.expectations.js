@@ -14,7 +14,7 @@ const {
   purchaseContentHashHex,
   documentPublishEnvelopeBuffer,
   inventoryHtlcPreimage32
-} = require('../functions/publishedDocumentEnvelope');
+} = require('../types/document').publishEnvelope;
 
 describe('L1 document exchange expectations', function () {
   describe('publishedDocumentEnvelope (hub / L1 binding)', function () {
@@ -104,7 +104,7 @@ describe('L1 document exchange expectations', function () {
         documentPublishEnvelopeBuffer,
         inventoryHtlcPreimage32FromEnvelopeBuffer,
         assertUnsignedDocumentPublishEnvelope
-      } = require('../functions/publishedDocumentEnvelope');
+      } = require('../types/document').publishEnvelope;
       const Key = require('../types/key');
       const unsigned = documentPublishEnvelopeBuffer(docId, parsed);
       assertUnsignedDocumentPublishEnvelope(unsigned);
@@ -238,7 +238,7 @@ describe('L1 document exchange expectations', function () {
       assert.ok(/on\('DocumentRequest'/.test(src), 'CLI should register DocumentRequest listener');
       // Publish + rateSats live in cliDocumentExchange (CLI thin-delegates after extract).
       const exchangeSrc = fs.readFileSync(
-        path.join(__dirname, '../functions/cliDocumentExchange.js'),
+        path.join(__dirname, '../types/documentBook.js'),
         'utf8'
       );
       assert.ok(
@@ -251,7 +251,7 @@ describe('L1 document exchange expectations', function () {
         'cliDocumentExchange should sync local doc with rateSats'
       );
       // Slash commands are registered via CLI contracts (not inline _registerCommand).
-      const contractsSrc = fs.readFileSync(path.join(__dirname, '../functions/cliContracts.js'), 'utf8');
+      const contractsSrc = fs.readFileSync(path.join(__dirname, '../types/cli.js'), 'utf8');
       assert.ok(/approve:\s*'_handleApproveCommand'/.test(contractsSrc), 'CLI contract should register approve');
       assert.ok(/pending:\s*'_handlePendingDocumentRequests'/.test(contractsSrc), 'CLI contract should register pending');
       assert.ok(/buy:\s*'_handleBuyCommand'/.test(contractsSrc), 'CLI contract should register buy');

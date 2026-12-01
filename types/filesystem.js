@@ -13,7 +13,7 @@ const Key = require('./key');
 const Message = require('./message');
 const Store = require('./store');
 const Tree = require('./tree');
-const { indexPath, normalizeRate } = require('../functions/documentLibrary');
+const { indexPath, normalizeRate } = require('./directory');
 
 const ZERO_ROOT = Buffer.alloc(32);
 
@@ -399,7 +399,7 @@ class Filesystem extends Store {
   /**
    * Hex text of the signed state message, or null when the file is missing
    * or is not that message (including an older hex-of-JSON state).
-   * @returns {import('./message')|null}
+   * @returns {Message|null}
    * @private
    */
   _readStateMessage () {
@@ -424,7 +424,7 @@ class Filesystem extends Store {
   }
 
   /**
-   * @param {import('./message')|null} message
+   * @param {Message|null} message
    * @private
    */
   _applyStateMessage (message) {
@@ -649,10 +649,16 @@ class Filesystem extends Store {
    * @returns {Object} the indexed library
    */
   stage (target, opts = {}) {
-    const resolved = path.resolve(String(target));
-    const stat = fs.lstatSync(resolved);
+    const lexical = path.resolve(String(target));
+    const stat = fs.lstatSync(lexical);
     if (stat.isSymbolicLink()) throw new Error('refusing to follow a symlink');
     if (!stat.isFile() && !stat.isDirectory()) throw new Error('stage target must be a file or directory');
+    // The store root is a real path. Follow ancestors of an existing target so
+    // `/var` → `/private/var` still compares as the same tree.
+    let resolved = lexical;
+    try {
+      if (fs.existsSync(lexical)) resolved = fs.realpathSync(lexical);
+    } catch (_) { /* keep the lexical path */ }
     const rate = normalizeRate(opts.rateSats);
     let rel;
     if (this._isInsideRoot(resolved)) {
@@ -660,6 +666,11 @@ class Filesystem extends Store {
       if (!rel) rel = '.';
     } else {
       rel = path.basename(resolved);
+      const root = path.resolve(this.path);
+      const sourcePrefix = resolved.endsWith(path.sep) ? resolved : resolved + path.sep;
+      if (root === resolved || root.startsWith(sourcePrefix)) {
+        throw new Error('refusing to copy a directory that contains this filesystem');
+      }
       this._copyRaw(resolved, rel);
     }
     const stagedName = opts.directoryName || (rel === '.' ? path.basename(this.path) : path.basename(resolved));

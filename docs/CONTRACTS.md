@@ -31,22 +31,33 @@ Wire publish still uses `CONTRACT_PUBLISH` → namespace id =
 `Actor(definition).id` ([APPLICATION_NAMESPACES.md](APPLICATION_NAMESPACES.md)).
 Body semantics ride `CONTRACT_MESSAGE` under that id.
 
-## Hub registry (public network)
-Published contracts that the public network treats as known are stored in the
-**Hub contract registry** (operator-accepted / tracked publishes, Beacon
-contracts root, namespace sidechains — see Hub ADR-001 and tracked-application
-flows).
+## Fabric Registry
+The Fabric Registry is the sidechain document of the Fabric Beacon. Its signers
+are a public set (`federationValidators`, threshold k). They accept public
+Application namespaces and the protocol rules the same set can change.
+`Beacon#registry` returns `{ namespaces }`. `acceptNamespace` builds an RFC6902
+patch under `/namespaces/<id>`. `acceptRule` is that same write with interface
+`protocol.rule`. With signers configured,
+the patch enters the document only after k signatures. The next epoch seals
+that document as `contracts.kind: 'FabricRegistry'`.
 
-**The Hub contract is published first** on the public network: it is the
-genesis registry entry other contracts hang from (rendezvous, document market,
-federation policy, and later distributed execution). Downstream product
-contracts (document exchange, crowdfunds, execution programs, org federations,
-…) publish into that registry rather than inventing a parallel product
-vocabulary.
+A rule is a namespace the signers have accepted. Applications read it from
+`registry().namespaces`. Accepting one does not itself change Chain or Machine behavior.
+
+Any other application uses the same Beacon type for its own registry of
+composite applications, functions, and programs: `new Beacon({
+federationValidators, federationThreshold })` and
+`Beacon.beaconContractDefinition({ validators, threshold })`. Entries are an
+id plus a digest. The Fabric Beacon is this pattern with the public signer set.
+
+Hub's tracked-application list is a consumer of that registry, not a second
+one. The Hub contract is still published first on the public network: it is
+the genesis registry entry other contracts hang from (rendezvous, document
+market, federation policy, and later distributed execution).
 
 Local CLI shell packs and in-flight purchase sessions are still contracts (they
-implement interfaces); they are not automatically Hub-registry entries until
-published and accepted.
+implement interfaces); they are not registry entries until the signers accept
+them.
 
 ## CLI: `/contracts`
 ```text
@@ -247,9 +258,9 @@ Implementation: statics on [`types/contract.js`](../types/contract.js) (`Contrac
 | Machine/Program run bind | `types/program.js` (`Program.bindRun`, `Program.validateBinding`) |
 | Accumulate / fold | `functions/contractMessageAccumulate.js` (signer authz + primitives + withdrawal fold) |
 | Token grants | `Contract.issueCapability` / `Contract.verifyCapability`, `types/token.js` |
-| Tip Schnorr | `functions/contractStateSigning.js` |
+| Tip Schnorr | `Contract.stateSigning` in `types/contract.js` |
 | P2TR ladder | `types/policy.js` (`Policy`) |
-| Sidechain doc | `functions/sidechainState.js`, `contractStatechains.js` |
+| Sidechain doc | `Chain.sidechain` (`types/chain.js`), `Contract.sidechain` |
 | Hub tracked accept | Hub `functions/trackedApplicationContracts.js` (`Contract.normalizeGenesis` + `Contract.resolveSpend`) |
 
 ---

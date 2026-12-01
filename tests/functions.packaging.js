@@ -38,7 +38,7 @@ const INTENTIONALLY_UNPACKED = new Set(['build/Release/fabric.node', 'settings/l
 
 /**
  * Modules that ship but throw on `require`. Empty after the RC ship-set cut:
- * unloadable exchange/mqtt/turntable/authority/component/typetree are
+ * unloadable exchange/mqtt/authority/component are
  * excluded from `package.json` `files[]` (repo copies may remain for history /
  * local experiments). The Jade CLI renderer lives in `@fabric/http`.
  * Any *new* packed unloadable fails this suite.
@@ -58,21 +58,17 @@ const NOISE_DIRECT_DEPS = [
 const SHIP_EXCLUDED = [
   'services/exchange.js',
   'services/mqtt.js',
-  'services/turntable.js',
   'types/authority.js',
-  'types/component.js',
-  'types/typetree.js'
+  'types/component.js'
 ];
 
 /** Subpaths the `./types/*` and `./services/*` wildcards must not publish. */
 const DENIED_EXPORTS = [
   './services/exchange',
   './services/mqtt',
-  './services/turntable',
   './types/authority',
   './types/component',
-  './types/renderer',
-  './types/typetree'
+  './types/renderer'
 ];
 
 function packedPaths () {
@@ -126,7 +122,8 @@ describe('packaging closure', function () {
 
   it('packs a plausible source set', function () {
     assert.ok(packed.size > 200, `expected a substantial package, saw ${packed.size} files`);
-    assert.ok(sources.length > 150, `expected 150+ packed source modules, saw ${sources.length}`);
+    // Behavior lives on types/. Local-only modules are not packed.
+    assert.ok(sources.length > 100, `expected 100+ packed source modules, saw ${sources.length}`);
     assert.ok(packed.has('types/message.js'), 'types/message.js should ship');
   });
 

@@ -678,7 +678,7 @@ describe('@fabric/core/types/environment', function () {
     });
 
     it('clamps persisted lockTimeoutMinutes on load', function () {
-      const { MAX_LOCK_TIMEOUT_MINUTES, DEFAULT_LOCK_TIMEOUT_MINUTES } = require('../functions/identityLock');
+      const { MAX_LOCK_TIMEOUT_MINUTES, DEFAULT_LOCK_TIMEOUT_MINUTES } = require('../types/key').lock;
       const prev = {
         NODE_ENV: process.env.NODE_ENV,
         FABRIC_SEED: process.env.FABRIC_SEED,
@@ -1246,9 +1246,9 @@ const {
   readHubAdminToken,
   upsertFabricHomeEnv,
   HOME_ENV_KEYS
-} = require('../functions/fabricHomeEnv');
+} = Environment;
 
-describe('@fabric/core/functions/fabricHomeEnv', function () {
+describe('@fabric/core/types/environment home', function () {
   it('parses KEY=VALUE lines and ignores comments', function () {
     const parsed = parseDotEnvText([
       '# comment',
@@ -1318,7 +1318,7 @@ const {
   isPasswordProtectedDocument,
   SEAL_SCHEME,
   PASSWORD_MIN_LENGTH
-} = require('../functions/sealedBlob');
+} = require('../types/key').seal;
 
 describe('@fabric/core/functions/sealedBlob', function () {
   const password = 'test-pass-ok!';
@@ -1379,7 +1379,7 @@ describe('@fabric/core/functions/sealedBlob', function () {
 });
 
 const Token = require('../types/token');
-const { loadIdentityFromWalletFile } = require('../functions/fabricWalletIdentity');
+const { loadIdentityFromWalletFile } = Key;
 
 describe('@fabric/core operator env (seed hex + home admin token)', function () {
   it('classifies xprv, raw seed hex, and mnemonic', function () {

@@ -1,6 +1,11 @@
 # `@fabric/core` Changelog
 Recent changes to Fabric Core.
 
+## 2026-12-01
+- **Fabric Message collections live on `Block`.** `types/block/messages.js` is `Block.messages`: the ordered AMP log, analogous to a block's transactions. `addMessage` / `messages` / `toMessageCollection` / `fromMessageCollection` run on a block. A `FabricMessageCollection` document stores `root` and `merkleRoot` on `data`, so the block id commits to them. Other blocks keep their playnet id when a message is added beside `transactions`. CLI: `npm run messages` (`node types/block/messages.js`).
+- **Compatibility re-exports are removed.** `functions/fabricMessageCollection`, `functions/messageBodyCodec`, `functions/fabricWalletIdentity`, and `types/distributedExecution` are gone. Message collections are `Block.messages`. Body codecs are `Message`. Wallet load is `Key.loadIdentityFromWalletFile`. `Fabric.DistributedExecution` is not on the facade.
+- **Operator home env lives on `Environment`.** `loadFabricHomeEnv`, `upsertFabricHomeEnv`, `readHubAdminToken`, `mintHubAdminToken`, and `writePrivateFile` are statics (`types/environment/home.js`). `functions/fabricHomeEnv` is gone. CLI: `npm run home-env` (`node types/environment/home.js`).
+
 ## 2026-11-28
 - **Small helpers now live on the type that uses them (breaking for those paths).** Deleted `functions/bech32`, `fabricPaymentBech32` (`Bech32.Codec`, `Bech32.Payment`), `bip125`, `bip67`, `bip371` (`Policy`), `bip49` (`Key.BIP49`), `opcodeAllowList`, `opcodeRegistry` (`Machine`), `taggedHash` (`Hash256.tagged`), `oxfordJoin` and `loadLocalSettings` (`CLI`), `lightningBolt12` and `bolt12Semantics` (`Lightning.Bolt12`, `Lightning.Bolt12Semantics`), and `fabricSetup` (statics on `types/setup`). Per-module `.d.ts` stubs are gone; `types/fabric.d.ts` is the package types entry. `functions/executionRunBridge`, `fabricProgramManifest`, `beaconContractDefinition`, and `fabricWalletIdentity` remain as shims over `Program`, `Beacon`, and `Key`.
 

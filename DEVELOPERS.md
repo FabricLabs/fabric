@@ -38,7 +38,7 @@ Working from a **git checkout** (not the global package) is best when you are ch
 | `types/` | ES6 **classes** — `Actor`, `Peer`, `Service`, `Store`, `Message`, etc. CommonJS (`require`) throughout. Cross-package homes: **[Types & services layering](#types--services-layering-suite)**. |
 | `services/` | Long-running **integrations** (Bitcoin RPC, Lightning stubs, ZMQ, …) built on `Service`. |
 | `contracts/` | Language snippets, traces, and tooling (e.g. type dependency graph). |
-| `scripts/` | CLI entrypoints, doc helpers (`list-jsdoc-type-files.js`, `remove-legacy-types.sh`). **`functions/fabricMessageCollection.js`** collects / replays AMP `FabricMessageCollection` documents (`functions/fabricMessageCollection.js`). |
+| `scripts/` | CLI entrypoints, doc helpers (`list-jsdoc-type-files.js`, `remove-legacy-types.sh`). |
 | `tests/` | Mocha suites; run with `npm test`. |
 | `settings/` | Default and environment-specific config; `settings/deprecations.js` holds legacy aliases. |
 | `assets/` | **Generated** browser bundles; rebuild with `npm run build` after type changes. |
@@ -76,7 +76,7 @@ These live under `types/*.js` (CommonJS). The **`Fabric`** facade (`types/fabric
 
 **Beacon** (`types/beacon`): L1-tied epoch chain sealing `sidechain` / `contracts` digests (Hub re-exports as `contracts/beacon.js`).
 
-**Sidechain document** (`functions/sidechainState` + `documentRegistrySidechain`): logical `sidechain/STATE` + journal/snapshots/tip restore. Wire updates use typed `SIDECHAIN_STATE_PATCH` fields; RFC6902 JSON is an `@fabric/http` edge transform. See [docs/DISTRIBUTED_EXECUTION.md](docs/DISTRIBUTED_EXECUTION.md). Network-wide field map + Program: [docs/NETWORK_STATE_PROGRAM.md](docs/NETWORK_STATE_PROGRAM.md); wire diagram [`contracts/protocol.dot`](contracts/protocol.dot).
+**Sidechain** (`Chain` of `Block`s, JSON via `document()`, Bitcoin via `toBitcoin()`): logical transitions fold into `sidechain/STATE` as a JSON encoding, with journal/snapshots/tip restore on `Chain.sidechain`. Wire updates use typed `SIDECHAIN_STATE_PATCH` fields; RFC6902 JSON is an `@fabric/http` edge transform. See [docs/DISTRIBUTED_EXECUTION.md](docs/DISTRIBUTED_EXECUTION.md). Network-wide field map + Program: [docs/NETWORK_STATE_PROGRAM.md](docs/NETWORK_STATE_PROGRAM.md); wire diagram [`contracts/protocol.dot`](contracts/protocol.dot).
 
 | Type | Role |
 |------|------|
@@ -328,12 +328,12 @@ Other **`Store`** subclasses add domain behavior — for example **`Datastore`**
 Core's `functions/` helpers are folding into the Types that own them. The rules:
 
 - **The Type exposes the helper**, as statics or a static namespace (`Witness.MuSig2`). A helper that already has a `functions/<name>.js` module keeps its code there and the Type requires it (`Key.BIP32` is `functions/bip32`); a new implementation may live in a module beside the Type (`types/wallet/bip86.js`, like `types/bitcoin/`). One module per helper, never a copy plus a re-export.
-- **Code that moved into a Type file** leaves `functions/<name>.js` as a shim that re-exports from the Type when something outside this repo still imports that path (pattern: `functions/messageBodyCodec.js`). Per-module `.d.ts` stubs are not shipped; `types/fabric.d.ts` is the package types entry.
-- **Every path keeps working.** `./functions/*` is exported as a wildcard, so every path is public. The paths frozen in [PUBLIC_API.md](PUBLIC_API.md) stay frozen, and shims stay for at least the 0.1 line.
+- **Code that moved into a Type file** is required from that Type. The old `functions/<name>.js` path is deleted. Per-module `.d.ts` stubs are not shipped; `types/fabric.d.ts` is the package types entry.
+- **Do not leave a re-export.** `./functions/*` exports the files that still live there. A helper that moved onto a Type is imported from that Type.
 - **Unreleased helpers move without a shim.** A `functions/` module added since the last published release has no installed users, so it moves into its Type and the old path is deleted (as `functions/delegation` was).
 - **`Peer` is already over 8,000 lines.** Peer-bound helpers go to smaller homes where they fit (`Message`, `Session`); the rest become `Peer` statics backed by modules in `types/peer/`.
-- **Leaves stay leaves:** `bytes`, `fabricCanonicalJson`, `wireJson`, `_sortKeys`, `truncateMiddle`, `json`, `fabricNativeAccel` (the native loader), `sipa/*` (vendored), and `passport` (its own spec). `oxfordJoin` and `loadLocalSettings` live on `CLI`. Bech32 codec and Fabric payment strings live on `Bech32`. BIP-125, BIP-67, and BIP-371 live on `Policy`. `Key.BIP49` is the nested-SegWit payment helper. Setup's wallet library is the statics on `types/setup`. Bolt12 string and decode helpers are `Lightning.Bolt12` and `Lightning.Bolt12Semantics`. Opcode registry and allow-list are `Machine` statics. Execution-run digests and the program manifest are `Program` statics, with `functions/executionRunBridge` and `functions/fabricProgramManifest` left as shims. Beacon contract genesis is on `Beacon`, with `functions/beaconContractDefinition` left as a shim. `functions/fabricWalletIdentity` re-exports `Key.loadIdentityFromWalletFile`.
-- **Each step ends with** `npm run ci` green (old tests run unchanged through the shims, new tests against the Types), `npm run check:downstream` passing, and `PUBLIC_API.md` and the CHANGELOG updated.
+- **Leaves stay leaves:** `bytes`, `fabricCanonicalJson`, `wireJson`, `_sortKeys`, `truncateMiddle`, `json`, `fabricNativeAccel` (the native loader), `sipa/*` (vendored), and `passport` (its own spec). `oxfordJoin` and `loadLocalSettings` live on `CLI`. Bech32 codec and Fabric payment strings live on `Bech32`. BIP-125, BIP-67, and BIP-371 live on `Policy`. `Key.BIP49` is the nested-SegWit payment helper. Setup's wallet library is the statics on `types/setup`. Bolt12 string and decode helpers are `Lightning.Bolt12` and `Lightning.Bolt12Semantics`. Opcode registry and allow-list are `Machine` statics. Execution-run digests and the program manifest are `Program` statics. Beacon contract genesis is on `Beacon`. Wallet load is `Key.loadIdentityFromWalletFile`. Home env and the Hub admin token are statics on `Environment` (`types/environment/home.js`).
+- **Each step ends with** `npm run ci` green, `npm run check:downstream` passing, and `PUBLIC_API.md` and the CHANGELOG updated.
 
 ## Reference links
 | Link | Description |
@@ -480,9 +480,9 @@ module.exports = require('@fabric/http/functions/httpSharedMode');
 #### `@fabric/core` — `types/` (protocol spine)
 **Keep as the public spine** (aligns with PRODUCTION_MARCH + `types/fabric.js` statics): `Actor`, `Service` (+ `FabricShell`), `Store`, `Peer` (+ `Peer.Swarm`), `Message`, `Key`, `Identity`, `Chain`, `Block`, `Contract`, `Federation`, `Collection`, `Resource`, `State`, `Machine`, `Program`, `Circuit`, `Wallet`, `Worker`, `Remote`, `Hash256`, `Entity` (+ `Transition`), `Tree`, `Beacon`, `Filesystem`.
 
-**Services (keep):** `services/bitcoin.js`, `services/lightning.js`. Others (`zmq`, `redis`, `mqtt`, `text`/`txt`, `exchange`, `local`, `turntable`) are integrations — do not reimplement in Hub or GoonCitizen.
+**Services (keep):** `services/bitcoin.js`, `services/lightning.js`. Others (`zmq`, `redis`, `mqtt`, `text`/`txt`, `exchange`, `local`) are integrations — do not reimplement in Hub or GoonCitizen.
 
-**Message collections:** `functions/fabricMessageCollection.js` is the share/replay helper for ordered AMP hex (journals, Discord packs, catch-up). `collectionTipId` is the parent for the next frame in that log. GoonCitizen re-exports it; do not fork a second JSON-as-canonical log. Hub `messages/*.json` stays an activity log. **Document lists:** `functions/documentList.js` is the shared compact catalog (`DocumentList`). Apps keep their own pack names and share gates.
+**Message collections:** `Block.messages` (`types/block/messages.js`) is the share/replay helper for ordered AMP hex (journals, Discord packs, catch-up). A block carries that log the way it carries Bitcoin transactions: `addMessage`, `messages`, `toMessageCollection`. A `FabricMessageCollection` document's `root` and `merkleRoot` are stored on the block's `data`, so the block id commits to them. `collectionTipId` is the parent for the next frame in that log. Hub `messages/*.json` stays an activity log. **Document lists:** `functions/documentList.js` is the shared compact catalog (`DocumentList`). Apps keep their own pack names and share gates.
 
 **Core stubs / low-value leaves** (do not copy downstream): `types/component.js`, `types/network.js`, `types/observer.js`, `types/transaction.js`. Class-count work: PRODUCTION_MARCH (`Scribe` is already a deprecation alias).
 

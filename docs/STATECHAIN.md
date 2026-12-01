@@ -1,20 +1,28 @@
-# Sidechain document helpers (moved)
-There is **no** Fabric `Statechain` type.
+# Sidechain
+A sidechain is a [`Chain`](../types/chain.js) of [`Block`](../types/block.js)s.
+The same methods serve a Bitcoin chain and a Fabric chain. Fabric adds
+transitions on those blocks. It does not replace the chain with a JSON document.
 
-Sealed JSON document APIs live under distributed-execution helpers:
-
-**[`functions/sidechainState`](../functions/sidechainState.js)** — see
-**[DISTRIBUTED_EXECUTION.md](./DISTRIBUTED_EXECUTION.md)**.
+Bitcoin transactions and blocks are the standard encoding (`toBitcoin()`).
+JSON is another output: `document()` folds RFC6902 patches carried on the
+blocks into `{ version, clock, content }`. `Chain.sidechain` is that encoding.
 
 ```js
-const sidechainState = require('@fabric/core/functions/sidechainState');
+const Chain = require('@fabric/core/types/chain');
+const chain = new Chain({ network: 'regtest' });
+chain.apply([{ op: 'add', path: '/hello', value: 'world' }]);
+chain.toBitcoin();   // standard encoding
+chain.document();    // JSON encoding
 ```
 
-Hub operator surface (RPC / HTTP) still says “sidechain”; that is not a core type.
+Every [`Channel`](../types/channel.js) and [`Contract`](../types/contract.js)
+has its own `chain`, mapping to those blocks and transactions.
+
+See [DISTRIBUTED_EXECUTION.md](./DISTRIBUTED_EXECUTION.md).
 
 ## OP_RETURN hallmarks (short format)
 
-**[`functions/fabricHallmark`](../functions/fabricHallmark.js)** encodes a **40-byte** on-chain mark (not a 208-byte AMP Message):
+**[`types/hallmark.js`](../types/hallmark.js)** encodes a **40-byte** on-chain mark (not a 208-byte AMP Message):
 
 | Bytes | Content |
 |------:|---------|

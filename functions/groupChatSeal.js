@@ -18,7 +18,9 @@ const crypto = require('crypto');
 const { secp256k1 } = require('@noble/curves/secp256k1.js');
 const HKDF = require('../types/hkdf');
 const Key = require('../types/key');
-const { tipDigestHex } = require('./contractStateSigning');
+function tipDigestHex (contractId, clock, stateDigest) {
+  return require('../types/contract').stateSigning.tipDigestHex(contractId, clock, stateDigest);
+}
 const { pubkeyXOnly, pubkeyCompressed } = require('../types/key');
 
 /** Tip-bound interim scheme (not hub-blind). */

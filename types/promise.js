@@ -5,7 +5,7 @@ const {
   isSealedEnvelope,
   openSealedJson,
   sealJson
-} = require('../functions/sealedBlob');
+} = require('./key').seal;
 
 const MAX_MEMORY = Math.pow(2, 21) + (64 * 1000);
 // A restored envelope chooses its own PBKDF2 cost; above this, `decrypt`

@@ -263,6 +263,22 @@ class Channel extends State {
 
     this['@id'] = this.id;
     this.status = 'initialized';
+    const config = settings || {};
+    const Machine = require('./machine');
+    this.machine = config.machine || new Machine({
+      channelId: this.id,
+      program: config.program || null
+    });
+    this.circuit = config.circuit || null;
+    this._state.program = config.program || null;
+    this._state.violations = [];
+    const Chain = require('./chain');
+    this.chain = config.chain instanceof Chain
+      ? config.chain
+      : new Chain({
+        network: config.network || 'regtest',
+        name: this.id
+      });
 
     return this;
   }
@@ -277,6 +293,107 @@ class Channel extends State {
 
   get counterparty () {
     return this._state.counterparty || null;
+  }
+
+  /**
+   * Program both peers run on their local {@link Machine}.
+   * @returns {Object|null}
+   */
+  get program () {
+    return this._state.program || this.settings.program || null;
+  }
+
+  /**
+   * Run the shared program on this peer's Machine. A policy failure updates the
+   * Contract and returns the slash and L1 enforcement behaviors.
+   * @param {*} [input]
+   * @param {Object} [options]
+   * @returns {Promise<Object>}
+   */
+  async watch (input, options) {
+    const opts = options || {};
+    const program = opts.program || this.program;
+    if (!program) return { ok: true, violation: null, result: null };
+    const result = await this.machine.constructor.run(program, Object.assign({
+      input: input,
+      witness: opts.witness,
+      context: opts.context,
+      machine: this.machine,
+      contract: this.contract || opts.contract
+    }, opts.run || {}));
+    const policy = opts.policy || this.settings.policy;
+    let violation = null;
+    if (typeof policy === 'function') violation = policy(result, this) || null;
+    else if (result && result.ok === false) violation = { reason: result.error || 'program rejected' };
+    if (!violation) return { ok: true, violation: null, result: result };
+    return this._applyViolation(violation, result, opts);
+  }
+
+  /**
+   * Garble a public program. Pass <code>options.garble</code>, or override this
+   * method on a subclass, to supply a real garbler. Otherwise the program passes through.
+   * @param {*} program
+   * @param {Object} [options]
+   * @returns {*}
+   */
+  garble (program, options) {
+    const opts = options || {};
+    const Circuit = require('./circuit');
+    if (typeof opts.garble === 'function') {
+      const made = opts.garble.call(this, program, opts);
+      if (made instanceof Circuit) return made;
+    }
+    const circuit = program instanceof Circuit
+      ? program
+      : (this.circuit instanceof Circuit ? this.circuit : new Circuit());
+    return circuit.garble(program instanceof Circuit ? program : circuit, opts);
+  }
+
+  /**
+   * @param {Object} violation
+   * @param {Object} result
+   * @param {Object} opts
+   * @returns {Object}
+   * @private
+   */
+  _applyViolation (violation, result, opts) {
+    const record = {
+      at: Date.now(),
+      reason: violation.reason || 'policy violation',
+      runCommitmentHex: result && result.runCommitmentHex ? result.runCommitmentHex : null
+    };
+    this._state.violations.push(record);
+    const contract = opts.contract || this.settings.contract;
+    if (contract && contract._state && contract._state.content) {
+      if (!Array.isArray(contract._state.content.violations)) contract._state.content.violations = [];
+      contract._state.content.violations.push(record);
+    }
+    let slash = null;
+    const deposit = violation.deposit || opts.deposit || this.settings.deposit;
+    const fraudProof = violation.fraudProof || opts.fraudProof || this.settings.fraudProof;
+    if (deposit && fraudProof) {
+      const Bond = require('./bond');
+      slash = Bond.preparePenaltySpend(deposit, {
+        fraudProof: fraudProof,
+        fundedTxHex: violation.fundedTxHex || opts.fundedTxHex || this.settings.fundedTxHex,
+        destinationAddress: violation.destinationAddress || opts.destinationAddress || this.settings.penaltyAddress,
+        feeSats: violation.feeSats != null ? violation.feeSats : opts.feeSats,
+        consumed: opts.consumed
+      });
+    }
+    const publish = (typeof opts.publishEnforcement === 'function' && opts.publishEnforcement)
+      || (typeof this.settings.publishEnforcement === 'function' && this.settings.publishEnforcement);
+    const enforcement = publish
+      ? publish.call(this, record, result)
+      : { published: false, transaction: violation.enforcementTx || null };
+    if (typeof this.commit === 'function') this.commit();
+    return {
+      ok: false,
+      violation: record,
+      result: result,
+      slash: slash,
+      enforcement: enforcement
+    };
   }
 
   get balance () {
@@ -2545,7 +2662,9 @@ class ChannelSession {
     const theirRemoteRevoked = int(body.remoteRevokedThrough);
     for (let n = Math.max(0, theirRemoteRevoked + 1, s.localRevokedThrough - 2); n <= s.localRevokedThrough; n++) out.push(this._revokeBody(n));
     const update = s.outbox && s.outbox.update;
-    if (update && int(body.lastSignedNumber) < s.number && bodyNumber(update) === s.number) out.push(update);
+    // A swap-in offer is held until its on-chain funding is confirmed. Resending
+    // it here would publish that offer on reconnect.
+    if (update && !(s.outbox && s.outbox.hold) && int(body.lastSignedNumber) < s.number && bodyNumber(update) === s.number) out.push(update);
     return out;
   }
 

@@ -7,7 +7,7 @@ const {
   resolveDocumentContentHashHex,
   purchaseContentHashHex,
   paymentHashHexFromKey
-} = require('../functions/documentPaymentHash');
+} = require('../types/document').resolveContentHash;
 const { prepareSealedSale } = require('../types/document');
 const Document = require('../types/document');
 

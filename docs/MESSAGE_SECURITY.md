@@ -38,8 +38,8 @@ follows them cannot be made to sign something a site chose for it.
 | `Fabric/Message` | Wire frame header ‖ body (`types/message`) |
 | `Fabric/Sign` | Generic `Key#sign` / `Key#verify` |
 | `Fabric/FederationWitness` | Threshold witnesses over canonical JSON naming its `kind` (Beacon epochs, federation blocks, execution runs, `Federation#sign`) |
-| `Fabric/ContractState` | Contract-namespace state tip (`functions/contractStateSigning`) |
-| `Fabric/SidechainState` | Sidechain state patch proposal (`functions/sidechainState`) |
+| `Fabric/ContractState` | Contract-namespace state tip (`Contract.stateSigning`) |
+| `Fabric/SidechainState` | Sidechain state patch proposal (`Chain.sidechain`) |
 | `Fabric/BlockAuthor` | Gossip block author signature |
 | `Fabric/BLSBinding` | Link from a secp256k1 validator key to its BLS key |
 | `Fabric/SessionKey` | Parent key binding a Peer session key |
@@ -56,7 +56,7 @@ confused with yours.
 
 ## Passport sign-in
 A site asks for a sign-in with a `PASSPORT_CHALLENGE` frame for its own pinned
-origin (`functions/passport`: `createChallenge`). The signer reads it, takes
+origin (`types/passport`: `createChallenge`). The signer reads it, takes
 the origin from the browser (never from the frame), shows it, and on approval
 answers with a `PASSPORT_ASSERTION` signed by the identity key. The assertion
 names the origin, the nonce, the sha256 of the challenge, and the network, and

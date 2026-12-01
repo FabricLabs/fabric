@@ -1288,9 +1288,8 @@ describe('@fabric/core/functions/fabricOperatorIdentity', function () {
   it('watch-only FABRIC_XPRV beats wallet.json fallback', function () {
     const watch = new Key({ mnemonic: PHRASE_A });
     const walletKey = new Key({ mnemonic: PHRASE_B });
-    const orig = require('../functions/fabricWalletIdentity').loadIdentityFromWalletFile;
-    const walletMod = require('../functions/fabricWalletIdentity');
-    walletMod.loadIdentityFromWalletFile = function () {
+    const orig = Key.loadIdentityFromWalletFile;
+    Key.loadIdentityFromWalletFile = function () {
       return { xprv: walletKey.xprv, xpub: walletKey.xpub };
     };
     try {
@@ -1303,7 +1302,7 @@ describe('@fabric/core/functions/fabricOperatorIdentity', function () {
       assert.strictEqual(resolved.key.xpub, watch.xpub);
       assert.strictEqual(resolved.key.xprv, undefined);
     } finally {
-      walletMod.loadIdentityFromWalletFile = orig;
+      Key.loadIdentityFromWalletFile = orig;
     }
   });
 });

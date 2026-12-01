@@ -73,7 +73,6 @@
     "Token": null,
     "Transaction": "Actor",
     "Tree": "Actor",
-    "TypeTree": null,
     "Validator": "Fabric",
     "Vector": "EventEmitter",
     "Wallet": "Service",
@@ -85,7 +84,6 @@
     "Local": "Service",
     "Redis": "Service",
     "Text": "Service",
-    "Turntable": "Service",
     "ZMQ": "Service",
     "Distribution": "Contract",
     "EventEmitter": null,
@@ -107,7 +105,6 @@
     },
     "Renderer": {},
     "Token": {},
-    "TypeTree": {},
     "Witness": {},
     "EventEmitter": {
       "Actor": {
@@ -155,7 +152,6 @@
           "Local": {},
           "Redis": {},
           "Text": {},
-          "Turntable": {},
           "ZMQ": {}
         },
         "State": {
@@ -797,15 +793,6 @@
       ]
     },
     {
-      "file": "types/typetree.js",
-      "classes": [
-        {
-          "name": "TypeTree",
-          "extends": null
-        }
-      ]
-    },
-    {
       "file": "types/validator.js",
       "classes": [
         {
@@ -900,15 +887,6 @@
       "classes": [
         {
           "name": "Text",
-          "extends": "Service"
-        }
-      ]
-    },
-    {
-      "file": "services/turntable.js",
-      "classes": [
-        {
-          "name": "Turntable",
           "extends": "Service"
         }
       ]
