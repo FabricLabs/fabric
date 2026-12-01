@@ -34,6 +34,7 @@ const Key = require('./key');
 const truncateMiddle = require('../functions/truncateMiddle');
 const { chatTextOf, chatActorIdOf, formatChatLogLine } = require('../functions/fabricChatText');
 const { tryParsePersistedJson, tryParseWireJson, messageDataToString } = require('../functions/wireJson');
+const { stringifyRedacted } = require('../functions/redactSecrets');
 const { CliDocumentExchange } = require('./documentBook').exchange;
 const { findSession, listRefundCandidates } = require('./documentBook');
 const cliContracts = (function () {
@@ -3245,7 +3246,8 @@ class CLI extends FabricShell {
   }
 
   _handleSettingsRequest () {
-    this._appendMessage(`Local Settings: ${JSON.stringify(this.settings, null, '  ')}`);
+    // Settings hold the seed, xprv, passphrase, and RPC passwords: never print them.
+    this._appendMessage(`Local Settings: ${stringifyRedacted(this.settings, '  ')}`);
   }
 
   _handleHelpRequest (params) {

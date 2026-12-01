@@ -39,6 +39,19 @@ const HOME_ENV_KEYS = new Set([
 ]);
 
 /**
+ * Secret keys `~/.fabric/env` may still be read for (an operator can put them
+ * there by hand) but that {@link upsertFabricHomeEnv} never writes: a stamped
+ * xprv or password beside a sealed `wallet.json` undoes the seal.
+ */
+const HOME_ENV_SECRET_KEYS = new Set([
+  'FABRIC_SEED',
+  'FABRIC_MNEMONIC',
+  'FABRIC_XPRV',
+  'FABRIC_PASSWORD',
+  'FABRIC_PASSPHRASE'
+]);
+
+/**
  * @param {Object} [opts]
  * @param {string} [opts.home]
  * @param {string} [opts.store]
@@ -222,6 +235,8 @@ function readHubAdminToken (env = process.env, opts = {}) {
 /**
  * Merge values into `~/.fabric/env` (0600). Existing keys are replaced when
  * present in `values`; other keys are preserved. Does not log secrets.
+ * Refuses to write a value for any of {@link HOME_ENV_SECRET_KEYS} (clearing
+ * one with `null` / `''` is allowed).
  *
  * @param {Object<string, string|null|undefined>} values
  * @param {Object} [opts]
@@ -237,6 +252,9 @@ function upsertFabricHomeEnv (values, opts = {}) {
   const merged = Object.assign({}, existing);
   for (const [key, val] of Object.entries(values || {})) {
     if (!HOME_ENV_KEYS.has(key)) continue;
+    if (HOME_ENV_SECRET_KEYS.has(key) && val != null && val !== '') {
+      throw new Error(`${key} is secret material; it is not written to ${HOME_ENV_FILENAME}`);
+    }
     if (val == null || val === '') {
       delete merged[key];
     } else {
@@ -259,6 +277,7 @@ function upsertFabricHomeEnv (values, opts = {}) {
 
 module.exports = {
   HOME_ENV_KEYS,
+  HOME_ENV_SECRET_KEYS,
   HOME_ENV_FILENAME,
   HUB_ADMIN_TOKEN_FILENAME,
   WALLET_FILE_MODE,
@@ -358,9 +377,8 @@ function runEnsureHomeEnvCli (argv = process.argv) {
       FABRIC_HUB_ADMIN_TOKEN_FILE: tokenPath
     };
     if (source === 'wallet.json') {
-      // Prefer the extended key only. Stamping seed/mnemonic beside xprv leaves
-      // unused secret material on disk (`keySettingsFromEnv` returns on XPRV first).
-      stamped.FABRIC_XPRV = key.xprv;
+      // Public half only: the xprv stays sealed in wallet.json. Writing it here
+      // in plaintext would undo the password seal and the idle lock.
       if (key.xpub) stamped.FABRIC_XPUB = key.xpub;
     }
 
@@ -373,6 +391,18 @@ function runEnsureHomeEnvCli (argv = process.argv) {
     console.log('[FABRIC:HOME-ENV] identity    ', source, publicKeyPrefix(key) || '');
     console.log('[FABRIC:HOME-ENV] wallet.json ', walletExists ? (walletLocked && source !== 'wallet.json' ? 'present (sealed; FABRIC_PASSWORD to import)' : 'present') : 'missing');
     console.log('[FABRIC:HOME-ENV] token source', check.source || 'written');
+    const leftover = (() => {
+      try {
+        const current = parseDotEnvText(fs.readFileSync(envPath, 'utf8'));
+        return Array.from(HOME_ENV_SECRET_KEYS).filter((k) => current[k]);
+      } catch (_) {
+        return [];
+      }
+    })();
+    if (leftover.length) {
+      console.log('[FABRIC:HOME-ENV] Warning: plaintext secrets in', envPath + ':', leftover.join(', '));
+      console.log('                  Remove them once wallet.json holds this identity.');
+    }
     if (walletExists && walletLocked && source !== 'wallet.json') {
       console.log('[FABRIC:HOME-ENV] Note: sealed wallet was not unlocked; token is from', source + '.');
       console.log('                  Re-run with FABRIC_PASSWORD to stamp identity from wallet.json.');

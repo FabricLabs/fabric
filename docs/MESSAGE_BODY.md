@@ -159,7 +159,7 @@ the mapping cannot drift:
 
 | Opcode | Keys with their own field |
 |--------|---------------------------|
-| `P2P_SESSION_OFFER` | `type`, `actor.{id, pubkey, parentPubkey, parentXpub, parentSignature}`, `object.challenge`, `object.maxFrameBytes` (`u32`) |
+| `P2P_SESSION_OFFER` | `type`, `actor.{id, pubkey, parentPubkey, parentXpub, parentSignature}` (`parentXpub` is always `null`; older peers sent it, so it still decodes), `object.challenge`, `object.maxFrameBytes` (`u32`); `object.noiseBinding` `{ local, remote }` (64-hex Noise statics) rides in `extra` |
 | `P2P_SESSION_OPEN` | the same `type` and `actor` keys, `object.{initiator, counterparty, solution}`, `object.maxFrameBytes` |
 | `P2P_INVENTORY_REQUEST` | `kind`, `created`, `offerBtc`, `maxSats`, `buyerRefundPublicKey`, `blobHashHex`, `merkleRootHex`, `inventoryRelayTtl`, `htlcLocktimeBlocks`, `htlcAmountSats` |
 | `P2P_INVENTORY_RESPONSE` | `kind`, `created`, `inventoryId`, `page`, `pages`, `items` (JSON, key order kept) |

@@ -778,12 +778,16 @@ class Chain extends Actor {
     const headerHex = block._state && block._state.headerHex;
     const bits = block.bits;
     const compact = Block.targetFromBits(bits);
-    if (headerHex || compact != null) {
-      if (this._state.blocks[block.id]) throw new Error('header already counted');
-      const tip = this._state.consensus;
-      const extendsTip = !tip
+    const claimsHeader = Boolean(headerHex) || compact != null;
+    if (this._state.blocks[block.id]) throw new Error('header already counted');
+    if (block._explicitId === true && !claimsHeader) {
+      throw new Error('header does not commit to this block');
+    }
+    if (claimsHeader) {
+      const proven = this._provenTip || null;
+      const extendsTip = !proven
         ? block.parent == null
-        : String(block.parent) === String(tip);
+        : String(block.parent) === String(proven);
       if (!extendsTip) throw new Error('header does not extend the tip');
       const check = block.validate({
         consensus: CONSENSUS_POW,
@@ -794,6 +798,7 @@ class Chain extends Actor {
       if (!check.ok) throw new Error(check.reason || 'invalid block');
       const workBits = headerHex ? Block.parseHeader(headerHex).bits : bits;
       this._chainwork = (this._chainwork || 0n) + Block.blockProof(workBits);
+      this._provenTip = block.id;
     }
 
     if (this.blocks.length <= 0) {
@@ -806,7 +811,9 @@ class Chain extends Actor {
 
     this._state.blocks[block.id] = rec;
     this._state.ledger.push(block.id);
-    this._state.consensus = block.id;
+    if (!this._provenTip || claimsHeader) {
+      this._state.consensus = block.id;
+    }
 
     this._state.content.actors[block.id] = block.generic ? block.generic.object : rec;
     this._state.content.blocks.push(block.id);

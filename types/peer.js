@@ -933,6 +933,14 @@ class Peer extends Service {
       sessionTtlMs: PEER_MUSIG_SESSION_TTL_MS
     }, config.musig2);
 
+    // Noise channel binding (H1): each side signs the Noise static keys it saw
+    // into P2P_SESSION_OFFER / P2P_SESSION_OPEN, so a relaying man in the middle
+    // (different statics on each leg) is caught. A mismatched binding always
+    // ends the session; `require: true` also refuses peers that send none.
+    this.settings.noiseBinding = Object.assign({
+      require: false
+    }, config.noiseBinding);
+
     // FABRIC_INTERFACE / FABRIC_PEER_INTERFACE override bind when set.
     this.settings.interface = resolveFabricPeerInterface({
       interface: this.settings.interface,
@@ -2679,7 +2687,7 @@ class Peer extends Service {
 
   }
 
-  _beginFabricHandshake (client) {
+  _beginFabricHandshake (client, noiseBinding = null) {
     const keyClaim = this._buildSessionKeyExchangeClaim(this.identity.id);
     // Start handshake
     const body = {
@@ -2698,6 +2706,7 @@ class Peer extends Service {
         fieldBodies: FIELD_BODIES_VERSION
       }
     };
+    if (noiseBinding) body.object.noiseBinding = noiseBinding;
 
     // Create offer message
     const P2P_SESSION_OFFER = Message.fromLegacyBody('P2P_SESSION_OFFER', body).signWithKey(this.key);
@@ -2870,9 +2879,12 @@ class Peer extends Service {
             socket.destroy(new Error(msg));
           });
         }
-        client.encrypt.once('handshake', () => {
+        client.encrypt.once('handshake', (_localPrivateKey, localPk, remotePk) => {
           socket._fabricNoiseHandshakeOk = true;
           socket.setTimeout(0);
+          this._rememberNoiseBinding(socket, localPk, remotePk);
+          // The offer signs the statics this handshake produced, so it is sent now.
+          this._beginFabricHandshake(client, socket._fabricNoiseBinding);
         });
         client.decrypt.on('data', (data) => {
           this._recordPeerBandwidth(target, 'in', data);
@@ -2880,7 +2892,6 @@ class Peer extends Service {
         });
         client.encrypt.pipe(socket).pipe(client.decrypt);
         this._registerNOISEClient(target, socket, client);
-        this._beginFabricHandshake(client);
         this.emit('connections:open', {
           address: target,
           id: target,
@@ -3048,7 +3059,10 @@ class Peer extends Service {
     return {
       pubkey: childPubkey,
       parentPubkey,
-      parentXpub: this.key.xpub || null,
+      // Never send the xpub: its chain code links every non-hardened child to
+      // this identity, and with one leaked child private key gives up the
+      // identity key. The field stays in the schema so older offers decode.
+      parentXpub: null,
       parentSignature
     };
   }
@@ -3115,6 +3129,66 @@ class Peer extends Service {
    * @param {Object} [opts]
    * @param {boolean} [opts.peeledForward]
    */
+  /**
+   * Keep the Noise static public keys of a finished handshake on its socket
+   * (hex; the private key is never kept).
+   * @private
+   * @param {Object} socket
+   * @param {Buffer|Uint8Array} localPk
+   * @param {Buffer|Uint8Array} remotePk
+   */
+  _rememberNoiseBinding (socket, localPk, remotePk) {
+    if (!socket) return;
+    const hex = (k) => (k != null && k.length === 32) ? Buffer.from(k).toString('hex') : null;
+    const local = hex(localPk);
+    const remote = hex(remotePk);
+    socket._fabricNoiseBinding = (local && remote) ? { local, remote } : null;
+  }
+
+  /**
+   * Check that a session offer / open was signed for this Noise session: its
+   * `object.noiseBinding.local` must be the remote static we saw and `.remote`
+   * our own. A frame relayed by a man in the middle carries the statics of the
+   * other leg and fails.
+   * @private
+   * @param {Object} message Legacy JSON body
+   * @param {string} originName Connection address
+   * @param {string} kind Frame type, for messages
+   * @returns {boolean|null} `true` bound, `false` unbound legacy peer allowed, `null` refused
+   */
+  _checkSessionNoiseBinding (message, originName, kind) {
+    const conn = originName && this.connections ? this.connections[originName] : null;
+    const seen = conn && conn._fabricNoiseBinding;
+    const claimed = message && message.object && message.object.noiseBinding;
+    if (claimed == null) {
+      if (this.settings.noiseBinding && this.settings.noiseBinding.require) {
+        this.emit('warning', `[FABRIC:PEER] Refusing ${kind} from ${originName}: no Noise channel binding`);
+        if (conn && typeof conn._destroyFabric === 'function') conn._destroyFabric();
+        if (conn && typeof conn.destroy === 'function') conn.destroy();
+        return null;
+      }
+      if (seen) this.emit('warning', `[FABRIC:PEER] ${kind} from ${originName} has no Noise channel binding (older peer); session is not bound to its transport`);
+      return false;
+    }
+    const norm = (v) => (typeof v === 'string' && /^[0-9a-fA-F]{64}$/.test(v)) ? v.toLowerCase() : null;
+    const local = norm(claimed && claimed.local);
+    const remote = norm(claimed && claimed.remote);
+    if (!local || !remote) {
+      this._punishPeerForSessionKeyViolation(originName, 'malformed Noise channel binding');
+      return null;
+    }
+    if (!seen) {
+      // Not on a Noise connection we hold: nothing to check against.
+      this.emit('warning', `[FABRIC:PEER] Refusing ${kind} from ${originName}: Noise channel binding on an unknown transport`);
+      return null;
+    }
+    if (local !== seen.remote || remote !== seen.local) {
+      this._punishPeerForSessionKeyViolation(originName, 'Noise channel binding does not match this connection (relayed handshake)');
+      return null;
+    }
+    return true;
+  }
+
   _punishPeerForSessionKeyViolation (originName, reason, opts = {}) {
     const peeledForward = opts.peeledForward === true;
     const penalty = Number(this.settings.wireTraffic && this.settings.wireTraffic.sessionKeyViolationPenalty) ||
@@ -3971,6 +4045,8 @@ class Peer extends Service {
         message, signerPubkeyHex, connAddress, { peeledForward: opts.peeledForward === true });
       if (!sessionClaim) return this;
     }
+    const offerBound = this._checkSessionNoiseBinding(message, connAddress, 'P2P_SESSION_OFFER');
+    if (offerBound === null) return this;
 
     // Self-dial / hairpin: remote presented a session signed with our own Fabric key.
     // (Actor-id alone is not enough — an attacker can claim our id with another key.)
@@ -4030,7 +4106,8 @@ class Peer extends Service {
       address: connAddress,
       id: peerId,
       publicKey: signerPubkeyHex,
-      direction: 'inbound'
+      direction: 'inbound',
+      transportBound: offerBound
     });
 
     // Send session open event
@@ -4052,6 +4129,10 @@ class Peer extends Service {
         fieldBodies: FIELD_BODIES_VERSION
       }
     };
+    {
+      const conn = this.connections[connAddress];
+      if (conn && conn._fabricNoiseBinding) body.object.noiseBinding = conn._fabricNoiseBinding;
+    }
 
     const PACKET_SESSION_START = Message.fromLegacyBody('P2P_SESSION_OPEN', body).signWithKey(this.key);
     const reply = PACKET_SESSION_START.toBuffer();
@@ -4080,6 +4161,8 @@ class Peer extends Service {
         return this;
       }
     }
+    const openBound = this._checkSessionNoiseBinding(message, origin && origin.name, 'P2P_SESSION_OPEN');
+    if (openBound === null) return this;
     // Hairpin: OPEN signed with our own key (SESSION_OFFER path should catch first).
     // Note: object.initiator === our id is normal when we dialed and they accepted.
     if (this._isOwnFabricPubkey(signerPubkeyHex)) {
@@ -4110,7 +4193,8 @@ class Peer extends Service {
       address: origin.name,
       id: openPeerId,
       publicKey: signerPubkeyHex,
-      direction: 'outbound'
+      direction: 'outbound',
+      transportBound: openBound
     });
     return this;
   }
@@ -5007,6 +5091,7 @@ class Peer extends Service {
     // Set up NOISE event handlers
     handler.encrypt.on('handshake', (_lk, localPk, remotePk) => {
       socket._fabricNoiseHandshakeOk = true;
+      this._rememberNoiseBinding(socket, localPk, remotePk);
       if (typeof socket.setTimeout === 'function') socket.setTimeout(0);
       if (this.settings.debug) {
         // Transport diagnostics only — never log private key material from the handshake.

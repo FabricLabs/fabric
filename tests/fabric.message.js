@@ -2067,6 +2067,11 @@ describe('Message legacy bodies', function () {
       assert.deepStrictEqual(roundTrip('SessionOpen', open), open);
     });
 
+    it('a session offer never carries the identity xpub', function () {
+      assert.strictEqual(claim.parentXpub, null);
+      assert.ok(!/[xt]pub[1-9A-HJ-NP-Za-km-z]{20,}/.test(JSON.stringify(sessionOffer)));
+    });
+
     it('a field session offer passes the key-exchange check like JSON', function () {
       const receiver = new Peer(offlinePeerSettings());
       const fromJson = receiver._validateSessionKeyExchangeClaim(sessionOffer, claim.pubkey, 'a');

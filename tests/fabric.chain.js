@@ -409,6 +409,19 @@ describe('@fabric/core/types/chain', function () {
       });
       await assert.rejects(() => easy.append(loose), /proof of work not met|does not commit/);
       assert.strictEqual(chain.chainwork, proof.toString(10));
+      const squat = {
+        id: parsed.blockHash,
+        data: { patches: [{ op: 'add', path: '/paid', value: 1 }] }
+      };
+      await assert.rejects(() => chain.append(squat), /does not commit to this block|header already counted/);
+      assert.strictEqual(chain.document().content.paid, undefined);
+      const early = new Chain({ network: 'mainnet' });
+      await assert.rejects(() => early.append(squat), /does not commit to this block/);
+      await early.append({ tip: parsed.blockHash, hash: parsed.blockHash, height: 1, tx: [] });
+      await early.append(block);
+      assert.strictEqual(early.tip, parsed.blockHash);
+      assert.strictEqual(early.chainwork, proof.toString(10));
+      assert.strictEqual(early.document().content.paid, undefined);
     });
 
     it('mines a compact target with the bitcoin header check', async function () {

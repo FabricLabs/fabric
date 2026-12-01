@@ -1265,16 +1265,33 @@ describe('@fabric/core/types/environment home', function () {
   it('fills missing env keys from ~/.fabric/env without overriding process env', function () {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabric-home-env-'));
     try {
-      upsertFabricHomeEnv({
-        FABRIC_XPRV: 'xprv-from-file',
-        FABRIC_SEED: 'aa'.repeat(32)
-      }, { store: dir });
+      // Hand-written secrets are still read; upsert never writes them.
+      fs.writeFileSync(path.join(dir, 'env'), [
+        'FABRIC_XPRV=xprv-from-file',
+        `FABRIC_SEED=${'aa'.repeat(32)}`
+      ].join('\n') + '\n', { encoding: 'utf8', mode: 0o600 });
       const env = { FABRIC_XPRV: 'xprv-already-set' };
       const n = loadFabricHomeEnv(env, { store: dir });
       assert.ok(n >= 1);
       assert.strictEqual(env.FABRIC_XPRV, 'xprv-already-set');
       assert.strictEqual(env.FABRIC_SEED, 'aa'.repeat(32));
       assert.ok(HOME_ENV_KEYS.has('FABRIC_XPRV'));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('upsertFabricHomeEnv refuses to write secret material', function () {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabric-home-env-secret-'));
+    try {
+      for (const key of ['FABRIC_XPRV', 'FABRIC_SEED', 'FABRIC_MNEMONIC', 'FABRIC_PASSWORD', 'FABRIC_PASSPHRASE']) {
+        assert.throws(() => upsertFabricHomeEnv({ [key]: 'secret' }, { store: dir }), /secret material/);
+      }
+      assert.ok(!fs.existsSync(path.join(dir, 'env')));
+      upsertFabricHomeEnv({ FABRIC_XPUB: 'xpub-public', FABRIC_XPRV: null }, { store: dir });
+      const parsed = parseDotEnvText(fs.readFileSync(path.join(dir, 'env'), 'utf8'));
+      assert.strictEqual(parsed.FABRIC_XPUB, 'xpub-public');
+      assert.strictEqual(parsed.FABRIC_XPRV, undefined);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

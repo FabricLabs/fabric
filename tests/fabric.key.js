@@ -1306,3 +1306,27 @@ describe('@fabric/core/functions/fabricOperatorIdentity', function () {
     }
   });
 });
+
+describe('@fabric/core/types/key serialization', function () {
+  const XPRV = /[xt]prv[1-9A-HJ-NP-Za-km-z]{20,}/;
+
+  it('JSON.stringify never includes private material', function () {
+    const key = new Key({ mnemonic: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about' });
+    const json = JSON.stringify({ nested: { key } });
+    assert.ok(!XPRV.test(json), 'xprv leaked');
+    assert.ok(!json.includes('abandon'), 'mnemonic leaked');
+    assert.ok(!json.includes(key.private.toString('hex')), 'private key leaked');
+    const view = JSON.parse(json).nested.key;
+    assert.strictEqual(view.type, 'Key');
+    assert.strictEqual(view.public, key.pubkey);
+  });
+
+  it('util.inspect redacts private material', function () {
+    const util = require('util');
+    const key = new Key();
+    const text = util.inspect({ a: { b: key } }, { depth: 10 });
+    assert.ok(!XPRV.test(text), 'xprv leaked');
+    assert.ok(!text.includes(key.private.toString('hex')), 'private key leaked');
+    assert.ok(text.includes(key.pubkey));
+  });
+});

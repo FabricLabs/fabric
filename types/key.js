@@ -1097,6 +1097,35 @@ class Key extends EventEmitter {
    * This method should be called when the key is no longer needed
    * to prevent sensitive data from remaining in memory.
    */
+  /**
+   * Public view for `JSON.stringify`. Never includes the private key, xprv,
+   * xpub, seed, mnemonic, passphrase, or password — a Key held by a Peer,
+   * Identity, or settings object must not leak them into logs or payloads.
+   * @returns {{ type: string, public: (string|null), address: (string|null), network: string }}
+   */
+  toJSON () {
+    const data = this['@data'] || {};
+    let pub = data.public || null;
+    if (!pub) {
+      try { pub = this.pubkey; } catch (_) { pub = null; }
+    }
+    return {
+      type: 'Key',
+      public: pub,
+      address: data.address || null,
+      network: this.settings && this.settings.network
+    };
+  }
+
+  /**
+   * Redacted form for `console.log` / `util.inspect`.
+   * @returns {string}
+   */
+  [Symbol.for('nodejs.util.inspect.custom')] () {
+    const view = this.toJSON();
+    return `Key { public: ${view.public ? `'${view.public}'` : 'null'}, private: ${this.private ? '[redacted]' : 'null'} }`;
+  }
+
   secure () {
     // Update state before clearing key material, so commit can still be signed.
     this._state.status = 'secured';

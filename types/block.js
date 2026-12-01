@@ -299,6 +299,7 @@ class Block extends Actor {
 
     if (src.headerHex) this._state.headerHex = String(src.headerHex).toLowerCase();
     if (src.version != null) this._state.version = Number(src.version);
+    this._explicitId = src.id != null;
 
     Object.defineProperty(this, '_events', { enumerable: false });
     Object.defineProperty(this, '_eventCount', { enumerable: false });
