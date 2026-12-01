@@ -41,19 +41,40 @@ describe('@fabric/core/types/store', function () {
       assert.ok(info.hash);
     });
 
+    const STORE_MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+
     it('encryptedSettings attaches codec defaults', function () {
       const settings = Store.encryptedSettings({
         path: './stores/test-encrypted-settings',
-        persistent: false
+        persistent: false,
+        seed: STORE_MNEMONIC
       });
       assert.ok(settings.codec);
       assert.strictEqual(settings.type, 'EncryptedFabricStore');
     });
 
     it('openEncrypted returns a Store with encrypted defaults', function () {
-      const store = Store.openEncrypted({ persistent: false });
+      const store = Store.openEncrypted({ persistent: false, seed: STORE_MNEMONIC });
       assert.ok(store instanceof Store);
       assert.ok(store.codec);
+    });
+
+    it('encryptedSettings derives the same codec key from the same seed every time', function () {
+      const a = Store.encryptedSettings({ persistent: false, seed: STORE_MNEMONIC });
+      const b = Store.encryptedSettings({ persistent: false, seed: STORE_MNEMONIC });
+      assert.strictEqual(a.codec.key.pubkey, b.codec.key.pubkey);
+      assert.strictEqual(b.codec.decode(a.codec.encode('persisted')), 'persisted');
+    });
+
+    it('encryptedSettings refuses to invent a key', function () {
+      const saved = process.env.FABRIC_SEED;
+      delete process.env.FABRIC_SEED;
+      try {
+        assert.throws(() => Store.encryptedSettings({ persistent: false }), /key .*is required/);
+        assert.ok(Store.encryptedSettings({ persistent: false, ephemeral: true }).codec);
+      } finally {
+        if (saved !== undefined) process.env.FABRIC_SEED = saved;
+      }
     });
 
     it('remove deletes a key from Level and memory; _DELETE uses it', async function () {
@@ -417,11 +438,10 @@ describe('@fabric/core/types/store', function () {
       assert.deepStrictEqual(order, ['put 1', 'put 2', 'close']);
     });
 
-    it('_setEncrypted/_getEncrypted round-trip plain values without codec', async function () {
+    it('_setEncrypted refuses to write without a codec', async function () {
       const store = new Store({ persistent: false });
-      await store._setEncrypted('/wallet/secret', 'hello');
-      const out = await store._getEncrypted('/wallet/secret');
-      assert.strictEqual(out, 'hello');
+      await assert.rejects(() => store._setEncrypted('/wallet/secret', 'hello'), /need a codec/);
+      assert.strictEqual(await store._getEncrypted('/wallet/secret'), null);
     });
 
     it('_setEncrypted/_getEncrypted use codec when available', async function () {
@@ -571,7 +591,7 @@ describe('@fabric/core/types/store', function () {
       store.pong();
       await assert.rejects(store._setEncrypted('', 1), /Path is required/);
       assert.strictEqual(await store._getEncrypted(''), null);
-      assert.ok(Store.openEncrypted({ persistent: false }) instanceof Store);
+      assert.ok(Store.openEncrypted({ persistent: false, ephemeral: true }) instanceof Store);
     });
   });
 });

@@ -1675,7 +1675,9 @@ class FabricShell extends Service {
     this.node = new Peer(this.settings);
     this.actor = new Actor(this.settings);
     this.machine = new Machine(this.settings);
-    this.store = Store.openEncrypted(this.settings);
+    // Encrypt to the node's own key, so the store opens again after a restart
+    // whenever the node's identity is persistent.
+    this.store = Store.openEncrypted(Object.assign({}, this.settings, { key: this.node.key }));
 
     this.tips = new Store({ path: './stores/tips' });
     this.stash = new Store({ path: './stores/stash' });

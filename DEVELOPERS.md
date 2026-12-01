@@ -311,7 +311,7 @@ console.log('Signature (hex):', signature.toString('hex'));
 
 **`Store`** is the long-term Level-backed storage primitive. Pass an optional **`Codec`** (`types/codec`) in settings to encrypt values at rest; Level uses a `buffer` wire format with Fabric encrypt/decrypt.
 
-Use **`Store.encryptedSettings(settings)`** / **`Store.openEncrypted(settings)`** for defaults that match the former `types/keystore.js` (path `./stores/keystore`, `Codec` from `{ key, mode, version }` / `FABRIC_SEED`). Use additional plain **`Store`** instances for caches or indexes (no codec).
+Use **`Store.encryptedSettings(settings)`** / **`Store.openEncrypted(settings)`** for defaults that match the former `types/keystore.js` (path `./stores/keystore`). The `Codec` key comes from `settings.key` (a `Key` or Key settings), else `settings.seed` / `FABRIC_SEED` (mnemonic, hex seed, or xprv); with none of these it throws, unless `ephemeral: true` asks for a throwaway in-memory key. Values are `Key#encrypt` output (AES-256-GCM, `fgcm1:` prefix). `Store#_setEncrypted` refuses to write without a codec. Use additional plain **`Store`** instances for caches or indexes (no codec).
 
 **`FabricShell`** (browser/CLI shell) is **`types/service.js`** **`Service.FabricShell`**: it wires `Store.openEncrypted`, peer, machine, tips/stash stores, and resources. **`CLI`** extends **`FabricShell`**.
 

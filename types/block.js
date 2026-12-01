@@ -299,7 +299,10 @@ class Block extends Actor {
 
     if (src.headerHex) this._state.headerHex = String(src.headerHex).toLowerCase();
     if (src.version != null) this._state.version = Number(src.version);
-    this._explicitId = src.id != null;
+    // An `id` the caller supplies is a claim (e.g. a Bitcoin block hash) unless
+    // it is the id this block's own content already gives it — as in a
+    // `toRecord()` replay of a playnet or `Chain#apply` block.
+    this._explicitId = structured && src.id != null && !this._idMatchesContent(String(src.id));
 
     Object.defineProperty(this, '_events', { enumerable: false });
     Object.defineProperty(this, '_eventCount', { enumerable: false });
@@ -322,6 +325,32 @@ class Block extends Actor {
     }
 
     return this;
+  }
+
+  /**
+   * True when `id` is the id this block's content derives on its own: the
+   * structured digest, or the playnet Actor id of `{ parent, transactions }`.
+   * @private
+   * @param {string} id
+   * @returns {boolean}
+   */
+  _idMatchesContent (id) {
+    const digest = blockDigest({
+      id: '',
+      parent: this._state.parent,
+      height: this._state.height,
+      type: this._state.blockType,
+      data: this._state.data,
+      author: this._state.author,
+      federationWitness: this._state.federationWitness
+    }).slice(0, 32);
+    if (id === digest) return true;
+    try {
+      const legacy = new Block({ parent: this._state.parent, transactions: this._state.transactions || {} });
+      return id === legacy.id;
+    } catch (_) {
+      return false;
+    }
   }
 
   get id () {

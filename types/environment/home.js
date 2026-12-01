@@ -377,9 +377,14 @@ function runEnsureHomeEnvCli (argv = process.argv) {
       FABRIC_HUB_ADMIN_TOKEN_FILE: tokenPath
     };
     if (source === 'wallet.json') {
-      // Public half only: the xprv stays sealed in wallet.json. Writing it here
-      // in plaintext would undo the password seal and the idle lock.
-      if (key.xpub) stamped.FABRIC_XPUB = key.xpub;
+      // No identity in the env for a wallet: an xprv here would undo the
+      // password seal, and an xpub would make later processes resolve a
+      // watch-only identity ahead of wallet.json (no signing). Drop an
+      // FABRIC_XPUB an earlier stamp wrote for this same wallet.
+      try {
+        const current = parseDotEnvText(fs.readFileSync(fabricHomeEnvPath({ home, store }), 'utf8'));
+        if (key.xpub && current.FABRIC_XPUB === key.xpub) stamped.FABRIC_XPUB = null;
+      } catch (_) { /* no env file yet */ }
     }
 
     const envPath = upsertFabricHomeEnv(stamped, { home, store });

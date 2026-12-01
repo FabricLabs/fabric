@@ -221,24 +221,42 @@ class Store extends Actor {
    */
   static encryptedSettings (settings = {}) {
     const Codec = require('./codec');
+    const Key = require('./key');
     const envSeed = (typeof process !== 'undefined' && process.env && process.env.FABRIC_SEED) || null;
+    // Keep Key / Codec instances out of lodash.merge (it would deep-copy them).
+    const { key, codec: givenCodec, ...rest } = settings || {};
     const merged = merge({
       name: 'Keystore',
       path: './stores/keystore',
       type: 'EncryptedFabricStore',
       persistent: true,
-      mode: 'aes-256-cbc',
+      mode: 'aes-256-gcm',
       version: 0,
       seed: envSeed
-    }, settings);
+    }, rest);
 
-    const codec = merged.codec || new Codec({
-      key: merged.key,
-      mode: merged.mode,
-      version: merged.version
-    });
+    let codec = givenCodec || null;
+    if (!codec) {
+      let keySettings = key || null;
+      if (!keySettings && merged.seed) {
+        // `seed` (or FABRIC_SEED) may be a mnemonic, a hex seed, or an xprv.
+        const classified = Key.Material.classifyFabricKeyMaterial(merged.seed);
+        if (classified.kind === 'xprv') keySettings = { xprv: classified.xprv };
+        else if (classified.kind === 'mnemonic') keySettings = { mnemonic: classified.mnemonic };
+        else if (classified.kind === 'seedHex') keySettings = { seed: classified.seed };
+        else throw new Error('[FABRIC:STORE] Encrypted store seed is not a mnemonic, hex seed, or xprv.');
+      }
+      codec = new Codec({
+        key: keySettings,
+        ephemeral: merged.ephemeral === true,
+        version: merged.version
+      });
+    }
 
-    return merge(merged, { codec });
+    const out = merge(merged, {});
+    out.codec = codec;
+    if (key) out.key = key;
+    return out;
   }
 
   /**
@@ -263,17 +281,16 @@ class Store extends Actor {
       throw new Error('Path is required for encrypted store writes.');
     }
 
-    const plaintext = (typeof value === 'string') ? value : JSON.stringify(value);
-    let secret = plaintext;
-
-    // Prefer configured codec for at-rest encryption; fallback keeps compatibility.
-    if (this.codec && typeof this.codec.encode === 'function') {
-      const encoded = this.codec.encode(plaintext);
-      const encodedBuffer = Buffer.isBuffer(encoded)
-        ? encoded
-        : Buffer.from(String(encoded), 'utf8');
-      secret = encodedBuffer.toString('hex');
+    // Never write a "secret" in the clear: without a codec there is nothing to encrypt with.
+    if (!this.codec || typeof this.codec.encode !== 'function') {
+      throw new Error('Encrypted store writes need a codec (see Store.openEncrypted).');
     }
+    const plaintext = (typeof value === 'string') ? value : JSON.stringify(value);
+    const encoded = this.codec.encode(plaintext);
+    const encodedBuffer = Buffer.isBuffer(encoded)
+      ? encoded
+      : Buffer.from(String(encoded), 'utf8');
+    const secret = encodedBuffer.toString('hex');
 
     const name = this._getPathForKey(path);
     return this.set(`/secrets/${name}`, secret);

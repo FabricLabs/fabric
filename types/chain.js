@@ -784,9 +784,12 @@ class Chain extends Actor {
       throw new Error('header does not commit to this block');
     }
     if (claimsHeader) {
+      // The first proven header may start the header chain or extend the
+      // current (unproven) tip, as `generateBlock` does after `apply()` or a
+      // playnet block. Later headers must extend the last proven header.
       const proven = this._provenTip || null;
       const extendsTip = !proven
-        ? block.parent == null
+        ? (block.parent == null || String(block.parent) === String(this._state.consensus))
         : String(block.parent) === String(proven);
       if (!extendsTip) throw new Error('header does not extend the tip');
       const check = block.validate({
@@ -1182,6 +1185,11 @@ class Chain extends Actor {
 
     const bits = this.settings.bits;
     if (bits != null && Number(bits) > 0) {
+      // A header's prevBlockHash is 32 bytes, so it can only name a 64-hex
+      // block: the last proven header, else a 64-hex playnet tip, else none
+      // (a 16-byte `apply()` id cannot be committed to).
+      const tip = this._provenTip || this.consensus;
+      proposal.parent = (tip && /^[0-9a-f]{64}$/i.test(String(tip))) ? String(tip).toLowerCase() : null;
       const compact = Block.targetFromBits(bits) != null ? (Number(bits) >>> 0) : 0x207fffff;
       let nonce = 0;
       let block = new Block({ ...proposal, nonce, bits: compact });
@@ -1202,6 +1210,10 @@ class Chain extends Actor {
       return block;
     }
 
+    // Non-header blocks build on the ledger tip: once a header is proven,
+    // `consensus` stays on it and would hand every new block the same parent.
+    const ledger = this._state.ledger;
+    proposal.parent = ledger.length ? ledger[ledger.length - 1] : this.consensus;
     const block = new Block(proposal);
     await this.append(block);
     return block;

@@ -1297,6 +1297,32 @@ describe('@fabric/core/types/environment home', function () {
     }
   });
 
+  it('home-env stamps no identity for a wallet.json key and drops its own old FABRIC_XPUB', function () {
+    const { runEnsureHomeEnvCli } = require('../types/environment/home');
+    const iso = withIsolatedHome('fabric-home-env-wallet-');
+    const origLoad = Key.loadIdentityFromWalletFile;
+    const origLog = console.log;
+    try {
+      iso.clearIdentityEnv();
+      const key = new Key({ mnemonic: FIXTURE_SEED });
+      fs.mkdirSync(iso.store, { recursive: true });
+      fs.writeFileSync(path.join(iso.store, 'env'), `FABRIC_XPUB=${key.xpub}\nFABRIC_NETWORK=regtest\n`, { mode: 0o600 });
+      Key.loadIdentityFromWalletFile = () => ({ xprv: key.xprv });
+      console.log = () => {};
+      assert.strictEqual(runEnsureHomeEnvCli(['node', 'home.js', '--wallet-only']), 0);
+      console.log = origLog;
+      const written = parseDotEnvText(fs.readFileSync(path.join(iso.store, 'env'), 'utf8'));
+      assert.strictEqual(written.FABRIC_XPRV, undefined);
+      assert.strictEqual(written.FABRIC_XPUB, undefined, 'a stamped xpub would shadow wallet.json as watch-only');
+      assert.strictEqual(written.FABRIC_NETWORK, 'regtest');
+      assert.ok(written.FABRIC_HUB_ADMIN_TOKEN_FILE);
+    } finally {
+      console.log = origLog;
+      Key.loadIdentityFromWalletFile = origLoad;
+      iso.restore();
+    }
+  });
+
   it('readHubAdminToken prefers env over a token file', function () {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabric-admin-token-'));
     try {

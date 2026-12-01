@@ -164,5 +164,8 @@ Interactive mesh signing uses the existing `P2P_MUSIG_*` opcodes (`0x4220`–`0x
 ## Disclosure
 Report vulnerabilities to **`security@fabric.pub`**. Do not file public GitHub issues for undisclosed flaws. See also [AUDIT.md](AUDIT.md).
 
+## Encryption to a key (`Key#encrypt`, `Codec`, encrypted `Store`)
+`Key#encrypt` writes `fgcm1:<iv>:<tag>:<ciphertext>`: AES-256-GCM under a key HKDF-SHA256-derived from the private key (salt and AAD `Fabric/KeyEncrypt/v1`), so the signing key is never a cipher key and altered ciphertext does not open. The old unauthenticated `<iv>:<ciphertext>` AES-256-CBC form is still **read** (never written) so stored data can be migrated; `new Key({ …, legacyDecrypt: false })` refuses it. `Codec` and `Store.openEncrypted` need a real key (`key`, or `seed` / `FABRIC_SEED`) and throw rather than invent a random one, unless `ephemeral: true`; `FabricShell` encrypts to its node key. `Store#_setEncrypted` never falls back to plaintext.
+
 ## Tokens and scaffolds (not auth)
 `Token.toString()` is a JWT-shaped MAC with a hardcoded secret (`ffff`). Do not use it for sessions or admin. Hub and Sensemaker issue Schnorr-signed strings (`toSignedString` / node-signed session). `Capability#_generateToken` uses macaroon `rootKey: 'secret'`. `Session.encrypt` / `decrypt` are no-ops.

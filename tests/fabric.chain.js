@@ -424,6 +424,46 @@ describe('@fabric/core/types/chain', function () {
       assert.strictEqual(early.document().content.paid, undefined);
     });
 
+    it('replays recorded playnet and apply() blocks whose id is their own content id', async function () {
+      const source = new Chain({});
+      const played = await source.generateBlock();
+      const applied = source.apply([{ op: 'add', path: '/replayed', value: 1 }]).block;
+      const replay = new Chain({});
+      await replay.append(Block.fromRecord(played.toRecord()));
+      await replay.append(JSON.parse(JSON.stringify(applied.toRecord())));
+      assert.strictEqual(replay.blocks.length, 2);
+      assert.strictEqual(replay.tip, applied.id);
+      const forged = Object.assign(applied.toRecord(), { id: 'ab'.repeat(32) });
+      await assert.rejects(() => new Chain({}).append(forged), /does not commit to this block/);
+    });
+
+    it('mines after apply() or a playnet block on a fresh chain', async function () {
+      const afterApply = new Chain({ bits: 0x207fffff });
+      afterApply.apply([{ op: 'add', path: '/x', value: 1 }]);
+      const first = await afterApply.generateBlock();
+      const second = await afterApply.generateBlock();
+      assert.strictEqual(first.parent, null);
+      assert.strictEqual(second.parent, first.id);
+      assert.strictEqual(afterApply.tip, second.id);
+
+      const afterPlaynet = new Chain({});
+      const played = await afterPlaynet.generateBlock();
+      afterPlaynet.settings.bits = 0x207fffff;
+      const mined = await afterPlaynet.generateBlock();
+      assert.strictEqual(mined.parent, played.id);
+      assert.strictEqual(afterPlaynet.tip, mined.id);
+    });
+
+    it('builds non-header blocks on the ledger tip after a proven header', async function () {
+      const chain = new Chain({ bits: 0x207fffff });
+      const header = await chain.generateBlock();
+      chain.settings.bits = null;
+      const [a, b] = await chain.generateBlocks(2);
+      assert.strictEqual(a.parent, header.id);
+      assert.strictEqual(b.parent, a.id);
+      assert.strictEqual(chain.tip, header.id);
+    });
+
     it('mines a compact target with the bitcoin header check', async function () {
       const chain = new Chain({ bits: 0x207fffff });
       const block = await chain.generateBlock();
