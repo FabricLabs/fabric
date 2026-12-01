@@ -6,7 +6,7 @@ const Machine = require('../types/machine');
 const {
   runExecutionProgram,
   executionProgramFromHub
-} = require('../functions/executionProgramRunner');
+} = require('../types/machine').runner;
 
 const hangWorker = path.join(__dirname, 'fixtures', 'programIsolateHang.js');
 const envWorker = path.join(__dirname, 'fixtures', 'programIsolateEnv.js');
@@ -80,7 +80,7 @@ describe('program isolate', function () {
     }, undefined, { isolate: true });
     assert.strictEqual(leaked, false);
     assert.strictEqual(result.ok, false);
-    assert.match(result.error || '', /opcode not defined/);
+    assert.match(result.error || '', /not a bitcoin opcode/);
   });
 
   it('builds the worker script from Machine', function () {

@@ -65,8 +65,7 @@ names** in a schema registered for that wire type.
 
 API: `types/message.js` body codec helpers (`Message.encodeBody` /
 `Message.decodeBody` / `Message.getBodySchema`), and `Message.fromFields` /
-`message.toFields()`. Compatibility re-export:
-`require('@fabric/core/functions/messageBodyCodec')` (same helpers).
+`message.toFields()`.
 
 ## JSON belongs in `@fabric/http`
 
@@ -500,7 +499,7 @@ deprecation window was skipped.
 - There is no opt-out: the `acceptJsonBodies` setting is gone, so old JSON
   frames can't be replayed over the wire.
 - Stored frames still replay: `Message.tryParseLegacyBody`,
-  `fabricMessageCollection`, `contractMessageAccumulate` and the queue read
+  `Block.messages`, `contractMessageAccumulate` and the queue read
   JSON frames unchanged. The committed JSON fixture chain
   (`tests/fixtures/application-contract-chain.json`) is now the negative test:
   a Peer registers nothing from it, while the stored chain still folds to the

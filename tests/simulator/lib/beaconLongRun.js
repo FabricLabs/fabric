@@ -6,7 +6,7 @@
  */
 
 const crypto = require('crypto');
-const sidechainState = require('../../../functions/sidechainState');
+const sidechainState = require('../../../types/chain').sidechain;
 
 const DOC_SIZES = Object.freeze([
   64,

@@ -1217,7 +1217,7 @@ describe('@fabric/core RC1 PR-review coverage', function () {
 
   it('no decode name, alias, or gossip row claims retired opcode 0x56', function () {
     const constants = require('../constants');
-    const { GOSSIP_NETWORK_TYPES, lookupGossipType } = require('../functions/gossipNetwork');
+    const { GOSSIP_NETWORK_TYPES, lookupGossipType } = require('../types/network');
     assert.strictEqual(constants.P2P_FLUSH_CHAIN, undefined);
     assert.ok(!Object.values(constants).includes(0x56));
     assert.strictEqual(lookupGossipType(0x56), null);

@@ -11,8 +11,8 @@ const path = require('path');
 const Bitcoin = require('../../../services/bitcoin');
 const Beacon = require('../../../types/beacon');
 const Key = require('../../../types/key');
-const sidechainState = require('../../../functions/sidechainState');
-const documentRegistry = require('../../../functions/documentRegistrySidechain');
+const sidechainState = require('../../../types/chain').sidechain;
+const documentRegistry = require('../../../types/document').registry;
 
 function e2eRegtestEnabled () {
   const v = process.env.FABRIC_E2E_REGTEST;

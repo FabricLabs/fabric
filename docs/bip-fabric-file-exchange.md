@@ -162,7 +162,7 @@ This proposal adds no consensus or relay rules; it uses only standard P2TR outpu
 
 ## Multi-peer blobs and ranking (informative)
 
-A buyer assembles an **offer book** from many inventory responses for the same document id and ranks sellers by price, latency, peer score, and how many chunks each holds. Each chunk may be bought from a different seller and is verified against the document tree on arrival. A buyer that holds a whole convergent document may advertise it in turn (seed after download), so the set of sellers for popular content grows with its buyers, as in BitTorrent, but each seeder is paid per chunk delivered.
+A buyer assembles an **offer book** from many inventory responses for the same document id and ranks sellers by price, latency, peer score, and how many chunks each holds. Each chunk may be bought from a different seller and is verified against the document tree on arrival. A buyer that holds a whole convergent document may advertise it in turn (seed after download), so the set of sellers for popular content grows with its buyers. Each seeder is paid per chunk delivered.
 
 ## Private paid relay (informative)
 

@@ -10,7 +10,7 @@ const {
 } = require('../constants');
 const { encodeFabricUri } = require('../types/message');
 const { importSeed, deriveAccount, extendedKeyForNetwork } = require('../types/key').Accounts;
-const { classifyGossipWireType, isPublicGossipFloodType, isRelayAsIsWireType } = require('../functions/gossipNetwork');
+const { classifyGossipWireType, isPublicGossipFloodType, isRelayAsIsWireType } = require('../types/network');
 const {
   normalizeOrigin,
   challengeHash,
@@ -18,10 +18,10 @@ const {
   readChallenge,
   signAssertion,
   verifyAssertion
-} = require('../functions/passport');
+} = require('../types/passport');
 const Key = require('../types/key');
 const { PASSPORT_CONNECT, PASSPORT_SESSION, PASSPORT_RESUME, PASSPORT_REFUSED } = require('../constants');
-const { PASSPORT_PEER_VERSION, createConnect, readConnect, createPeerChallenge, createPeerSession, readPeerSession, createResume, readResume, createRefusal, readRefusal } = require('../functions/passport');
+const { PASSPORT_PEER_VERSION, createConnect, readConnect, createPeerChallenge, createPeerSession, readPeerSession, createResume, readResume, createRefusal, readRefusal } = require('../types/passport');
 const d = require('../types/delegation');
 
 const SITE = 'https://example.com';
@@ -78,7 +78,7 @@ function forge (fields, key = ACCOUNT.identity.key) {
   return encodeFabricUri(message);
 }
 
-describe('@fabric/core/functions/passport', function () {
+describe('@fabric/core/types/passport', function () {
   this.timeout(30000);
 
   it('registers the challenge and assertion opcodes with field schemas, never relayed', function () {
@@ -323,7 +323,7 @@ describe('@fabric/core/functions/passport', function () {
   });
 });
 
-describe('@fabric/core/functions/passport peer sessions (v3)', function () {
+describe('@fabric/core/types/passport peer sessions (v3)', function () {
   const NOW = 1_800_000_000_000;
 
   const MASTER = importSeed(FIXTURE_SEED);

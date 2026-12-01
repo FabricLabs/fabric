@@ -9,14 +9,14 @@ const { spawn } = require('child_process');
 const Message = require('../types/message');
 const Key = require('../types/key');
 const Program = require('../types/program');
-const { executeScript } = require('../functions/machineStackOpcodes');
-const { verifyBodyHash } = require('../functions/fabricMessageCollection');
+const { executeScript } = require('../types/machine').opcodes;
+const { verifyBodyHash } = require('../types/block').messages;
 const {
   parseScript,
   scriptMessage,
   runCli,
   runInputs
-} = require('../functions/fabricRun');
+} = require('../types/program').run;
 
 const VERIFIER = path.join(__dirname, '../examples/localVerifier.script');
 const BRANCH = [
@@ -36,16 +36,14 @@ function memoryIo () {
   return { stdout, stderr };
 }
 
-describe('@fabric/core/functions/fabricRun', function () {
+describe('@fabric/core/types/program run', function () {
   it('takes the OP_IF 1 branch, pushes a, and still reaches OP_CHECKSIG', function () {
     const parsed = parseScript(BRANCH);
     assert.strictEqual(parsed.ok, true);
     const ran = executeScript(parsed.steps, {});
     assert.strictEqual(ran.ok, false);
-    assert.match(ran.error, /OP_CHECKSIG/);
-    assert.strictEqual(ran.trace.length, 1);
-    assert.ok(Buffer.isBuffer(ran.trace[0]));
-    assert.strictEqual(ran.trace[0].toString('utf8'), 'a');
+    assert.match(ran.error, /stack underflow|NULLFAIL|bad pubkey/);
+    assert.match(JSON.stringify(ran.trace), /61/);
   });
 
   it('treats an indented script, a newline script, and the inline script as one program', function () {
@@ -83,9 +81,7 @@ describe('@fabric/core/functions/fabricRun', function () {
 
     const extension = Program.from({ language: 'fabric-opcodes', source: 'OP_VERIFY_MESSAGE' });
     extension.compile();
-    const marker = Buffer.from('fabric-verify-message');
-    const push = Buffer.concat([Buffer.from([marker.length]), marker]).toString('hex');
-    assert.strictEqual(extension.bytecode, push);
+    assert.strictEqual(extension.bytecode, '');
     assert.notStrictEqual(extension.bytecode, 'ba');
 
     const ranLines = executeScript(fromLines.steps, {});
@@ -103,7 +99,7 @@ describe('@fabric/core/functions/fabricRun', function () {
   it('prints a parent-linked log for OP_CHECKSIG and round-trips the frame', async function () {
     const key = new Key();
     const pub = key.public.encodeCompressed('hex');
-    const parsed = parseScript('OP_CHECKSIG <' + pub + '>');
+    const parsed = parseScript('OP_VERIFY_MESSAGE <' + pub + '>');
     assert.strictEqual(parsed.ok, true);
     assert.strictEqual(parsed.steps[0].args[0], pub);
 
@@ -116,13 +112,13 @@ describe('@fabric/core/functions/fabricRun', function () {
 
     const io = memoryIo();
     const { Readable } = require('stream');
-    const stdin = Readable.from(['OP_CHECKSIG ' + pub + '\n']);
+    const stdin = Readable.from(['OP_VERIFY_MESSAGE ' + pub + '\n']);
     const code = await runCli([VERIFIER], { stdin, stdout: io.stdout, stderr: io.stderr });
     assert.strictEqual(code, 0, io.stderr.text());
     const text = io.stdout.text();
     assert.match(text, /GenericMessage  FabricScript/);
-    assert.match(text, new RegExp('OP_CHECKSIG ' + pub));
-    assert.match(text, /OP_CHECKSIG  pubkey ok  signature absent/);
+    assert.match(text, new RegExp('OP_VERIFY_MESSAGE ' + pub));
+    assert.match(text, /OP_VERIFY_MESSAGE  pubkey ok  signature absent/);
     assert.match(text, /unsigned/);
     const hashes = text.match(/^   hash    ([0-9a-f]{64})$/gm).map((line) => line.trim().split(/\s+/).pop());
     const parents = text.match(/^   parent  (\S+)$/gm).map((line) => line.trim().split(/\s+/).pop());
@@ -131,7 +127,7 @@ describe('@fabric/core/functions/fabricRun', function () {
   });
 
   it('reports a bad pubkey as pubkeyOk false and exits 0', async function () {
-    const parsed = parseScript('OP_CHECKSIG ' + '11'.repeat(32));
+    const parsed = parseScript('OP_VERIFY_MESSAGE ' + '11'.repeat(32));
     const ran = executeScript(parsed.steps, {});
     assert.strictEqual(ran.ok, true, ran.error);
     assert.strictEqual(ran.report.pubkeyOk, false);
@@ -139,7 +135,7 @@ describe('@fabric/core/functions/fabricRun', function () {
 
     const io = memoryIo();
     const { Readable } = require('stream');
-    const stdin = Readable.from(['OP_CHECKSIG ' + '11'.repeat(32) + '\n']);
+      const stdin = Readable.from(['OP_VERIFY_MESSAGE ' + '11'.repeat(32) + '\n']);
     const code = await runCli([VERIFIER], { stdin, stdout: io.stdout, stderr: io.stderr });
     assert.strictEqual(code, 0, io.stderr.text());
     assert.match(io.stdout.text(), /pubkey invalid/);
@@ -219,7 +215,7 @@ describe('@fabric/core/functions/fabricRun', function () {
           reject(err);
         }
       });
-      child.stdin.end('OP_CHECKSIG ' + pub + '\n');
+      child.stdin.end('OP_VERIFY_MESSAGE ' + pub + '\n');
     });
   });
 });

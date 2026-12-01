@@ -9,7 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const Beacon = require('../../../types/beacon');
-const sidechainState = require('../../../functions/sidechainState');
+const sidechainState = require('../../../types/chain').sidechain;
 
 const DEFAULT_AUDIT_JSON = path.join(__dirname, '../../../reports/simulator-beacon-audit-latest.json');
 const DEFAULT_AUDIT_MD = path.join(__dirname, '../../../reports/simulator-beacon-audit-latest.md');

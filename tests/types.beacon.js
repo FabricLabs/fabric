@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const Beacon = require('../types/beacon');
 const Key = require('../types/key');
 const beaconFederationSigning = require('../types/beacon');
-const sidechainState = require('../functions/sidechainState');
+const sidechainState = require('../types/chain').sidechain;
 const SIGNING_TAGS = require('../types/key').TAGS;
 
 function stubBitcoin (opts = {}) {
@@ -1127,7 +1127,7 @@ const {
   beaconContractId,
   beaconRedeploySteps,
   normalizeValidatorPubkeys
-} = require('../functions/beaconContractDefinition');
+} = require('../types/beacon');
 const { normalizeGenesis, resolveSpend } = require('../types/contract');
 const { buildFederationVaultFromPolicy, DEFAULT_CSV_BLOCKS } = require('../types/policy');
 
@@ -1215,8 +1215,8 @@ const {
   resetBeaconNetworkStores,
   ensureBeaconNetworkBinding,
   hasBeaconOrSidechainData
-} = require('../functions/beaconNetworkGuard');
-const { SIDECHAIN_STATE_PATH } = require('../functions/sidechainState');
+} = require('../types/beacon').networkGuard;
+const { SIDECHAIN_STATE_PATH } = require('../types/chain').sidechain;
 
 function memoryFsBeaconGuard (seed = {}) {
   const data = Object.assign(Object.create(null), seed);

@@ -15,7 +15,7 @@ const Peer = require('../types/peer');
 const {
   purchaseContentHashHex,
   documentPublishEnvelopeBuffer
-} = require('../functions/publishedDocumentEnvelope');
+} = require('../types/document').publishEnvelope;
 
 let NODEA;
 let NODEB;

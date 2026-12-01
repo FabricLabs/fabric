@@ -22,7 +22,162 @@ const Service = require('./service');
 const Token = require('./token');
 
 // Fabric Functions
-const { LOG_TYPES, CONTRACT_BODY_TYPES, OUTER, isKnownContractBodyType } = require('../functions/applicationNamespaces');
+const contractNamespaces = (function () {
+
+/**
+ * Fabric application namespaces — the common outer + contract-body type set
+ * shared by Hub and other downstream Application Resource Contracts.
+ *
+ * Model (see docs/APPLICATION_NAMESPACES.md):
+ *   1. Global shoutbox — P2P_CHAT_MESSAGE (not contract-namespaced)
+ *   2. Gossip — CONTRACT_PUBLISH / CONTRACT_MESSAGE (P2P_CONTRACT_* aliases)
+ *   3. Apps ignore CONTRACT_MESSAGE frames for unknown contract ids
+ *   4. Federation-shaped contracts carry a validator convergent timeline
+ *
+ * Outer opcodes live in constants.js / types/message.js. This module only
+ * catalogs **names** and **contract body `type` strings** so apps converge.
+ * Product-specific body types (missions, gameplay batches, share envelopes)
+ * live in each app’s own catalog — not here.
+ */
+
+const {
+  P2P_CHAT_MESSAGE,
+  P2P_CONTRACT_PUBLISH,
+  P2P_CONTRACT_MESSAGE,
+  CONTRACT_PROPOSAL_TYPE,
+  CHAT_MESSAGE
+} = require('../constants');
+
+/** Outer wire types for the application-namespace flow. */
+const OUTER = Object.freeze({
+  /** Network-wide shoutbox (author-signed; Peer relays). */
+  P2P_CHAT_MESSAGE: 'P2P_CHAT_MESSAGE',
+  /** Legacy chat opcode (0x67); prefer P2P_CHAT_MESSAGE for mesh. */
+  CHAT_MESSAGE: 'ChatMessage',
+  /** Publish an application / Federation genesis → namespace id. */
+  CONTRACT_PUBLISH: 'CONTRACT_PUBLISH',
+  /** Namespaced app event; body.contract required. */
+  CONTRACT_MESSAGE: 'CONTRACT_MESSAGE',
+  /** Batched contract proposal (escrow / payout / patches). */
+  CONTRACT_PROPOSAL: 'CONTRACT_PROPOSAL'
+});
+
+/** Opcode aliases accepted by Message.fromVector (same numeric codes). */
+const OUTER_ALIASES = Object.freeze({
+  P2P_CONTRACT_PUBLISH: 'P2P_CONTRACT_PUBLISH',
+  P2P_CONTRACT_MESSAGE: 'P2P_CONTRACT_MESSAGE',
+  P2P_CONTRACT_PROPOSAL: 'P2P_CONTRACT_PROPOSAL',
+  ChatMessage: 'ChatMessage'
+});
+
+/**
+ * Shared CONTRACT_MESSAGE body `type` values (generic ARC domain).
+ * Apps MAY define additional types under their own contract namespace.
+ */
+const CONTRACT_BODY_TYPES = Object.freeze({
+  FederationContractInvite: 'FederationContractInvite',
+  FederationContractInviteResponse: 'FederationContractInviteResponse',
+  /** Chat under a group / pair Application Resource Contract. */
+  GroupChat: 'GroupChat',
+  /** Membership / meta mutation on a group Federation contract. */
+  GroupChange: 'GroupChange',
+  /** Proposed membership/meta change pending validator votes (k-of-n). */
+  GroupChangeProposal: 'GroupChangeProposal',
+  /**
+   * A change to the Contract itself: its validators or its execution rules.
+   * State inside the current rules is a ContractTransaction, not this type.
+   */
+  ContractModificationProposal: 'ContractModificationProposal',
+  /** A participant's state change that stays inside the current Federation rules. */
+  ContractTransaction: 'ContractTransaction',
+  /** Validator vote (BIP340) on a GroupChangeProposal. */
+  GroupChangeVote: 'GroupChangeVote',
+  /** Request missing Statechain journal entries (fromClock → tip). */
+  GroupJournalRequest: 'GroupJournalRequest',
+  /** Catch-up batch of accepted journal rows + tip Schnorr (k-of-n members). */
+  GroupJournalBatch: 'GroupJournalBatch',
+  /** Optional tip attestation: folded stateDigest signed by member threshold. */
+  GroupStateJournal: 'GroupStateJournal',
+  /** Token-backed contract role grant (reader / signer). */
+  ContractCapabilityGrant: 'ContractCapabilityGrant',
+  /** Propose spend or decay-migrate from contract Taproot UTXO. */
+  ContractWithdrawalRequest: 'ContractWithdrawalRequest',
+  /** Co-signer witness for a withdrawal / migration. */
+  ContractWithdrawalWitness: 'ContractWithdrawalWitness',
+  /** Phase-1 delivery ACK: reader received the wire frame. */
+  MessageReceived: 'MessageReceived',
+  /** Phase-2 BIP340 receipt over message / content hash. */
+  MessageReceipt: 'MessageReceipt',
+  /**
+   * Compact catalog of documents (metadata only). Product pack names stay in
+   * each app; this is the shared list those catalogs can carry.
+   */
+  DocumentList: 'DocumentList',
+  /** One version of an editable document (`DocumentContract`); see functions/documentRevisions. */
+  DocumentRevision: 'DocumentRevision'
+});
+
+/**
+ * GenericMessage / activity `type` strings shared across Hub Beacon Federation
+ * (not outer opcodes; not necessarily CONTRACT_MESSAGE bodies).
+ */
+const ACTIVITY_TYPES = Object.freeze({
+  FederationSignRequest: 'FederationSignRequest',
+  FederationSignResponse: 'FederationSignResponse'
+});
+
+/** Fabric log / activity type names for contract namespace events. */
+const LOG_TYPES = Object.freeze({
+  ContractPublish: 'ContractPublish',
+  ContractMessage: 'ContractMessage'
+});
+
+const OUTER_OPCODES = Object.freeze({
+  P2P_CHAT_MESSAGE,
+  CHAT_MESSAGE,
+  CONTRACT_PUBLISH: P2P_CONTRACT_PUBLISH,
+  CONTRACT_MESSAGE: P2P_CONTRACT_MESSAGE,
+  CONTRACT_PROPOSAL: CONTRACT_PROPOSAL_TYPE
+});
+
+/**
+ * True when `name` is a preferred outer type for app-namespace mesh traffic.
+ * @param {string} name
+ * @returns {boolean}
+ */
+function isApplicationOuterType (name) {
+  const n = String(name || '');
+  return n === OUTER.P2P_CHAT_MESSAGE
+    || n === OUTER.CONTRACT_PUBLISH
+    || n === OUTER.CONTRACT_MESSAGE
+    || n === OUTER.CONTRACT_PROPOSAL
+    || n === OUTER_ALIASES.P2P_CONTRACT_PUBLISH
+    || n === OUTER_ALIASES.P2P_CONTRACT_MESSAGE
+    || n === OUTER_ALIASES.P2P_CONTRACT_PROPOSAL;
+}
+
+/**
+ * True when `type` is a known shared CONTRACT_MESSAGE body type.
+ * @param {string} type
+ * @returns {boolean}
+ */
+function isKnownContractBodyType (type) {
+  return Object.prototype.hasOwnProperty.call(CONTRACT_BODY_TYPES, String(type || ''));
+}
+
+return {
+  OUTER,
+  OUTER_ALIASES,
+  OUTER_OPCODES,
+  CONTRACT_BODY_TYPES,
+  ACTIVITY_TYPES,
+  LOG_TYPES,
+  isApplicationOuterType,
+  isKnownContractBodyType
+};
+
+})();
+const { LOG_TYPES, CONTRACT_BODY_TYPES, OUTER, isKnownContractBodyType } = contractNamespaces;
 const { HEADER_SIZE, MAX_MESSAGE_SIZE } = require('../constants');
 const { fabricCanonicalJson } = require('../functions/fabricCanonicalJson');
 const { pubkeyXOnly, pubkeyCompressed, normalizePeerPubkeyHex } = require('./key');
@@ -130,11 +285,18 @@ class Contract extends Service {
     this._inner = null;
     this._state = {
       status: 'PAUSED',
-      chain: [], // list of block hashes
-      events: [], // list of state changes
+      events: [],
       value: this.settings.state,
       content: this.settings.state
     };
+
+    const Chain = require('./chain');
+    this.chain = settings.chain instanceof Chain
+      ? settings.chain
+      : new Chain({
+        network: this.settings.network || 'regtest',
+        name: this.settings.name || this.id
+      });
 
     this.observer = monitor.observe(this._state.content);
 
@@ -1502,6 +1664,11 @@ class Contract extends Service {
   }
 
   commit () {
+    if (this._lastRun && !this.transaction) {
+      const Transaction = require('./transaction');
+      const key = this.settings && this.settings.identity ? this.settings.identity : null;
+      this.transaction = Transaction.fromRun(this._lastRun, key);
+    }
     const now = new Date();
     const changes = monitor.generate(this.observer);
 
@@ -1745,6 +1912,358 @@ class Contract extends Service {
       overrides: opts.overrides
     });
   }
+
+  /**
+   * Bitcoin Script or Tapscript. A subclass returns <code>script</code> or <code>tapscript</code>.
+   * @returns {string}
+   */
+  programKind () {
+    const kind = this.settings.programKind;
+    if (kind === 'tapscript' || kind === 'simplicity' || kind === 'script') return kind;
+    return 'script';
+  }
+
+  /**
+   * ASM, hex, or opcode list. The on-chain interpreter runs these bytes.
+   * @returns {string|Buffer|Array|null}
+   */
+  programSource () {
+    if (this.settings.programSource != null) return this.settings.programSource;
+    if (this.settings.program != null) return this.settings.program;
+    return null;
+  }
+
+  /**
+   * Witness stack, bottom first, the order Bitcoin uses before the script runs.
+   * @returns {Array}
+   */
+  programWitness () {
+    return this.settings.programWitness || this.settings.witness || [];
+  }
+
+  /**
+   * Sighash, locktime, and sequence the on-chain signature and locktime opcodes see.
+   * @returns {Object}
+   */
+  programContext () {
+    return this.settings.programContext || this.settings.context || {};
+  }
+
+  /**
+   * Run {@link Contract#programSource} with Bitcoin's stack rules for {@link Contract#programKind}.
+   * @param {Object} [opts]
+   * @returns {Object}
+   */
+  interpret (opts) {
+    if (opts && opts.fromOpcode) {
+      return Contract.interpretProgram(Object.assign({
+        kind: this.programKind(),
+        source: this.programSource(),
+        witness: this.programWitness(),
+        context: this.programContext()
+      }, opts));
+    }
+    const Machine = require('./machine');
+    const kind = this.programKind();
+    const language = kind === 'tapscript'
+      ? 'tapscript'
+      : (kind === 'simplicity' ? 'simplicity' : 'bitcoin-script');
+    const result = Machine.runScript(Object.assign({
+      language: language,
+      source: this.programSource(),
+      witness: this.programWitness(),
+      context: this.programContext(),
+      contract: this
+    }, opts || {}));
+    this._lastRun = result;
+    this.transaction = result.transaction;
+    return result;
+  }
+
+  /**
+   * One opcode of {@link Contract#interpret}, for a debugger.
+   * @param {Object} [state] resume point from a previous step
+   * @returns {Object}
+   */
+  step (state) {
+    return this.interpret({ steps: 1, state: state || null });
+  }
+
+  /**
+   * L1, L2, and L3. L1 is Bitcoin verification on {@link Machine}. L2 is a private
+   * {@link Channel}. L3 is this Contract interface.
+   * @returns {{ l1: string, l2: string, l3: string }}
+   */
+  static get layers () {
+    return {
+      l1: 'bitcoin',
+      l2: 'channel',
+      l3: 'contract'
+    };
+  }
+
+  /**
+   * Verify this agreement on L1. Bitcoin Script, Tapscript, and Simplicity each keep their own rules.
+   * @param {Object} [options]
+   * @returns {Promise<Object>}
+   */
+  verifyAgreement (options) {
+    const Machine = require('./machine');
+    const kind = this.programKind();
+    const language = kind === 'simplicity'
+      ? 'simplicity'
+      : (kind === 'tapscript' ? 'tapscript' : 'bitcoin-script');
+    return Machine.run({
+      language: language,
+      source: this.programSource()
+    }, Object.assign({
+      kind: kind === 'simplicity' ? 'script' : kind,
+      witness: this.programWitness(),
+      context: this.programContext()
+    }, options || {}));
+  }
+
+  /**
+   * Private L2 channel for this contract's off-chain state. The channel does not publish that state.
+   * @param {Object} [settings]
+   * @returns {Channel}
+   */
+  openChannel (settings) {
+    const Channel = require('./channel');
+    const kind = this.programKind();
+    const source = this.programSource();
+    const language = kind === 'simplicity'
+      ? 'simplicity'
+      : (kind === 'tapscript' ? 'tapscript' : 'bitcoin-script');
+    const program = source == null ? null : { language: language, source: source };
+    return new Channel(Object.assign({
+      contractId: this.id || null,
+      contract: this,
+      program: program
+    }, settings || {}));
+  }
+
+  /**
+   * Compile a Bitcoin Script or Tapscript program. Tapscript also returns a leaf at version 0xc0.
+   * @param {Object} opts
+   * @param {string} [opts.kind]
+   * @param {string|Buffer|Array} opts.source
+   * @returns {Object}
+   */
+  static compileProgram (opts) {
+    const options = opts || {};
+    const Script = require('./script');
+    const bytes = Script.compileBytes(options.source);
+    const kind = options.kind === 'tapscript' ? 'tapscript' : 'script';
+    const compiled = {
+      ok: true,
+      kind: kind,
+      scriptHex: bytes.toString('hex'),
+      leaf: null
+    };
+    if (kind === 'tapscript') {
+      compiled.leaf = Policy.buildScriptLeaf({
+        id: options.id || 'script',
+        script: bytes
+      });
+    }
+    return compiled;
+  }
+
+  /**
+   * Run source with the on-chain stack rules for <code>opts.kind</code>.
+   * @param {Object} opts
+   * @returns {Object}
+   */
+  static interpretProgram (opts) {
+    const options = opts || {};
+    const Script = require('./script');
+    const kind = options.kind === 'tapscript' ? 'tapscript' : 'script';
+    if (options.steps === 1) return Script.debug(options.source, Object.assign({ kind: kind }, options));
+    return Script.execute(options.source, Object.assign({ kind: kind }, options));
+  }
+
+  /**
+   * A contract state update: a <code>SIDECHAIN_STATE_PATCH</code> whose content
+   * is the stack after the named participant's transactions and script steps.
+   * Who may publish is a Federation choice. There is no default rotation.
+   * @param {Object} opts
+   * @returns {Object}
+   */
+  static proposeBlock (opts) {
+    return proposeContractBlock(opts || {});
+  }
+
+  /**
+   * Replay a block from its parent. <code>ok</code> is false when the published stack was forged.
+   * @param {Object} opts
+   * @returns {Object}
+   */
+  static verifyBlock (opts) {
+    return verifyContractBlock(opts || {});
+  }
+
+  /**
+   * Fraud verdict for a block that does not replay. Evidence is <code>wrong-run</code>.
+   * @param {Object} opts
+   * @returns {Object}
+   */
+  static rejectBlock (opts) {
+    const options = opts || {};
+    const verdict = Contract.verifyBlock(options);
+    if (verdict.ok) {
+      return { ok: false, offender: null, reputational: false, evidence: null, reason: 'block matches the replay' };
+    }
+    const { verifyWrongRun } = require('./program').computeJob;
+    const producer = options.producer || (verdict.claimed && verdict.claimed.content && verdict.claimed.content.producer);
+    return verifyWrongRun({
+      contractBlock: {
+        parent: options.parent,
+        block: options.block,
+        producer: producer
+      },
+      programHash: options.programHash,
+      workerPubkey: producer,
+      claimedRunCommitmentHex: options.claimedRunCommitmentHex || (verdict.claimed && verdict.claimed.content && verdict.claimed.content.runCommitmentHex),
+      inputCommitment: options.inputCommitment,
+      depositAddress: options.depositAddress,
+      deposit: options.deposit
+    });
+  }
+}
+
+/**
+ * @param {Object} content
+ * @param {string} key
+ * @param {*} value
+ * @returns {Object}
+ */
+function patchField (content, key, value) {
+  const path = '/' + key;
+  if (content && Object.prototype.hasOwnProperty.call(content, key)) {
+    return { op: 'replace', path: path, value: value };
+  }
+  return { op: 'add', path: path, value: value };
+}
+
+/**
+ * @param {Object} opts
+ * @returns {Object}
+ */
+function proposeContractBlock (opts) {
+  const parent = opts.parent || { version: 1, clock: 0, content: {} };
+  const content = parent.content && typeof parent.content === 'object' ? parent.content : {};
+  const Script = require('./script');
+  const kind = opts.kind || content.kind || 'script';
+  let source = opts.source || content.scriptHex || null;
+  if (source == null) return { ok: false, error: 'contract block requires a program' };
+  let scriptHex = content.scriptHex || null;
+  if (!scriptHex || opts.source) {
+    try {
+      scriptHex = Script.compileBytes(source).toString('hex');
+      source = scriptHex;
+    } catch (err) {
+      return { ok: false, error: err.message || 'program did not compile' };
+    }
+  }
+  const Machine = require('./machine');
+  const ran = Machine.runScript({
+    language: kind === 'tapscript' ? 'tapscript' : 'bitcoin-script',
+    source: source,
+    context: opts.context || content.context || {},
+    state: {
+      pc: content.pc || 0,
+      stack: content.stack || [],
+      altstack: content.altstack || []
+    },
+    steps: opts.steps == null ? undefined : opts.steps,
+    key: opts.key
+  });
+  if (ran.ok !== true) {
+    return { ok: false, error: ran.error || 'script rejected', run: ran };
+  }
+  const sidechain = require('./chain').sidechain;
+  const basisDigest = sidechain.stateDigest(parent);
+  const transactions = (content.transactions || []).concat(opts.transactions || []);
+  const runCommitmentHex = ran.runCommitmentHex;
+  const fields = {
+    kind: kind,
+    scriptHex: scriptHex,
+    stack: ran.stack || [],
+    altstack: ran.altstack || [],
+    pc: ran.pc || 0,
+    stepsTaken: ran.trace ? ran.trace.length : 0,
+    transactions: transactions,
+    producer: opts.producer || null,
+    parentDigest: basisDigest,
+    runCommitmentHex: runCommitmentHex
+  };
+  const patches = Object.keys(fields).map((key) => patchField(content, key, fields[key]));
+  const applied = sidechain.applyPatchesToState(parent, patches);
+  if (!applied.ok) return { ok: false, error: applied.error };
+  let message = null;
+  try {
+    message = Message.fromLegacyBody('SIDECHAIN_STATE_PATCH', {
+      basisClock: parent.clock || 0,
+      basisDigest: basisDigest,
+      patches: patches
+    });
+  } catch (_) {
+    message = null;
+  }
+  return {
+    ok: true,
+    patches: patches,
+    state: applied.state,
+    basisDigest: basisDigest,
+    newDigest: applied.newDigest,
+    message: message,
+    runCommitmentHex: runCommitmentHex,
+    stack: ran.stack || [],
+    producer: fields.producer,
+    run: ran
+  };
+}
+
+/**
+ * @param {Object} opts
+ * @returns {Object}
+ */
+function verifyContractBlock (opts) {
+  const parent = opts.parent;
+  const block = opts.block;
+  if (!parent || !block || !Array.isArray(block.patches)) {
+    return { ok: false, error: 'block requires a parent and patches' };
+  }
+  const sidechain = require('./chain').sidechain;
+  const applied = sidechain.applyPatchesToState(parent, block.patches);
+  if (!applied.ok) return { ok: false, error: applied.error };
+  const claimed = applied.state.content || {};
+  const prev = (parent.content && parent.content.transactions) || [];
+  const next = claimed.transactions || [];
+  if (next.length < prev.length) return { ok: false, error: 'transactions rewrote history', claimed: applied.state };
+  for (let i = 0; i < prev.length; i++) {
+    if (JSON.stringify(prev[i]) !== JSON.stringify(next[i])) {
+      return { ok: false, error: 'transactions rewrote history', claimed: applied.state };
+    }
+  }
+  const replay = proposeContractBlock({
+    parent: parent,
+    producer: claimed.producer,
+    transactions: next.slice(prev.length),
+    steps: claimed.stepsTaken,
+    kind: (parent.content && parent.content.kind) || claimed.kind,
+    source: (parent.content && parent.content.scriptHex) || claimed.scriptHex
+  });
+  if (!replay.ok) return { ok: false, error: replay.error, claimed: applied.state };
+  const same = replay.newDigest === applied.newDigest &&
+    JSON.stringify(replay.stack) === JSON.stringify(claimed.stack);
+  return {
+    ok: same,
+    replay: replay,
+    claimed: applied.state,
+    error: same ? null : 'stack does not match the replay'
+  };
 }
 
 const Resolutions = (function () {
@@ -2172,15 +2691,11 @@ module.exports = Contract;
 // Resolved at the call. An eager destructure stays undefined when
 // sidechainState is the module that loaded Contract.
 function sidechainStateApi () {
-  return require('../functions/sidechainState');
+  return require('./chain').sidechain;
 }
-const {
-  GOVERNANCE_ACTIONS,
-  proposalIdOf,
-  verifyProposalVote,
-  applyGroupChangeAction,
-  foldProposals
-} = require('../functions/groupChangeGovernance');
+function governanceApi () {
+  return require('./federation').governance;
+}
 
 const RECEIPT_TAG = SIGNING_TAGS.MESSAGE_RECEIPT;
 
@@ -2392,6 +2907,8 @@ const DEFAULT_MAX_JOURNAL_ENTRIES = ABSOLUTE_MAX_JOURNAL_ENTRIES;
 const SIGNER_MUTATION_TYPES = Object.freeze([
   'GroupChange',
   'GroupChangeProposal',
+  'ContractModificationProposal',
+  'ContractTransaction',
   'GroupChangeVote',
   'FederationContractInvite',
   'FederationContractInviteResponse',
@@ -3058,10 +3575,10 @@ function authorizeIngest (doc, type, authorXOnly, meta = {}, bodyObject = null) 
 
   if (type === 'GroupChangeProposal' && bodyObject) {
     const action = String(bodyObject.action || '');
-    if (!GOVERNANCE_ACTIONS.includes(action)) {
+    if (!governanceApi().GOVERNANCE_ACTIONS.includes(action)) {
       return { ok: false, error: 'unsupported proposal action' };
     }
-    if (!proposalIdOf(bodyObject)) {
+    if (!governanceApi().proposalIdOf(bodyObject)) {
       return { ok: false, error: 'proposal id required' };
     }
   }
@@ -3081,10 +3598,10 @@ function authorizeIngest (doc, type, authorXOnly, meta = {}, bodyObject = null) 
     const pid = String(bodyObject.proposalId || '').trim();
     if (!pid) return { ok: false, error: 'vote proposalId required' };
     const prior = (doc.entries || []).find((row) => {
-      return row && row.type === 'GroupChangeProposal' && proposalIdOf(row.object) === pid;
+      return row && row.type === 'GroupChangeProposal' && governanceApi().proposalIdOf(row.object) === pid;
     });
     if (prior && prior.object) {
-      if (!verifyProposalVote(prior.object, authorXOnly, sig)) {
+      if (!governanceApi().verifyProposalVote(prior.object, authorXOnly, sig)) {
         return { ok: false, error: 'invalid vote signature' };
       }
     }
@@ -3120,7 +3637,7 @@ function foldContractState (entries = [], genesis = null) {
     const type = String(row.type || '');
     const obj = row.object && typeof row.object === 'object' ? row.object : {};
     if (type === 'GroupChange') {
-      applyGroupChangeAction(ctx, obj);
+      governanceApi().applyGroupChangeAction(ctx, obj);
     } else if (type === 'GroupChat') {
       const authorRaw = row.author || obj.author || null;
       const author = pubkeyXOnly(authorRaw) || authorRaw;
@@ -3170,7 +3687,7 @@ function foldContractState (entries = [], genesis = null) {
       }
     }
   }
-  const proposals = foldProposals(
+  const proposals = governanceApi().foldProposals(
     sorted,
     ctx,
     ctx.threshold,
@@ -3948,3 +4465,593 @@ for (const bag of [accumulateExports, commitExports, queueExports]) {
 }
 
 Contract.Journal = ContractJournal;
+
+Contract.namespaces = contractNamespaces;
+
+/**
+ * Contract-namespace tip attestation (k-of-n Schnorr). Beacon checks the
+ * witness. The digest is available as {@link Contract.stateSigning} once
+ * Contract has finished loading.
+ * @private
+ */
+function beaconSigningForContractState () {
+  return require('./beacon');
+}
+
+const CONTRACT_STATE_TAG = Key.TAGS.CONTRACT_STATE;
+const CONTRACT_STATE_TIP_KIND = 'ContractStateTip';
+
+/** @private */
+function signingStringForContractStateTip (fields = {}) {
+  return fabricCanonicalJson({
+    version: 1,
+    kind: CONTRACT_STATE_TIP_KIND,
+    contractId: String(fields.contractId || '').trim().toLowerCase(),
+    clock: Number(fields.clock) || 0,
+    stateDigest: String(fields.stateDigest || '').trim().toLowerCase()
+  });
+}
+
+/** @private */
+function tipMessageBuffer (contractId, clock, stateDigest) {
+  return Buffer.from(signingStringForContractStateTip({ contractId, clock, stateDigest }), 'utf8');
+}
+
+/** @private */
+function signContractStateTip (keyOrSettings, contractId, clock, stateDigest) {
+  const key = keyOrSettings && typeof keyOrSettings.signSchnorr === 'function'
+    ? keyOrSettings
+    : new Key(keyOrSettings || {});
+  const message = signingStringForContractStateTip({ contractId, clock, stateDigest });
+  const signature = Buffer.from(key.signSchnorr(Buffer.from(message, 'utf8'), CONTRACT_STATE_TAG)).toString('hex');
+  return { pubkey: key.pubkey, signature, message };
+}
+
+/** @private */
+function verifyContractStateTip (
+  validatorPubkeys,
+  threshold,
+  contractId,
+  clock,
+  stateDigest,
+  signaturesOrWitness
+) {
+  const thr = Number(threshold);
+  if (!Number.isInteger(thr) || thr < 1) {
+    throw new Error('threshold must be a positive integer');
+  }
+  const witness = signaturesOrWitness && signaturesOrWitness.signatures
+    && typeof signaturesOrWitness.signatures === 'object'
+    ? signaturesOrWitness
+    : { signatures: signaturesOrWitness || {} };
+  return beaconSigningForContractState().verifyFederationWitnessOnMessage(
+    tipMessageBuffer(contractId, clock, stateDigest),
+    witness,
+    validatorPubkeys,
+    thr,
+    undefined,
+    CONTRACT_STATE_TAG
+  );
+}
+
+/** @private */
+function mergeTipSignatures (...maps) {
+  const out = {};
+  for (const m of maps) {
+    if (!m || typeof m !== 'object') continue;
+    const src = m.signatures && typeof m.signatures === 'object' ? m.signatures : m;
+    for (const [pk, sig] of Object.entries(src)) {
+      if (typeof pk === 'string' && pk && typeof sig === 'string' && sig) {
+        out[pk] = sig;
+      }
+    }
+  }
+  return out;
+}
+
+/** @private */
+function tipDigestHex (contractId, clock, stateDigest) {
+  return crypto.createHash('sha256')
+    .update(tipMessageBuffer(contractId, clock, stateDigest))
+    .digest('hex');
+}
+
+Contract.stateSigning = {
+  CONTRACT_STATE_TAG,
+  CONTRACT_STATE_TIP_KIND,
+  signingStringForContractStateTip,
+  tipMessageBuffer,
+  signContractStateTip,
+  verifyContractStateTip,
+  mergeTipSignatures,
+  tipDigestHex
+};
+
+const contractProposal = (function () {
+
+/**
+ * CONTRACT_PROPOSAL payloads: batched Fabric {@link Message} wires, a Merkle tree over
+ * their canonical leaf hashes, optional parent chain root, RFC 6902 `statePatch`, and
+ * optional PSBT reference(s) for on-chain legs (see hub `psbtFabric.js`).
+ *
+ * Wire type: `Message.fromLegacyBody('CONTRACT_PROPOSAL', payload)` (keyed field layout) → opcode {@link CONTRACT_PROPOSAL_TYPE}.
+ */
+
+const crypto = require('crypto');
+const jsonpatch = require('fast-json-patch');
+const Message = require('./message');
+
+function sha256 (buf) {
+  return crypto.createHash('sha256').update(buf).digest();
+}
+
+/**
+ * Leaf hash for one AMP message: SHA256(full wire bytes including header).
+ * @param {Message} message
+ * @returns {Buffer} 32 bytes
+ */
+function messageLeafHash (message) {
+  if (!message || typeof message.asRaw !== 'function') {
+    throw new Error('Expected Fabric Message with asRaw().');
+  }
+  return sha256(message.asRaw());
+}
+
+/**
+ * Binary Merkle root over 32-byte leaf hashes (odd level duplicates last leaf).
+ * @param {Buffer[]} leafHashes
+ * @returns {Buffer}
+ */
+function merkleRootFromLeafHashes (leafHashes) {
+  if (!Array.isArray(leafHashes) || leafHashes.length === 0) {
+    return Buffer.alloc(32);
+  }
+  let row = leafHashes.map((h) => {
+    if (!Buffer.isBuffer(h) || h.length !== 32) throw new Error('Each leaf must be a 32-byte Buffer.');
+    return Buffer.from(h);
+  });
+  while (row.length > 1) {
+    if (row.length % 2 === 1) row = row.concat(row[row.length - 1]);
+    const next = [];
+    for (let i = 0; i < row.length; i += 2) {
+      const a = row[i];
+      const b = row[i + 1];
+      const left = Buffer.compare(a, b) <= 0 ? a : b;
+      const right = Buffer.compare(a, b) <= 0 ? b : a;
+      next.push(sha256(Buffer.concat([left, right])));
+    }
+    row = next;
+  }
+  return row[0];
+}
+
+/**
+ * @param {Array<Message>} messages
+ * @returns {Buffer[]}
+ */
+function leafHashesFromMessages (messages) {
+  if (!Array.isArray(messages)) throw new Error('messages must be an array.');
+  return messages.map((m) => messageLeafHash(m));
+}
+
+/**
+ * Build UTF-8 JSON body for a ContractProposal message (not yet wrapped in Message).
+ * @param {Object} opts
+ * @param {string} [opts.contractId]
+ * @param {string|null} [opts.parentChainRoot] hex64 prior chain merkle root
+ * @param {Array<Message>} opts.messages non-empty list of Fabric messages to commit to
+ * @param {object[]} [opts.statePatch] RFC 6902 patch (array of operations)
+ * @param {string} [opts.psbtProposalBase64] optional PSBT (e.g. funding) referenced by this proposal
+ * @returns {Object} serializable payload (versioned)
+ */
+function buildContractProposalPayload (opts = {}) {
+  const messages = opts.messages;
+  if (!Array.isArray(messages) || messages.length === 0) {
+    throw new Error('At least one Fabric Message is required.');
+  }
+  const leaves = leafHashesFromMessages(messages);
+  const root = merkleRootFromLeafHashes(leaves);
+  const wireEnvelopes = messages.map((m, i) => {
+    const raw = m.asRaw();
+    return {
+      leafHash: leaves[i].toString('hex'),
+      wireBase64: raw.toString('base64')
+    };
+  });
+  return {
+    version: 1,
+    contractId: opts.contractId != null ? String(opts.contractId) : null,
+    chain: {
+      parentRoot: opts.parentChainRoot != null ? String(opts.parentChainRoot) : null,
+      merkleRoot: root.toString('hex'),
+      leafHashes: leaves.map((h) => h.toString('hex'))
+    },
+    statePatch: Array.isArray(opts.statePatch) ? opts.statePatch : [],
+    messages: wireEnvelopes,
+    psbt: opts.psbtProposalBase64 ? { proposalBase64: String(opts.psbtProposalBase64).trim() } : undefined
+  };
+}
+
+/**
+ * Recompute Merkle root from payload `messages` and verify it matches `chain.merkleRoot`.
+ * @param {Object} payload from {@link buildContractProposalPayload} or parsed JSON
+ * @returns {Object}
+ */
+function verifyContractProposalPayload (payload) {
+  try {
+    if (!payload || payload.version !== 1 || !Array.isArray(payload.messages)) {
+      return { ok: false, error: 'Invalid or unsupported ContractProposal payload.' };
+    }
+    const leaves = payload.messages.map((entry) => {
+      const raw = Buffer.from(String(entry.wireBase64 || ''), 'base64');
+      return sha256(raw);
+    });
+    const root = merkleRootFromLeafHashes(leaves);
+    const want = String(payload.chain && payload.chain.merkleRoot || '');
+    if (root.toString('hex') !== want) {
+      return { ok: false, error: 'Merkle root mismatch.' };
+    }
+    if (Array.isArray(payload.chain.leafHashes)) {
+      for (let i = 0; i < leaves.length; i++) {
+        if (leaves[i].toString('hex') !== payload.chain.leafHashes[i]) {
+          return { ok: false, error: 'Leaf hash mismatch at index ' + i };
+        }
+      }
+    }
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e && e.message ? e.message : String(e) };
+  }
+}
+
+/**
+ * Apply RFC 6902 patch to a deep-cloned JSON object (e.g. hub global state snapshot).
+ * @param {object} document
+ * @param {object[]} patch
+ * @returns {object} new document
+ */
+function applyStatePatch (document, patch) {
+  if (document == null || typeof document !== 'object') throw new Error('document must be an object.');
+  if (!Array.isArray(patch)) throw new Error('patch must be an array.');
+  const copy = JSON.parse(JSON.stringify(document));
+  return jsonpatch.applyPatch(copy, patch, true, false).newDocument;
+}
+
+/**
+ * Create and optionally sign a ContractProposal {@link Message}.
+ *
+ * A proposal is signed by its author and relayed unchanged, so it can't be
+ * re-encoded for each peer on the way. It is always sent as fields: peers
+ * drop a JSON `CONTRACT_PROPOSAL` body before reading it.
+ * @param {Key} key
+ * @param {Object} opts passed to {@link buildContractProposalPayload}
+ * @param {string} [opts.encoding='fields'] Only `fields`; `json` is refused.
+ */
+function createContractProposalMessage (key, opts = {}) {
+  const { encoding, ...payloadOpts } = opts;
+  if (encoding != null && encoding !== 'fields') {
+    throw new TypeError('createContractProposalMessage: proposals are sent as fields; peers drop JSON bodies');
+  }
+  const payload = buildContractProposalPayload(payloadOpts);
+  const msg = Message.fromLegacyBody('CONTRACT_PROPOSAL', payload);
+  if (key) msg.signWithKey(key);
+  return msg;
+}
+
+return {
+  sha256,
+  messageLeafHash,
+  merkleRootFromLeafHashes,
+  leafHashesFromMessages,
+  buildContractProposalPayload,
+  verifyContractProposalPayload,
+  applyStatePatch,
+  createContractProposalMessage
+};
+
+})();
+Contract.proposal = contractProposal;
+const contractSidechainLocal = (function () {
+
+/**
+ * Node `fs` persistence for contract-namespace sidechain documents (desktop / relay apps).
+ *
+ * Digests, parent-seal paths, and RFC6902 namespace patches come from
+ * `Chain.sidechain`. This module only maps them onto a local
+ * directory tree (`<storeRoot>/sidechains/<contractId>/STATE.json`).
+ *
+ * Hub and other Fabric Filesystem hosts should use
+ * `Contract.sidechain` instead.
+ *
+ * @see docs/DISTRIBUTED_EXECUTION.md
+ */
+
+const fs = require('fs');
+const path = require('path');
+const Statechain = require('./chain').sidechain;
+
+const STATE_FILE = 'STATE.json';
+const SIDECHAINS_DIR = 'sidechains';
+
+/**
+ * Resolve storeRoot + sanitized contractId under a containment check.
+ * @param {string} contractId
+ * @param {string} storeRoot
+ * @returns {{ contractId: string, base: string, state: string }}
+ */
+function storePathsForLocalContract (contractId, storeRoot) {
+  const id = Statechain.normalizeContractId(contractId);
+  if (storeRoot == null || typeof storeRoot !== 'string') {
+    throw new Error('invalid storeRoot for contract Statechain');
+  }
+  const trimmedRoot = storeRoot.trim();
+  if (!trimmedRoot || trimmedRoot.includes('\0') || trimmedRoot.length > 4096) {
+    throw new Error('invalid storeRoot for contract Statechain');
+  }
+  const root = path.resolve(trimmedRoot);
+  // Fixed literals after normalizeContractId; reject escapes via path.relative.
+  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
+  const base = path.resolve(root, SIDECHAINS_DIR, id);
+  const relBase = path.relative(root, base);
+  if (
+    !relBase ||
+    relBase === '..' ||
+    relBase.startsWith('..' + path.sep) ||
+    path.isAbsolute(relBase)
+  ) {
+    throw new Error('contract Statechain path escapes storeRoot');
+  }
+  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
+  const state = path.resolve(base, STATE_FILE);
+  if (path.relative(base, state) !== STATE_FILE) {
+    throw new Error('invalid contract Statechain state path');
+  }
+  return {
+    contractId: id,
+    base,
+    state
+  };
+}
+
+/**
+ * Read UTF-8 from a previously containment-checked absolute path.
+ * @param {string} absolutePath
+ * @returns {string}
+ */
+function readCheckedUtf8 (absolutePath) {
+  const p = path.normalize(String(absolutePath || ''));
+  if (!p || p.includes('\0') || !path.isAbsolute(p)) {
+    throw new Error('invalid absolute path for contract Statechain read');
+  }
+  // Path already validated by storePathsForLocalContract.
+  // nosemgrep: javascript.lang.security.audit.path-traversal.tainted-path
+  return fs.readFileSync(p, 'utf8');
+}
+
+/**
+ * Write UTF-8 to a previously containment-checked absolute path.
+ * @param {string} absolutePath
+ * @param {string} body
+ */
+function writeCheckedUtf8 (absolutePath, body) {
+  const p = path.normalize(String(absolutePath || ''));
+  if (!p || p.includes('\0') || !path.isAbsolute(p)) {
+    throw new Error('invalid absolute path for contract Statechain write');
+  }
+  // Path already validated by storePathsForLocalContract.
+  // nosemgrep: javascript.lang.security.audit.path-traversal.tainted-path
+  fs.writeFileSync(p, body);
+}
+
+function pathExistsChecked (absolutePath) {
+  const p = path.normalize(String(absolutePath || ''));
+  if (!p || p.includes('\0') || !path.isAbsolute(p)) return false;
+  // nosemgrep: javascript.lang.security.audit.path-traversal.tainted-path
+  return fs.existsSync(p);
+}
+
+function mkdirChecked (absolutePath) {
+  const p = path.normalize(String(absolutePath || ''));
+  if (!p || p.includes('\0') || !path.isAbsolute(p)) {
+    throw new Error('invalid absolute path for contract Statechain mkdir');
+  }
+  // nosemgrep: javascript.lang.security.audit.path-traversal.tainted-path
+  fs.mkdirSync(p, { recursive: true });
+}
+
+function loadState (storeRoot, contractId) {
+  const paths = storePathsForLocalContract(contractId, storeRoot);
+  try {
+    if (!pathExistsChecked(paths.state)) return Statechain.createInitialState();
+    const parsed = JSON.parse(readCheckedUtf8(paths.state));
+    if (!parsed || typeof parsed !== 'object') return Statechain.createInitialState();
+    return {
+      version: Number(parsed.version) || 1,
+      clock: Number(parsed.clock) || 0,
+      content: parsed.content && typeof parsed.content === 'object' ? parsed.content : {}
+    };
+  } catch (_) {
+    return Statechain.createInitialState();
+  }
+}
+
+function persistState (storeRoot, contractId, state) {
+  const paths = storePathsForLocalContract(contractId, storeRoot);
+  mkdirChecked(paths.base);
+  const doc = {
+    version: state.version != null ? Number(state.version) : 1,
+    clock: Number(state.clock) || 0,
+    content: state.content || {}
+  };
+  writeCheckedUtf8(paths.state, JSON.stringify(doc, null, 2));
+  return paths;
+}
+
+/**
+ * Ensure a local contract Statechain document exists.
+ * @returns {{ paths: object, state: object, head: object, created: boolean }}
+ */
+function ensureLocalContractChain (storeRoot, contractId, meta = {}) {
+  const paths = storePathsForLocalContract(contractId, storeRoot);
+  const created = !pathExistsChecked(paths.state);
+  const state = loadState(storeRoot, contractId);
+  if (created) persistState(storeRoot, contractId, state);
+  const head = Statechain.namespaceHeadFromState(contractId, state, meta);
+  return { paths, state, head, created };
+}
+
+/**
+ * Replace contract Statechain content and bump clock.
+ */
+function publishContent (storeRoot, contractId, content, meta = {}) {
+  const prev = loadState(storeRoot, contractId);
+  const next = {
+    version: 1,
+    clock: (Number(prev.clock) || 0) + 1,
+    content: content && typeof content === 'object' ? content : {}
+  };
+  const paths = persistState(storeRoot, contractId, next);
+  return {
+    paths,
+    state: next,
+    head: Statechain.namespaceHeadFromState(contractId, next, meta)
+  };
+}
+
+return {
+  storePathsForLocalContract,
+  loadState,
+  persistState,
+  ensureLocalContractChain,
+  publishContent
+};
+
+})();
+const contractSidechainLocalModule = contractSidechainLocal;
+const contractSidechains = (function () {
+
+/**
+ * Contract-namespace sidechain documents for accepted CONTRACT_PUBLISH ids.
+ *
+ * Each accepted application contract gets `sidechains/<contractId>/` using the
+ * **same** sidechain document helpers as a Hub (or other) root document. The
+ * parent seals the child head at `/namespaces/<contractId>`.
+ *
+ * Expects a Fabric Filesystem-like `fs` (`readFile` / `publish` / optional `writeFile`).
+ *
+ * Document helpers: `Chain.sidechain`.
+ * @see docs/DISTRIBUTED_EXECUTION.md
+ * @see docs/APPLICATION_NAMESPACES.md
+ */
+
+const Statechain = require('./chain').sidechain;
+
+/**
+ * Ensure a contract Statechain exists and seal its head into the parent document.
+ * @param {*} fs
+ * @param {object} parentState `{ version, clock, content }`
+ * @param {Object} entry
+ * @param {string} entry.contractId
+ * @param {(string|null)} [entry.name]
+ * @param {(string|null)} [entry.parentContractId]
+ * @param {object|null} [policy]
+ */
+async function provisionAcceptedContract (fs, parentState, entry, policy = null) {
+  const contractId = entry && entry.contractId;
+  if (!contractId) return { ok: false, error: 'contractId required' };
+
+  let contractChain;
+  try {
+    contractChain = await Statechain.ensureContractStatechain(fs, contractId);
+  } catch (e) {
+    return { ok: false, error: e && e.message ? e.message : String(e) };
+  }
+
+  const head = Statechain.namespaceHeadFromState(contractId, contractChain.state, {
+    name: entry.name || null,
+    parentContractId: entry.parentContractId || null
+  });
+
+  const parentPatches = Statechain.patchesForNamespaceHead(
+    parentState && parentState.content,
+    contractId,
+    head
+  );
+  if (!parentPatches.length) {
+    return { ok: true, contractChain, head, parentPatches: [], parentState };
+  }
+
+  const applied = Statechain.applyPatchesToState(parentState, parentPatches, policy);
+  if (!applied.ok) {
+    return { ok: false, error: applied.error || 'parent seal patch failed', contractChain, head };
+  }
+
+  try {
+    await Statechain.persistState(fs, applied.state);
+  } catch (e) {
+    return { ok: false, error: e && e.message ? e.message : String(e), contractChain, head };
+  }
+
+  return {
+    ok: true,
+    contractChain,
+    head,
+    parentPatches,
+    parentState: applied.state,
+    newDigest: applied.newDigest
+  };
+}
+
+/**
+ * Refresh parent `/namespaces/<id>` seal from the contract Statechain’s current head.
+ */
+async function sealNamespaceHeadIntoParent (fs, parentState, contractId, meta = {}, policy = null) {
+  const paths = Statechain.storePathsForContract(contractId);
+  const contractState = Statechain.loadStateAt(fs, paths.state);
+  const head = Statechain.namespaceHeadFromState(contractId, contractState, meta);
+  const parentPatches = Statechain.patchesForNamespaceHead(
+    parentState && parentState.content,
+    contractId,
+    head
+  );
+  if (!parentPatches.length) {
+    return { ok: true, skipped: true, head, parentState };
+  }
+  const applied = Statechain.applyPatchesToState(parentState, parentPatches, policy);
+  if (!applied.ok) {
+    return { ok: false, error: applied.error || 'seal failed', head };
+  }
+  await Statechain.persistState(fs, applied.state);
+  return { ok: true, head, parentPatches, parentState: applied.state, newDigest: applied.newDigest };
+}
+
+/**
+ * Apply patches to a contract-namespace Statechain (same rules as root).
+ */
+async function applyPatchesToContractStatechain (fs, contractId, patches, policy = null) {
+  const paths = Statechain.storePathsForContract(contractId);
+  const state = Statechain.loadStateAt(fs, paths.state);
+  const basisDigest = Statechain.stateDigest(state);
+  const applied = Statechain.applyPatchesToState(state, patches, policy);
+  if (!applied.ok) return applied;
+  await Statechain.persistStateAt(fs, applied.state, paths.state);
+  return {
+    ok: true,
+    state: applied.state,
+    newDigest: applied.newDigest,
+    basisDigest,
+    paths,
+    head: Statechain.namespaceHeadFromState(contractId, applied.state)
+  };
+}
+
+return {
+  provisionAcceptedContract,
+  sealNamespaceHeadIntoParent,
+  applyPatchesToContractStatechain
+};
+
+})();
+Contract.sidechain = Object.assign({}, contractSidechains, {
+  local: contractSidechainLocalModule
+});

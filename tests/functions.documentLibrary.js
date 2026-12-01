@@ -8,13 +8,15 @@ const path = require('path');
 
 const Directory = require('../types/directory');
 const Document = require('../types/document');
+const Message = require('../types/message');
 const Peer = require('../types/peer');
 const { offlinePeerSettings } = require('./helpers/peer');
 const Filesystem = require('../types/filesystem');
 const {
   indexPath,
+  prepareLibrary,
   readLibraryBlob
-} = require('../functions/documentLibrary');
+} = require('../types/directory');
 const { HTLC_MINIMUM_SATS } = require('../constants');
 
 function tempDir () {
@@ -59,18 +61,18 @@ describe('Directory market tree', function () {
     assert.throws(() => Directory.verify(tampered), /root/);
   });
 
-  it('splits a file into parts and leaves the torrent infohash out of the tree', async function () {
+  it('splits a file into parts and keeps fetch notes out of the tree', async function () {
     const dir = tempDir();
     const file = path.join(dir, 'chain.dat');
     const bytes = crypto.randomBytes(40);
     fs.writeFileSync(file, bytes);
-    const infoHash = 'ab'.repeat(20);
+    const note = 'ab'.repeat(20);
     const library = indexPath(file, {
       directoryName: 'chain',
       chunkBytes: 16,
       maxDocumentBytes: 32,
       rateSats: 0,
-      ingress: { transport: 'bittorrent', infoHash }
+      ingress: { note }
     });
     assert.strictEqual(library.directory.name, 'chain');
     assert.strictEqual(library.directory.children.length, 2);
@@ -78,8 +80,8 @@ describe('Directory market tree', function () {
     assert.strictEqual(library.directory.children[0].parts, 2);
     assert.strictEqual(library.directory.children[0].size, 32);
     assert.strictEqual(library.directory.children[1].size, 8);
-    assert.strictEqual(library.ingress.infoHash, infoHash);
-    assert.ok(!JSON.stringify(library.directory).includes(infoHash));
+    assert.strictEqual(library.ingress.note, note);
+    assert.ok(!JSON.stringify(library.directory).includes(note));
     const part = library.documents[library.directory.children[0].documentId];
     assert.strictEqual(readLibraryBlob(part, 0).length, 16);
     assert.ok(readLibraryBlob(part, 0).equals(bytes.subarray(0, 16)));
@@ -121,6 +123,16 @@ describe('Directory market tree', function () {
     assert.throws(() => indexPath(dir), /symlink/);
   });
 
+  it('refuses a negative blob size when checking a library', function () {
+    const dir = tempDir();
+    const file = path.join(dir, 'a.txt');
+    fs.writeFileSync(file, 'alpha');
+    const library = indexPath(file, { chunkBytes: 8, rateSats: 0 });
+    const span = library.documents[library.directory.children[0].documentId];
+    span.blobs[0].size = -1;
+    assert.throws(() => prepareLibrary(library), /blob extends past its span/);
+  });
+
   it('refuses a per-chunk price below the HTLC minimum', function () {
     const dir = tempDir();
     fs.writeFileSync(path.join(dir, 'a.txt'), 'alpha');
@@ -129,6 +141,30 @@ describe('Directory market tree', function () {
 });
 
 describe('Peer publishLibrary', function () {
+  it('does not send a priced chunk until settlement is recorded', function () {
+    const dir = tempDir();
+    const file = path.join(dir, 'note.txt');
+    fs.writeFileSync(file, 'hello fabric market');
+    const library = indexPath(file, { directoryName: 'note', chunkBytes: 8, rateSats: HTLC_MINIMUM_SATS });
+    const peer = new Peer(offlinePeerSettings({ autoFulfillDocumentRequests: true }));
+    peer.publishLibrary(library);
+    const documentId = library.directory.children[0].documentId;
+    let written = 0;
+    peer.connections['buyer:1'] = { _writeFabric: () => { written += 1; } };
+    const ask = (routeId) => {
+      const msg = Message.fromLegacyBody('DocumentRequest', { document: documentId, blobIndex: 0, routeId });
+      msg.signWithKey(peer.key);
+      peer._handleFabricMessage(msg.toBuffer(), { name: 'buyer:1' }, null);
+    };
+    ask('before-settlement');
+    assert.strictEqual(written, 0);
+    const refused = peer.authorizeSpanDelivery({ documentId, blobIndex: 0 });
+    assert.strictEqual(refused.ok, false);
+    assert.strictEqual(peer.authorizeSpanDelivery({ documentId, blobIndex: 0, txid: 'ab'.repeat(32) }).ok, true);
+    ask('after-settlement');
+    assert.strictEqual(written, 1);
+  });
+
   it('lists the directory and serves a chunk from disk', function () {
     const dir = tempDir();
     const file = path.join(dir, 'note.txt');

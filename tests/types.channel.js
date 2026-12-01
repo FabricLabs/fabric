@@ -639,7 +639,23 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
   });
 
   it('swaps on-chain coins into the caller channel balance', function () {
-    const { A, B, pump } = openPair();
+    const { out, pump } = books(2, { tipHeight: () => 10, confirmations: true });
+    const [A, B] = out;
+    const funding = Channel.buildFunding({ network: 'regtest', localPubkey: A.p.pub, remotePubkey: B.p.pub, expireAfter: 5000 });
+    const channelHex = fundingTx(funding.address, 20000);
+    const channelTxid = bitcoin.Transaction.fromHex(channelHex).getId();
+    A.book.setConfirmations(channelTxid, 1);
+    B.book.setConfirmations(channelTxid, 1);
+    A.book.open({
+      remotePubkey: B.p.pub,
+      fundedTxHex: channelHex,
+      capacitySats: 20000,
+      expireAfter: 5000,
+      feeSats: 500,
+      localAddress: A.p.address,
+      remoteAddress: B.p.address
+    });
+    pump();
     const preimage = crypto.randomBytes(32);
     const paymentHashHex = hashOf(preimage.toString('hex'));
     const amount = HTLC_MINIMUM_SATS;
@@ -663,8 +679,22 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
     assert.strictEqual(swap.htlc.paymentHashHex, paymentHashHex);
     assert.strictEqual(swap.htlc.refundLockHeight, 4000);
     assert.strictEqual(caller.state.htlcs.length, 0);
+    const local = A.book.sessionFor(B.p.pub);
+    const remote = B.book.sessionFor(A.p.pub);
+    const held = local.handleReestablish(remote.reestablish());
+    assert.ok(!held.some((body) => body.type === 'ChannelCommitment'));
     const fundedHex = fundOutput(swap.onchain, amount + 2000);
+    const bare = new ChannelBook({ localPrivateKey: A.p.priv, network: 'regtest' });
+    assert.throws(() => bare.confirmSwapIn(swap, fundedHex), /confirmations source/);
     assert.throws(() => A.book.confirmSwapIn(swap, fundOutput(swap.onchain, amount - 1)), /less than/);
+    const shortThenFull = new bitcoin.Transaction();
+    shortThenFull.version = 2;
+    shortThenFull.addInput(crypto.randomBytes(32), 0);
+    shortThenFull.addOutput(swap.onchain.output, BigInt(amount - 1));
+    shortThenFull.addOutput(swap.onchain.output, BigInt(amount));
+    assert.throws(() => A.book.confirmSwapIn(swap, shortThenFull.toHex()), /not confirmed/);
+    assert.throws(() => A.book.confirmSwapIn(swap, fundedHex), /not confirmed/);
+    A.book.setConfirmations(bitcoin.Transaction.fromHex(fundedHex).getId(), 1);
     A.book.confirmSwapIn(swap, fundedHex);
     pump();
     const fulfill = caller.fulfillHtlc(caller.state.htlcs[0].id, preimage.toString('hex'));
@@ -678,6 +708,49 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
       feeSats: 500
     }), A.p.priv);
     assert.strictEqual(spendsFunding(claim.txHex, fundedHex), true);
+  });
+
+  it('rolls back an inline swap-in when funding is not confirmed', function () {
+    const { out, pump } = books(2, { tipHeight: () => 10, confirmations: true });
+    const [A, B] = out;
+    const funding = Channel.buildFunding({ network: 'regtest', localPubkey: A.p.pub, remotePubkey: B.p.pub, expireAfter: 5000 });
+    const channelHex = fundingTx(funding.address, 20000);
+    const channelTxid = bitcoin.Transaction.fromHex(channelHex).getId();
+    A.book.setConfirmations(channelTxid, 1);
+    B.book.setConfirmations(channelTxid, 1);
+    A.book.open({
+      remotePubkey: B.p.pub,
+      fundedTxHex: channelHex,
+      capacitySats: 20000,
+      expireAfter: 5000,
+      feeSats: 500,
+      localAddress: A.p.address,
+      remoteAddress: B.p.address
+    });
+    pump();
+    const paymentHashHex = hashOf(crypto.randomBytes(32).toString('hex'));
+    const amount = HTLC_MINIMUM_SATS;
+    const probe = A.book.swapIn({
+      counterparty: B.p.pub,
+      amountSats: amount,
+      paymentHashHex,
+      channelExpireAfter: 2000,
+      refundLockHeight: 4000
+    });
+    A.book.sessionFor(B.p.pub)._rollback();
+    const unconfirmed = fundOutput(probe.onchain, amount);
+    assert.throws(() => A.book.swapIn({
+      counterparty: B.p.pub,
+      amountSats: amount,
+      paymentHashHex,
+      channelExpireAfter: 2000,
+      refundLockHeight: 4000,
+      fundedTxHex: unconfirmed
+    }), /not confirmed/);
+    const local = A.book.sessionFor(B.p.pub);
+    assert.strictEqual(local.state.pending, null);
+    assert.strictEqual(local.state.htlcs.length, 0);
+    assert.strictEqual(B.book.sessionFor(A.p.pub).state.htlcs.length, 0);
   });
 
   it('swaps channel balance out to an on-chain output', function () {

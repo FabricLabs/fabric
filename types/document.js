@@ -1376,9 +1376,7 @@ const document_list = (function () {
 
 const { MAX_DOCUMENT_ID_LENGTH, MAX_MESSAGE_SIZE } = require('../constants');
 const Message = require('./message');
-const { CONTRACT_BODY_TYPES } = require('../functions/applicationNamespaces');
-
-const DOCUMENT_LIST_TYPE = CONTRACT_BODY_TYPES.DocumentList;
+const DOCUMENT_LIST_TYPE = 'DocumentList';
 const DOCUMENT_LIST_VERSION = 1;
 const NAME_MAX = 128;
 const MIME_MAX = 128;
@@ -1762,14 +1760,13 @@ const {
   P2P_CONTRACT_PUBLISH,
   P2P_CONTRACT_MESSAGE
 } = require('../constants');
-const { CONTRACT_BODY_TYPES } = require('../functions/applicationNamespaces');
 const { pubkeyXOnly } = require('./key');
 function collections () {
-  return require('../functions/fabricMessageCollection');
+  return require('./block').messages;
 }
 
 const DOCUMENT_CONTRACT_TYPE = 'DocumentContract';
-const DOCUMENT_REVISION_TYPE = CONTRACT_BODY_TYPES.DocumentRevision;
+const DOCUMENT_REVISION_TYPE = 'DocumentRevision';
 const DOCUMENT_PROVENANCE_TYPE = 'DocumentProvenance';
 const DOCUMENT_REVISIONS_VERSION = 1;
 /** Editors one contract may list. */
@@ -3332,3 +3329,605 @@ Document.openSealedDelivery = openSealedDelivery;
 Document.openWithClaimPreimage = openWithClaimPreimage;
 Document.requestMatchesPaymentHash = requestMatchesPaymentHash;
 Document.requestUnlocksContentKey = requestUnlocksContentKey;
+
+const documentPublishEnvelope = (function () {
+
+/**
+ * Canonical Fabric `DocumentPublish` **unsigned** envelope bytes + document-offer types.
+ *
+ * **Unsealed payment binding (do not hash signed gossip frames):**
+ * 1. Build **unsigned** AMP bytes via {@link documentPublishEnvelopeBuffer}:
+ *    the `DOCUMENT_PUBLISH` field frame of the whitelisted document fields
+ *    ({@link documentPublishMessage}), author and signature all zeros — this
+ *    is the binding commitment.
+ * 2. HTLC / invoice **preimage** (32 bytes) = `SHA256(those unsigned bytes)`.
+ * 3. **`purchaseContentHashHex`** / wire `contentHashHex` = `SHA256(preimage)`.
+ *
+ * Peer gossips the same frame signed, which sets its author and signature;
+ * those bytes **must not** be used as the payment commitment. Prefer
+ * {@link module:functions/documentPaymentHash} `resolveDocumentContentHashHex`
+ * for sealed vs envelope vs blob.
+ *
+ * Offer JSON `type` aliases (BOLT12-shaped naming; wire opcodes remain inventory)
+ * live here so Hub/Peer do not need a separate module.
+ */
+
+const crypto = require('crypto');
+const Message = require('./message');
+const fabricCanonicalJson = require('../functions/fabricCanonicalJson');
+
+/** Canonical JSON `type`: buyer/originator asks for catalog / settlement terms. */
+const FABRIC_DOCUMENT_OFFER = 'FABRIC_DOCUMENT_OFFER';
+/** Accepted synonym for `FABRIC_DOCUMENT_OFFER`. */
+const FABRIC_DOCUMENT_OFFER_REQUEST = 'FABRIC_DOCUMENT_OFFER_REQUEST';
+/** Canonical JSON `type`: seller/router replies (items, L1 `contentHash`, optional HTLC hooks). */
+const FABRIC_DOCUMENT_OFFER_RESPONSE = 'FABRIC_DOCUMENT_OFFER_RESPONSE';
+/** Accepted synonym for `FABRIC_DOCUMENT_OFFER_RESPONSE`. */
+const FABRIC_DOCUMENT_OFFER_REPLY = 'FABRIC_DOCUMENT_OFFER_REPLY';
+
+const TO_LEGACY_INVENTORY = Object.freeze({
+  [FABRIC_DOCUMENT_OFFER]: 'INVENTORY_REQUEST',
+  [FABRIC_DOCUMENT_OFFER_REQUEST]: 'INVENTORY_REQUEST',
+  [FABRIC_DOCUMENT_OFFER_RESPONSE]: 'INVENTORY_RESPONSE',
+  [FABRIC_DOCUMENT_OFFER_REPLY]: 'INVENTORY_RESPONSE'
+});
+
+/**
+ * Map Fabric document-offer envelope `type` strings to legacy handler types (`INVENTORY_*`).
+ * @param {unknown} type
+ * @returns {string|null}
+ */
+function fabricDocumentOfferEnvelopeToLegacy (type) {
+  if (typeof type !== 'string') return null;
+  const t = type.trim();
+  return TO_LEGACY_INVENTORY[t] || null;
+}
+
+/**
+ * Shallow-clone `message` with `type` set to `INVENTORY_REQUEST` / `INVENTORY_RESPONSE` when a Fabric alias is used.
+ * @param {object} message
+ * @returns {object}
+ */
+function normalizeFabricDocumentOfferEnvelopeForHandlers (message) {
+  if (!message || typeof message !== 'object') return message;
+  const legacy = fabricDocumentOfferEnvelopeToLegacy(message.type);
+  if (!legacy) return message;
+  return Object.assign({}, message, { type: legacy });
+}
+
+/**
+ * True for legacy `INVENTORY_REQUEST` or Fabric document-offer request aliases.
+ * @param {unknown} type
+ * @returns {boolean}
+ */
+function isDocumentInventoryRequestType (type) {
+  const t = typeof type === 'string' ? type.trim() : '';
+  return t === 'INVENTORY_REQUEST' ||
+    t === FABRIC_DOCUMENT_OFFER ||
+    t === FABRIC_DOCUMENT_OFFER_REQUEST;
+}
+
+/**
+ * True for legacy `INVENTORY_RESPONSE` or Fabric document-offer response aliases.
+ * @param {unknown} type
+ * @returns {boolean}
+ */
+function isDocumentInventoryResponseType (type) {
+  const t = typeof type === 'string' ? type.trim() : '';
+  return t === 'INVENTORY_RESPONSE' ||
+    t === FABRIC_DOCUMENT_OFFER_RESPONSE ||
+    t === FABRIC_DOCUMENT_OFFER_REPLY;
+}
+
+/**
+ * Bridge / hub: merge `documents` inventory when inner JSON matches this shape.
+ * @param {object|null|undefined} parsed
+ * @returns {boolean}
+ */
+function isDocumentInventoryDocumentsOfferResponse (parsed) {
+  return !!(parsed && parsed.object &&
+    String(parsed.object.kind || '').trim().toLowerCase() === 'documents' &&
+    isDocumentInventoryResponseType(parsed.type));
+}
+
+/**
+ * Content-stable fields only — no timestamps / lineage that drift between Hub store
+ * and Peer rebuild (`_buildDocumentParsedForPublish`).
+ * @param {string} docIdNorm - normalized document id
+ * @param {object} parsed - parsed document JSON (e.g. hub `documents/{id}.json`)
+ */
+function whitelistedDocumentFields (docIdNorm, parsed) {
+  const p = parsed || {};
+  const id = docIdNorm;
+  return {
+    contentBase64: p.contentBase64 != null ? String(p.contentBase64) : null,
+    id,
+    mime: p.mime != null ? String(p.mime) : 'application/octet-stream',
+    name: p.name != null ? String(p.name) : 'document',
+    revision: p.revision != null ? Number(p.revision) : 1,
+    sha256: p.sha256 != null ? String(p.sha256) : id,
+    size: p.size != null ? Number(p.size) : 0
+  };
+}
+
+/**
+ * Assert AMP buffer is an **unsigned** DocumentPublish frame (author and
+ * signature all zeros). Payment binding must never hash a Schnorr-signed gossip frame.
+ * @param {Buffer} buf
+ * @returns {Buffer} same buffer
+ */
+function assertUnsignedDocumentPublishEnvelope (buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 208) {
+    throw new Error('document publish envelope must be an AMP Message buffer (≥ 208 bytes)');
+  }
+  const author = buf.subarray(40, 72);
+  const sig = buf.subarray(144, 208);
+  if (!author.equals(Buffer.alloc(32)) || !sig.equals(Buffer.alloc(64))) {
+    throw new Error(
+      'document publish envelope must be unsigned (zero author and signature); ' +
+      'do not hash signed gossip DocumentPublish bytes for payment binding'
+    );
+  }
+  return buf;
+}
+
+/**
+ * Unsigned `DOCUMENT_PUBLISH` field frame of the whitelisted document fields.
+ * Peer signs and gossips it; {@link documentPublishEnvelopeBuffer} hashes it
+ * unsigned, so the gossiped frame is the envelope plus the seller's author and
+ * signature.
+ * @param {string} docIdNorm
+ * @param {object} parsed
+ * @returns {Message}
+ */
+function documentPublishMessage (docIdNorm, parsed) {
+  return Message.fromLegacyBody('DOCUMENT_PUBLISH', whitelistedDocumentFields(docIdNorm, parsed));
+}
+
+/**
+ * Full **unsigned** AMP message bytes (header + field body) of
+ * {@link documentPublishMessage}. Author and signature are always zeros — safe
+ * for payment hash.
+ * @param {string} docIdNorm
+ * @param {object} parsed
+ * @returns {Buffer}
+ */
+function documentPublishEnvelopeBuffer (docIdNorm, parsed) {
+  if (!docIdNorm || !parsed || parsed.contentBase64 == null) {
+    throw new Error('document id and contentBase64 required for publish envelope');
+  }
+  return assertUnsignedDocumentPublishEnvelope(documentPublishMessage(docIdNorm, parsed).toBuffer());
+}
+
+/**
+ * SHA256 of the **unsigned** envelope buffer (legacy unsealed HTLC preimage).
+ * Rejects signed frames if a raw buffer is passed through {@link assertUnsignedDocumentPublishEnvelope}.
+ * @param {string} docIdNorm
+ * @param {object} parsed
+ * @returns {Buffer}
+ */
+function inventoryHtlcPreimage32 (docIdNorm, parsed) {
+  const buf = documentPublishEnvelopeBuffer(docIdNorm, parsed);
+  return crypto.createHash('sha256').update(buf).digest();
+}
+
+/** Hex string matching Hub CreatePurchaseInvoice / ClaimPurchase `contentHash` (envelope mode). */
+function purchaseContentHashHex (docIdNorm, parsed) {
+  const preimage = inventoryHtlcPreimage32(docIdNorm, parsed);
+  return crypto.createHash('sha256').update(preimage).digest('hex');
+}
+
+/**
+ * Payment preimage from an already-built AMP buffer — only if unsigned.
+ * @param {Buffer} envelopeBuf
+ * @returns {Buffer} 32-byte SHA256(envelopeBuf)
+ */
+function inventoryHtlcPreimage32FromEnvelopeBuffer (envelopeBuf) {
+  const buf = assertUnsignedDocumentPublishEnvelope(envelopeBuf);
+  return crypto.createHash('sha256').update(buf).digest();
+}
+
+return {
+  fabricCanonicalJson,
+  whitelistedDocumentFields,
+  assertUnsignedDocumentPublishEnvelope,
+  documentPublishMessage,
+  documentPublishEnvelopeBuffer,
+  inventoryHtlcPreimage32,
+  inventoryHtlcPreimage32FromEnvelopeBuffer,
+  purchaseContentHashHex,
+  FABRIC_DOCUMENT_OFFER,
+  FABRIC_DOCUMENT_OFFER_REQUEST,
+  FABRIC_DOCUMENT_OFFER_RESPONSE,
+  FABRIC_DOCUMENT_OFFER_REPLY,
+  TO_LEGACY_INVENTORY,
+  fabricDocumentOfferEnvelopeToLegacy,
+  normalizeFabricDocumentOfferEnvelopeForHandlers,
+  isDocumentInventoryRequestType,
+  isDocumentInventoryResponseType,
+  isDocumentInventoryDocumentsOfferResponse
+};
+
+})();
+Document.publishEnvelope = documentPublishEnvelope;
+const documentPaymentHash = (function () {
+
+/**
+ * Single reference path for document buy / HTLC payment commitments.
+ *
+ * Wire / session field: **`contentHashHex`** (64 lowercase hex).
+ * Aliases accepted on ingest: `contentHash`, `paymentHashHex`, `purchaseContentHashHex`.
+ *
+ * Binding modes:
+ * - **sealed** — `SHA256(content key K)` (priced AES-GCM docs)
+ * - **envelope** — `purchaseContentHashHex` = SHA256(SHA256(DocumentPublish AMP bytes))
+ * - **blob** — `Document.blobPaymentHash` (unsealed multi-blob settles only)
+ */
+
+const { purchaseContentHashHex } = Document.publishEnvelope;
+const { paymentHashHexFromKey } = require('./document');
+const { blobPaymentHash } = require('./document');
+
+const HEX64 = /^[0-9a-f]{64}$/;
+
+/**
+ * @param {unknown} value
+ * @returns {string|null}
+ */
+function normalizeContentHashHex (value) {
+  if (value == null || value === '') return null;
+  const s = String(value).trim().toLowerCase();
+  return HEX64.test(s) ? s : null;
+}
+
+/**
+ * Read the buy/HTLC commitment from any common alias shape.
+ * @param {object|null|undefined} obj
+ * @returns {string|null}
+ */
+function contentHashHexFromObject (obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  return normalizeContentHashHex(
+    obj.contentHashHex ||
+    obj.contentHash ||
+    obj.paymentHashHex ||
+    obj.purchaseContentHashHex
+  );
+}
+
+/**
+ * Resolve the payment commitment for a document (or one blob of an unsealed doc).
+ *
+ * Precedence: explicit content key → sealed meta → blob settle → DocumentPublish envelope.
+ *
+ * @param {object} opts
+ * @param {string} [opts.documentId]
+ * @param {object} [opts.parsed] hub/peer document record (required for envelope)
+ * @param {Buffer|string} [opts.contentKey] 32-byte key or 64-hex
+ * @param {object} [opts.sealedMeta] `{ paymentHashHex }` from prepareSealedSale / peer store
+ * @param {string} [opts.sealedPaymentHashHex]
+ * @param {boolean} [opts.sealed]
+ * @param {{ index: number, blobHashHex: string }} [opts.blob] unsealed per-blob settle
+ * @returns {{ contentHashHex: string, binding: 'sealed'|'envelope'|'blob' }}
+ */
+function resolveDocumentContentHashHex (opts = {}) {
+  if (opts.contentKey != null && opts.contentKey !== '') {
+    return {
+      contentHashHex: paymentHashHexFromKey(opts.contentKey),
+      binding: 'sealed'
+    };
+  }
+
+  const sealedHex = normalizeContentHashHex(
+    opts.sealedPaymentHashHex ||
+    (opts.sealedMeta && opts.sealedMeta.paymentHashHex)
+  );
+  if (sealedHex && (opts.sealed === true || opts.sealedMeta || opts.sealedPaymentHashHex)) {
+    return { contentHashHex: sealedHex, binding: 'sealed' };
+  }
+
+  const blob = opts.blob;
+  if (blob && opts.documentId != null && blob.blobHashHex != null && blob.index != null) {
+    return {
+      contentHashHex: blobPaymentHash({
+        documentId: opts.documentId,
+        blobIndex: blob.index,
+        blobHashHex: blob.blobHashHex
+      }),
+      binding: 'blob'
+    };
+  }
+
+  const documentId = opts.documentId != null ? String(opts.documentId) : '';
+  if (!documentId || !opts.parsed || typeof opts.parsed !== 'object') {
+    throw new Error('resolveDocumentContentHashHex: documentId and parsed required for envelope binding');
+  }
+  return {
+    contentHashHex: purchaseContentHashHex(documentId, opts.parsed),
+    binding: 'envelope'
+  };
+}
+
+return {
+  HEX64,
+  normalizeContentHashHex,
+  contentHashHexFromObject,
+  resolveDocumentContentHashHex,
+  // Re-exports so callers can import one module for the full chain.
+  purchaseContentHashHex,
+  paymentHashHexFromKey
+};
+
+})();
+Document.resolveContentHash = documentPaymentHash;
+const documentRegistry = (function () {
+
+/**
+ * Document catalog → global sidechain registry (opcode / typed-field path).
+ *
+ * Public API speaks **fields** (basisClock, basisDigestHex, catalogCanonical).
+ * Internal state mutation may reduce those fields to content updates; HTTP may
+ * map RFC6902 JSON ↔ the same fields via `@fabric/http` messageBodyJsonBridge.
+ *
+ *
+ */
+
+const crypto = require('crypto');
+const fabricCanonicalJson = require('../functions/fabricCanonicalJson');
+const sidechainState = require('./chain').sidechain;
+const {
+  encodeBody,
+  decodeBody,
+  SCHEMA_SIDECHAIN_STATE_PATCH
+} = require('./message');
+
+const REGISTRY_PATH = '/registry';
+const SIDECHAIN_STATE_PATCH_TYPE = sidechainState.SIDECHAIN_STATE_PATCH_TYPE;
+
+/** Patches through this helper may only touch the registry catalog subtree. */
+const REGISTRY_ONLY_PATH_POLICY = Object.freeze({
+  allowedPathPrefixes: Object.freeze([REGISTRY_PATH])
+});
+
+/**
+ * Never widen beyond `/registry`; optionally merge caller maxOps / denied / depth.
+ * @param {object|null|undefined} policy
+ * @returns {object}
+ */
+function registryUpdatePathPolicy (policy) {
+  const out = {
+    allowedPathPrefixes: [REGISTRY_PATH]
+  };
+  if (!policy || typeof policy !== 'object') return out;
+  if (policy.maxOps != null) out.maxOps = policy.maxOps;
+  if (policy.maxPathDepth != null) out.maxPathDepth = policy.maxPathDepth;
+  if (Array.isArray(policy.deniedPathPrefixes) && policy.deniedPathPrefixes.length) {
+    out.deniedPathPrefixes = policy.deniedPathPrefixes.slice();
+  }
+  if (Array.isArray(policy.allowedPathPrefixes) && policy.allowedPathPrefixes.length) {
+    const narrowed = policy.allowedPathPrefixes
+      .map((p) => String(p || ''))
+      .filter((p) => p === REGISTRY_PATH || p.startsWith(`${REGISTRY_PATH}/`));
+    // Never widen a caller allowlist that has no /registry overlap into
+    // permission to touch the registry.
+    if (!narrowed.length) {
+      out.allowedPathPrefixes = [];
+      out.error = 'policy allowlist has no /registry overlap';
+      return out;
+    }
+    out.allowedPathPrefixes = narrowed;
+  }
+  return out;
+}
+
+/**
+ * Normalize inventory / DocumentPublish summaries into a registry catalog object.
+ * @param {Array<object>|object} items
+ * @returns {{ version: number, documents: object, sellerCount: number, updatedAt: string }}
+ */
+function buildRegistryCatalog (items = []) {
+  const list = Array.isArray(items) ? items : [];
+  const documents = Object.create(null);
+  const sellers = new Set();
+  for (const row of list) {
+    if (!row || typeof row !== 'object') continue;
+    const id = String(row.id || row.documentId || row.name || '').trim();
+    if (!id) continue;
+    const sellerId = row.sellerId != null ? String(row.sellerId) : (row.origin || null);
+    if (sellerId) sellers.add(sellerId);
+    const prev = documents[id] || { id, sellers: [], rateSats: null, contentHash: null };
+    if (sellerId && !prev.sellers.includes(sellerId)) prev.sellers.push(sellerId);
+    if (row.rateSats != null && Number.isFinite(Number(row.rateSats))) {
+      prev.rateSats = Number(row.rateSats);
+    }
+    if (row.contentHash || row.contentHashHex) {
+      prev.contentHash = String(row.contentHash || row.contentHashHex).toLowerCase();
+    }
+    documents[id] = prev;
+  }
+  return {
+    version: 1,
+    documents,
+    sellerCount: sellers.size,
+    updatedAt: new Date().toISOString()
+  };
+}
+
+/**
+ * Field struct for a registry update (same names as body schema).
+ * @param {object} state current sidechain STATE
+ * @param {object} catalog from {@link buildRegistryCatalog}
+ * @returns {{ basisClock: number, basisDigest: Buffer, catalogCanonical: string }}
+ */
+function encodeRegistryUpdateFields (state, catalog) {
+  const basisClock = Number(state && state.clock) || 0;
+  const digestHex = sidechainState.stateDigest(state || sidechainState.createInitialState());
+  return {
+    basisClock,
+    basisDigest: Buffer.from(digestHex, 'hex'),
+    catalogCanonical: fabricCanonicalJson(catalog),
+    patchesCanonical: ''
+  };
+}
+
+/**
+ * @param {object} fields
+ * @returns {Buffer}
+ */
+function encodeRegistryUpdateBody (fields) {
+  return encodeBody(SCHEMA_SIDECHAIN_STATE_PATCH, fields);
+}
+
+/**
+ * @param {Buffer} body
+ * @returns {object}
+ */
+function decodeRegistryUpdateBody (body) {
+  return decodeBody(SCHEMA_SIDECHAIN_STATE_PATCH, body);
+}
+
+/**
+ * Apply typed registry fields onto a sidechain STATE document.
+ * @param {object} state
+ * @param {Object} fields
+ * @param {number} [fields.basisClock]
+ * @param {Buffer|string} [fields.basisDigest]
+ * @param {string} fields.catalogCanonical
+ * @param {object|null} [policy]
+ * @returns {Object}
+ */
+function applyRegistryUpdateFields (state, fields, policy = null) {
+  if (!fields || typeof fields !== 'object') {
+    return { ok: false, error: 'fields required' };
+  }
+
+  const current = state || sidechainState.createInitialState();
+  const basisClock = fields.basisClock != null ? Number(fields.basisClock) : Number(current.clock) || 0;
+  if (basisClock !== (Number(current.clock) || 0)) {
+    return { ok: false, error: `basisClock mismatch: expected ${current.clock}, got ${basisClock}` };
+  }
+  if (fields.basisDigest) {
+    const expected = sidechainState.stateDigest(current);
+    const got = Buffer.isBuffer(fields.basisDigest)
+      ? fields.basisDigest.toString('hex')
+      : String(fields.basisDigest).toLowerCase();
+    if (got !== expected) {
+      return { ok: false, error: 'basisDigest mismatch' };
+    }
+  }
+
+  // Prefer explicit RFC6902 sequence when present (HTTP multi-op fidelity).
+  // Always constrain to /registry — policy=null must not fail open for this helper.
+  const pathPolicy = registryUpdatePathPolicy(policy);
+  if (pathPolicy.error) {
+    return { ok: false, error: pathPolicy.error };
+  }
+  const patchesRaw = fields.patchesCanonical != null ? String(fields.patchesCanonical).trim() : '';
+  if (patchesRaw) {
+    let patches;
+    try {
+      patches = JSON.parse(patchesRaw);
+    } catch (_) {
+      return { ok: false, error: 'patchesCanonical must be JSON' };
+    }
+    if (!Array.isArray(patches) || !patches.length) {
+      return { ok: false, error: 'patchesCanonical must be a non-empty RFC6902 array' };
+    }
+    const applied = sidechainState.applyPatchesToState(current, patches, pathPolicy);
+    if (!applied.ok) return applied;
+    return {
+      ok: true,
+      state: applied.state,
+      stateDigest: applied.newDigest,
+      basisDigest: applied.basisDigest
+    };
+  }
+
+  if (typeof fields.catalogCanonical !== 'string' || !fields.catalogCanonical) {
+    return { ok: false, error: 'catalogCanonical required' };
+  }
+
+  let catalog;
+  try {
+    catalog = JSON.parse(fields.catalogCanonical);
+  } catch (_) {
+    return { ok: false, error: 'catalogCanonical must be JSON' };
+  }
+  if (!catalog || typeof catalog !== 'object') {
+    return { ok: false, error: 'invalid catalog' };
+  }
+
+  // Internal reducer: content replace at /registry (HTTP may present this as RFC6902).
+  const patches = [{ op: current.content && current.content.registry ? 'replace' : 'add', path: REGISTRY_PATH, value: catalog }];
+  const applied = sidechainState.applyPatchesToState(current, patches, pathPolicy);
+  if (!applied.ok) return applied;
+  return {
+    ok: true,
+    state: applied.state,
+    stateDigest: applied.newDigest,
+    basisDigest: applied.basisDigest
+  };
+}
+
+/**
+ * Convenience: inventory rows → apply → { state, stateDigest, fields, body }.
+ * @param {object} state
+ * @param {Array<object>} items
+ * @param {object|null} [policy]
+ */
+function applyInventoryToRegistry (state, items, policy = null) {
+  const catalog = buildRegistryCatalog(items);
+  const fields = encodeRegistryUpdateFields(state || sidechainState.createInitialState(), catalog);
+  const applied = applyRegistryUpdateFields(state, fields, policy);
+  if (!applied.ok) return applied;
+  // Wire body is optional: local STATE may exceed MAX_MESSAGE_SIZE; callers that
+  // gossip SIDECHAIN_STATE_PATCH must re-encode a wire-sized delta themselves.
+  let body = null;
+  let bodyError = null;
+  try {
+    body = encodeRegistryUpdateBody(fields);
+  } catch (err) {
+    bodyError = err && (err.message || String(err));
+  }
+  return {
+    ok: true,
+    state: applied.state,
+    stateDigest: applied.stateDigest,
+    fields,
+    body,
+    bodyError,
+    catalog
+  };
+}
+
+/**
+ * Digest hex helper for tests / Beacon hooks.
+ * @param {Buffer|string} digest
+ * @returns {string}
+ */
+function digestToHex (digest) {
+  if (Buffer.isBuffer(digest)) return digest.toString('hex');
+  return String(digest || '').toLowerCase();
+}
+
+return {
+  REGISTRY_PATH,
+  REGISTRY_ONLY_PATH_POLICY,
+  SIDECHAIN_STATE_PATCH_TYPE,
+  SCHEMA_SIDECHAIN_STATE_PATCH,
+  buildRegistryCatalog,
+  encodeRegistryUpdateFields,
+  encodeRegistryUpdateBody,
+  decodeRegistryUpdateBody,
+  applyRegistryUpdateFields,
+  applyInventoryToRegistry,
+  registryUpdatePathPolicy,
+  digestToHex,
+  /** @deprecated alias — prefer applyRegistryUpdateFields */
+  sha256Hex (buf) {
+    return crypto.createHash('sha256').update(buf).digest('hex');
+  }
+};
+
+})();
+Document.registry = documentRegistry;

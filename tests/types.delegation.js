@@ -11,8 +11,8 @@ const {
 } = require('../constants');
 const { encodeFabricUri } = require('../types/message');
 const { importSeed, deriveAccount } = require('../types/key').Accounts;
-const { classifyGossipWireType, isPublicGossipFloodType } = require('../functions/gossipNetwork');
-const { createChallenge, verifyAssertion } = require('../functions/passport');
+const { classifyGossipWireType, isPublicGossipFloodType } = require('../types/network');
+const { createChallenge, verifyAssertion } = require('../types/passport');
 
 const d = Delegation;
 

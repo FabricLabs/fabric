@@ -394,10 +394,15 @@ const OP_TRUE = '51';
 const OP_FALSE = '00';
 const OP_CHECKSIGVERIFY = 'ad';
 /**
- * Fabric extension, encoded as a data push of this marker rather than a
- * script opcode. Byte 0xba is tapscript OP_CHECKSIGADD.
+ * Fabric message check. Not a script opcode: it has no Bitcoin byte.
+ * Byte 0xba is tapscript OP_CHECKSIGADD.
  */
 const OP_VERIFY_MESSAGE = 'fabric-verify-message';
+/**
+ * Leaves the Bitcoin VM and calls one method on a JavaScript Contract.
+ * Not a script opcode: it has no Bitcoin byte.
+ */
+const OP_CONTRACT = 'fabric-contract';
 
 // Peering
 const P2P_PORT = 7777;
@@ -588,7 +593,7 @@ const P2P_MUSIG_ACCEPT_PROPOSAL = 0x4225;
 /**
  * Passport v2 sign-in frames, carried as `fabric:<frame>` strings between a
  * page, a browser extension, and a desktop app — never relayed on the mesh.
- * See `functions/passport.js` and `docs/PASSPORT.md`.
+ * See `types/passport.js` and `docs/PASSPORT.md`.
  */
 const PASSPORT_CHALLENGE = 0x4240;
 const PASSPORT_ASSERTION = 0x4241;
@@ -815,6 +820,7 @@ module.exports = {
   OP_FALSE,
   OP_CHECKSIGVERIFY,
   OP_VERIFY_MESSAGE,
+  OP_CONTRACT,
   P2P_GENERIC,
   P2P_PEER_GOSSIP,
   P2P_PEERING_OFFER,

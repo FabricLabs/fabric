@@ -161,20 +161,19 @@ describe('Wave 1 core audit honesty', function () {
 });
 
 describe('ESM Fabric facade (types/fabric.mjs)', function () {
-  it('exposes DistributedExecution and random via the ESM entry', async function () {
+  it('exposes random via the ESM entry', async function () {
     const mod = await import('../types/fabric.mjs');
     const Fabric = mod.default;
     assert.strictEqual(typeof Fabric.random, 'function');
     const u = Fabric.random();
     assert.ok(typeof u === 'number' && u >= 0 && u < 1);
-    assert.strictEqual(typeof Fabric.DistributedExecution, 'object');
-    assert.ok(Fabric.DistributedExecution);
+    assert.strictEqual(Fabric.DistributedExecution, undefined);
     assert.strictEqual(Fabric.Actor, require('../types/actor'));
     assert.strictEqual(Fabric.sha256('abc').length, 64);
   });
 });
 
-describe('Datastore entropy + Turntable autobop', function () {
+describe('Datastore entropy', function () {
   it('Datastore.ping stamps entropy via randomUnit', function () {
     const Store = require('../types/store');
     const Datastore = Store;
@@ -206,45 +205,5 @@ describe('Datastore entropy + Turntable autobop', function () {
     const entropy = ping.settings && ping.settings.entropy;
     assert.ok(typeof entropy === 'number');
     assert.ok(entropy >= 0 && entropy < 1);
-  });
-
-  it('Turntable._handleNewSong defers upvote when autobop is enabled', async function () {
-    const Module = require('module');
-    const origLoad = Module._load;
-    Module._load = function (request, parent, isMain) {
-      if (request === 'ttfm') {
-        return {
-          TtfmApi: {
-            connect: async () => ({
-              onUserJoin () {},
-              onUserLeave () {},
-              onAddDj () {},
-              onSpeak () {},
-              onNewSong () {},
-              joinRoom: async () => ({ say: async () => {}, upvote: async () => true })
-            })
-          }
-        };
-      }
-      return origLoad.apply(this, arguments);
-    };
-    const turntablePath = require.resolve('../services/turntable');
-    try {
-      delete require.cache[turntablePath];
-      const Turntable = require('../services/turntable');
-      const tt = new Turntable({ autobop: true, rooms: ['room-1'], networking: false });
-      let seenDelay = null;
-      tt._defer = async function (method, params, delay) {
-        seenDelay = delay;
-        assert.strictEqual(method, tt._upvoteCurrentTrack);
-        return null;
-      };
-      await tt._handleNewSong({ name: 'song' });
-      assert.ok(typeof seenDelay === 'number');
-      assert.ok(seenDelay > 0 && seenDelay <= 60000);
-    } finally {
-      Module._load = origLoad;
-      delete require.cache[turntablePath];
-    }
   });
 });

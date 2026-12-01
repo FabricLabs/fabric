@@ -4,11 +4,18 @@
  * @fileoverview Bitcoin-shaped Block: parent-linked header + merkle of leaves, with optional
  * PoW (`nonce`/`bits`), Elements-style federation signatures, and arbitrary `data`.
  *
+ * `transactions` are the Bitcoin-shaped leaves. Fabric Messages are the other
+ * body, the way a Bitcoin block carries transactions: {@link Block.messages}
+ * is the collection API, and `messages` on an instance is the ordered log.
+ * A document with `type: 'FabricMessageCollection'` is that log. Its `root`
+ * and `merkleRoot` are stored on `data`, so the block id commits to them.
+ *
  * @see docs/CHAIN.md
  */
 
 const merge = require('lodash.merge');
 const crypto = require('crypto');
+const bitcoin = require('bitcoinjs-lib');
 
 const Actor = require('./actor');
 const Transaction = require('./transaction');
@@ -107,14 +114,85 @@ function meetsProofOfWork (idHex, bits) {
   return id.slice(0, n) === '0'.repeat(n);
 }
 
+/**
+ * Bitcoin internal byte order for a 32-byte hash. Missing ids are the genesis prev.
+ * @param {string|null} hex
+ * @returns {Buffer}
+ * @private
+ */
+function _bitcoinHash32 (hex) {
+  const s = String(hex || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(s)) return Buffer.alloc(32, 0);
+  return Buffer.from(s, 'hex').reverse();
+}
+
+/**
+ * Unix seconds for a Bitcoin block header.
+ * @param {string|number|null} value
+ * @returns {number}
+ * @private
+ */
+function _bitcoinTime (value) {
+  if (value == null || value === '') return 0;
+  const n = Number(value);
+  if (Number.isFinite(n)) return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n);
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : 0;
+}
+
+/**
+ * Compact target bits. Fabric's small playnet `bits` (leading zero nibbles)
+ * is not a Bitcoin compact target, so those headers use the regtest pow limit.
+ * @param {number|null} bits
+ * @returns {number}
+ * @private
+ */
+function _bitcoinCompactBits (bits) {
+  const n = Number(bits);
+  if (!Number.isFinite(n) || n <= 0xff) return 0x207fffff;
+  return n >>> 0;
+}
+
 class Block extends Actor {
   /**
    * @param {object} [input]
    */
   constructor (input = {}) {
-    const src = (input instanceof Block)
-      ? input.toRecord()
-      : (input && typeof input === 'object' ? input : {});
+    let carriedMessages = null;
+    let blockInput = input;
+    if (input instanceof Block && input._messageLog) {
+      const api = require('./block/messages');
+      carriedMessages = api.fromJSON(api.toJSON(input._messageLog));
+    } else if (
+      input &&
+      input.type === 'FabricMessageCollection' &&
+      Array.isArray(input.messages)
+    ) {
+      const api = require('./block/messages');
+      carriedMessages = api.fromJSON(input);
+      blockInput = {
+        type: 'FabricMessageCollection',
+        parent: input.parent != null ? input.parent : null,
+        height: Number(input.height) || 0,
+        data: {}
+      };
+    } else if (
+      input &&
+      Array.isArray(input.messages) &&
+      input.messages.some((row) => row && row.hex)
+    ) {
+      const api = require('./block/messages');
+      carriedMessages = api.fromJSON({
+        type: 'FabricMessageCollection',
+        messages: input.messages
+      });
+      blockInput = Object.assign({}, input);
+      delete blockInput.messages;
+    }
+
+    const src = (blockInput instanceof Block)
+      ? blockInput.toRecord()
+      : (blockInput && typeof blockInput === 'object' ? blockInput : {});
 
     const structured = isStructuredBlockInput(src);
 
@@ -203,6 +281,12 @@ class Block extends Actor {
     Object.defineProperty(this, '_eventCount', { enumerable: false });
     Object.defineProperty(this, 'observer', { enumerable: false });
     Object.defineProperty(this, '_ledgerId', { enumerable: false, writable: true });
+    Object.defineProperty(this, '_messageLog', {
+      enumerable: false,
+      writable: true,
+      value: carriedMessages
+    });
+    if (carriedMessages) this._refreshMessageCommitment();
 
     for (const [id, template] of Object.entries(this.transactions || {})) {
       try {
@@ -310,6 +394,105 @@ class Block extends Actor {
     return Object.keys(this.transactions || {});
   }
 
+  /**
+   * Ordered Fabric Message records on this block. A copy; append with
+   * {@link Block#addMessage}. {@link Block.messages} is the collection API.
+   * @returns {object[]}
+   */
+  get messages () {
+    const log = this._messageLog;
+    return log && Array.isArray(log.messages) ? log.messages.slice() : [];
+  }
+
+  /**
+   * Live collection (`type`, `messages`, `seen`). The object
+   * {@link Block.messages} ingests into.
+   * @returns {object}
+   */
+  get messageLog () {
+    if (!this._messageLog) this._messageLog = require('./block/messages').createCollection();
+    return this._messageLog;
+  }
+
+  /**
+   * SHA-256 of the ordered message body hashes.
+   * @returns {string}
+   */
+  get messageRoot () {
+    const api = require('./block/messages');
+    const rows = this._messageLog && this._messageLog.messages;
+    return api.rootOf(rows || []);
+  }
+
+  /**
+   * Bitcoin-style merkle root over sorted frame ids.
+   * @returns {string}
+   */
+  get messageMerkleRoot () {
+    const api = require('./block/messages');
+    const rows = this._messageLog && this._messageLog.messages;
+    return api.merkleTreeOf(rows || []).rootHex || '';
+  }
+
+  /**
+   * Write `data.root` and `data.merkleRoot` for a FabricMessageCollection
+   * block and refresh the id that commits to them.
+   * @returns {void}
+   * @private
+   */
+  _refreshMessageCommitment () {
+    if (this.blockType !== 'FabricMessageCollection') return;
+    const api = require('./block/messages');
+    const rows = (this._messageLog && this._messageLog.messages) || [];
+    this._state.data = {
+      root: api.rootOf(rows),
+      merkleRoot: api.merkleTreeOf(rows).rootHex || ''
+    };
+    this._state.merkleRoot = this._computeMerkleRoot();
+    this._ledgerId = blockDigest({
+      id: '',
+      parent: this._state.parent,
+      height: this._state.height,
+      type: this._state.blockType,
+      data: this._state.data,
+      author: this._state.author,
+      federationWitness: this._state.federationWitness
+    }).slice(0, 32);
+  }
+
+  /**
+   * Append one Fabric Message. Dedupes by body hash. Fail-closed on parse
+   * and a body-hash mismatch. On a `FabricMessageCollection` block the id
+   * follows the new roots. On any other block the playnet id stays put.
+   * @param {*} input Message, Buffer, hex, or `{ hex }`
+   * @param {Object} [meta]
+   * @returns {object}
+   */
+  addMessage (input, meta = {}) {
+    const result = require('./block/messages').ingest(this.messageLog, input, meta);
+    if (result.accepted) this._refreshMessageCommitment();
+    return result;
+  }
+
+  /**
+   * Public FabricMessageCollection document for this block's messages.
+   * @returns {object}
+   */
+  toMessageCollection () {
+    const api = require('./block/messages');
+    return api.toJSON(this._messageLog || api.createCollection());
+  }
+
+  /**
+   * Replay this block's messages in collection order.
+   * @param {Function} handler
+   * @returns {object}
+   */
+  replayMessages (handler) {
+    const api = require('./block/messages');
+    return api.replay(this._messageLog || api.createCollection(), handler);
+  }
+
   _computeMerkleRoot () {
     const tree = this.tree;
     const root = tree.root;
@@ -318,11 +501,44 @@ class Block extends Actor {
   }
 
   /**
+   * JSON encoding of this block. The block itself is the header plus its transactions.
+   * @returns {object}
+   */
+  toJSON () {
+    return this.toRecord();
+  }
+
+  /**
+   * Standard encoding: a Bitcoin block.
+   * Fabric-only fields (federation witness, typed data) stay on this Block and
+   * are not part of the Bitcoin serialization. Each transaction uses
+   * {@link Transaction#toBitcoin}.
+   * @returns {bitcoin.Block}
+   */
+  toBitcoin () {
+    const header = new bitcoin.Block();
+    header.version = 2;
+    header.prevHash = _bitcoinHash32(this.parent);
+    header.timestamp = _bitcoinTime(this.timestamp);
+    header.bits = _bitcoinCompactBits(this.bits);
+    header.nonce = Number(this.nonce) >>> 0;
+    const txs = Object.values(this.transactions || {});
+    const bitcoinTxs = txs.length
+      ? txs.map((tx) => (tx && typeof tx.toBitcoin === 'function'
+        ? tx.toBitcoin()
+        : new Transaction(tx || {}).toBitcoin()))
+      : [new Transaction({ type: 'coinbase', block: this.id }).toBitcoin()];
+    header.transactions = bitcoinTxs;
+    header.merkleRoot = bitcoin.Block.calculateMerkleRoot(bitcoinTxs);
+    return header;
+  }
+
+  /**
    * JSON-safe ledger record.
    * @returns {object}
    */
   toRecord () {
-    return {
+    const record = {
       id: this.id,
       parent: this.parent,
       height: this.height,
@@ -344,6 +560,10 @@ class Block extends Actor {
         ? JSON.parse(JSON.stringify(this.federationWitness))
         : null
     };
+    if (this._messageLog && Array.isArray(this._messageLog.messages) && this._messageLog.messages.length) {
+      record.messages = JSON.parse(JSON.stringify(this.messages));
+    }
+    return record;
   }
 
   /**
@@ -352,6 +572,23 @@ class Block extends Actor {
    */
   static fromRecord (record) {
     return new Block(record || {});
+  }
+
+  /**
+   * Block whose id commits to a Fabric Message collection.
+   * Frames are re-parsed. `data.root` and `data.merkleRoot` are the
+   * collection roots.
+   * @param {object} [doc]
+   * @returns {Block}
+   */
+  static fromMessageCollection (doc) {
+    const source = doc && typeof doc === 'object' ? doc : {};
+    return new Block({
+      type: 'FabricMessageCollection',
+      parent: source.parent != null ? source.parent : null,
+      height: Number(source.height) || 0,
+      messages: Array.isArray(source.messages) ? source.messages : []
+    });
   }
 
   signingString () {
@@ -704,3 +941,13 @@ Block.targetFromBits = block_inclusion.targetFromBits;
 Block.headerMeetsTarget = block_inclusion.headerMeetsTarget;
 Block.verifyInclusion = block_inclusion.verifyInclusion;
 Block.buildInclusion = block_inclusion.buildInclusion;
+
+let messageCollection = null;
+Object.defineProperty(Block, 'messages', {
+  enumerable: true,
+  configurable: true,
+  get () {
+    if (!messageCollection) messageCollection = require('./block/messages');
+    return messageCollection;
+  }
+});

@@ -190,5 +190,116 @@ describe('@fabric/core/types/chain', function () {
       assert.ok(proofs.genesis.length > 0);
       assert.ok(proofs['blocks/1'].length > 0);
     });
+
+    describe('isSubsidyComplete', function () {
+      // Bitcoin GetBlockSubsidy: 50 BTC >>= halvings, zero once halvings >= 33.
+      const PUBLIC_END = 33 * 210000;
+      const REGTEST_END = 33 * 150;
+
+      it('is false at height 0 and still false in the last satoshi era', function () {
+        const networks = ['mainnet', 'main', 'bitcoin', 'testnet', 'test', 'testnet4', 'testnet5', 'signet'];
+        for (const network of networks) {
+          const chain = new Chain({ network });
+          assert.strictEqual(chain.isSubsidyComplete(0), false, network);
+          assert.strictEqual(chain.isSubsidyComplete(32 * 210000), false, network);
+          assert.strictEqual(chain.isSubsidyComplete(PUBLIC_END - 1), false, network);
+          assert.strictEqual(chain.isSubsidyComplete(PUBLIC_END), true, network);
+        }
+      });
+
+      it('ends at height 4950 on regtest and playnet', function () {
+        for (const network of ['regtest', 'playnet']) {
+          const chain = new Chain({ network });
+          assert.strictEqual(chain.isSubsidyComplete(0), false, network);
+          assert.strictEqual(chain.isSubsidyComplete(32 * 150), false, network);
+          assert.strictEqual(chain.isSubsidyComplete(REGTEST_END - 1), false, network);
+          assert.strictEqual(chain.isSubsidyComplete(REGTEST_END), true, network);
+          assert.strictEqual(chain.isSubsidyComplete(64 * 150), true, network);
+        }
+      });
+
+      it('keeps mainnet issuance open at the regtest end height', function () {
+        const main = new Chain({ network: 'mainnet' });
+        const regtest = new Chain({ network: 'regtest' });
+        assert.strictEqual(main.isSubsidyComplete(REGTEST_END), false);
+        assert.strictEqual(regtest.isSubsidyComplete(REGTEST_END), true);
+        assert.strictEqual(main.subsidy, 50);
+      });
+
+      it('uses the chain height when none is passed', function () {
+        const chain = new Chain({ network: 'regtest' });
+        assert.strictEqual(chain.height, 0);
+        assert.strictEqual(chain.isSubsidyComplete(), false);
+        for (let i = 0; i < REGTEST_END; i++) chain._state.ledger.push(String(i));
+        assert.strictEqual(chain.height, REGTEST_END);
+        assert.strictEqual(chain.isSubsidyComplete(), true);
+      });
+
+      it('defaults an unset network to mainnet', function () {
+        const chain = new Chain();
+        assert.strictEqual(chain.settings.network, 'mainnet');
+        assert.strictEqual(chain.isSubsidyComplete(REGTEST_END), false);
+        assert.strictEqual(chain.isSubsidyComplete(PUBLIC_END), true);
+      });
+
+      it('keeps the network across JSON', function () {
+        const chain = new Chain({ network: 'regtest' });
+        const restored = Chain.fromJSON(chain.toJSON());
+        assert.strictEqual(restored.settings.network, 'regtest');
+        assert.strictEqual(restored.isSubsidyComplete(REGTEST_END), true);
+        assert.strictEqual(Chain.create({ network: 'signet' }).isSubsidyComplete(PUBLIC_END), true);
+      });
+
+      it('rejects an unknown network or a bad height', function () {
+        const chain = new Chain({ network: 'litecoin' });
+        assert.throws(() => chain.isSubsidyComplete(0), /Unsupported network: litecoin/);
+        const regtest = new Chain({ network: 'Regtest' });
+        assert.throws(() => regtest.isSubsidyComplete(-1), /non-negative integer/);
+        assert.throws(() => regtest.isSubsidyComplete(1.5), /non-negative integer/);
+        assert.strictEqual(regtest.isSubsidyComplete(REGTEST_END), true);
+      });
+    });
+
+    it('stores Fabric transitions as blocks and encodes them as Bitcoin or JSON', function () {
+      const bitcoin = require('bitcoinjs-lib');
+      const chain = new Chain({ network: 'regtest' });
+      assert.deepStrictEqual(chain.document(), { version: 1, clock: 0, content: {} });
+      assert.deepStrictEqual(chain.toBitcoin(), []);
+
+      const applied = chain.apply([{ op: 'add', path: '/hello', value: 'world' }]);
+      assert.strictEqual(applied.ok, true);
+      assert.strictEqual(chain.height, 1);
+      assert.deepStrictEqual(chain.document(), {
+        version: 1,
+        clock: 1,
+        content: { hello: 'world' }
+      });
+      assert.deepStrictEqual(applied.state, chain.document());
+      assert.deepStrictEqual(chain.toJSON().document, chain.document());
+      assert.strictEqual(chain.encode('json').document.clock, 1);
+
+      const hex = chain.toBitcoin();
+      assert.strictEqual(hex.length, 1);
+      const block = bitcoin.Block.fromHex(hex[0]);
+      assert.ok(block.transactions.length >= 1);
+      assert.strictEqual(block.transactions[0].toHex().length > 0, true);
+      assert.strictEqual(chain.encode('bitcoin')[0], hex[0]);
+
+      const tx = new (require('../types/transaction'))({ type: 'Payment', raw: block.transactions[0].toHex() });
+      assert.strictEqual(tx.toBitcoin().getId(), block.transactions[0].getId());
+    });
+
+    it('gives a Channel and a Contract their own chain', function () {
+      const Channel = require('../types/channel');
+      const Contract = require('../types/contract');
+      const channel = new Channel({});
+      const contract = new Contract({});
+      assert.ok(channel.chain instanceof Chain);
+      assert.ok(contract.chain instanceof Chain);
+      channel.chain.apply([{ op: 'add', path: '/paid', value: 1 }]);
+      assert.strictEqual(channel.chain.document().content.paid, 1);
+      assert.strictEqual(channel.chain.toBitcoin().length, 1);
+      assert.notStrictEqual(channel.chain, contract.chain);
+    });
   });
 });

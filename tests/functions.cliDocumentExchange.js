@@ -9,7 +9,7 @@ const {
   DOCUMENT_EXCHANGE_CLI_PACKS,
   listDocumentExchangeCliContracts,
   listDocumentExchangeCommands
-} = require('../functions/cliDocumentExchange');
+} = require('../types/documentBook').exchange;
 const { DocumentBook, createDocumentPurchaseSession } = require('../types/documentBook');
 const { HTLC_MINIMUM_SATS } = require('../constants');
 const Document = require('../types/document');
@@ -665,7 +665,7 @@ describe('functions/cliDocumentExchange (headless CLI surface)', function () {
 });
 
 describe('@fabric/core/functions/contractSidechainLocal path hardening', function () {
-  const local = require('../functions/contractSidechainLocal');
+  const local = require('../types/contract').sidechain.local;
 
   it('rejects path-traversal contract ids and contains under storeRoot', function () {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fabric-csl-sec-'));

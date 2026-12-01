@@ -1,8 +1,8 @@
 'use strict';
 
 const assert = require('assert');
-const sidechainState = require('../functions/sidechainState');
-const registry = require('../functions/documentRegistrySidechain');
+const sidechainState = require('../types/chain').sidechain;
+const registry = require('../types/document').registry;
 const { getBodySchema } = require('../types/message');
 
 describe('functions/documentRegistrySidechain', function () {

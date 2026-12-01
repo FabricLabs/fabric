@@ -9,7 +9,7 @@ const Machine = require('../types/machine');
 const Program = require('../types/program');
 const {
   buildContractProposalPayload
-} = require('../functions/contractProposal');
+} = require('../types/contract').proposal;
 const {
   composeGarblerPublish,
   recordProposalDecision,
@@ -18,7 +18,7 @@ const {
   decisionSigningMessage,
   HASHLOCK_LEAF_ID,
   DECISION_SIGNING_VERSION
-} = require('../functions/blindedExecutionCircuit');
+} = require('../types/program').blinded;
 const { toAddress, synthesizeDefaultLadder } = require('../types/policy');
 const SIGNING_TAGS = require('../types/key').TAGS;
 

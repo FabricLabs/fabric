@@ -1752,7 +1752,7 @@ const SCHEMA_P2P_MUSIG_SIGNATURE = Object.freeze([
   { name: 'signature', type: 'bytes' }
 ]);
 /**
- * Passport sign-in (`functions/passport.js`). Times are Unix
+ * Passport sign-in (`types/passport.js`). Times are Unix
  * milliseconds; `request` / `disclose` are comma lists of `wallet`, `cosigner`.
  * A v2 challenge may be unsigned (zero author). A v3 (peer) challenge is
  * signed by `peer`, echoes the signer's `clientNonce`, and may leave `origin`
@@ -3320,7 +3320,7 @@ function wireCatalogFamilyOf (name, code) {
 }
 
 function collectWireCatalog () {
-  require('../functions/documentRegistrySidechain');
+  require('./document').registry;
   const aliasesByCode = Object.create(null);
   const types = new Message().types;
   for (const name of Object.keys(types)) {
@@ -3436,7 +3436,7 @@ const message_uri = (function () {
  * A valid frame proves who wrote it and that the body is intact. It does not
  * say who it is for, when it expires, or whether it was seen before: message
  * types that cross a boundary carry those in their body (see
- * {@link module:@fabric/core/functions/passport}).
+ * {@link module:types/passport}).
  *
  */
 

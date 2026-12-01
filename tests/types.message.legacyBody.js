@@ -6,11 +6,11 @@ const Key = require('../types/key');
 const Message = require('../types/message');
 const Peer = require('../types/peer');
 const { GOSSIP_MAX_HOPS, PEERING_OFFER_MAX_HOPS } = require('../constants');
-const sidechainState = require('../functions/sidechainState');
-const { createMemoryStore, parseContractMessageBody } = require('../functions/contractMessageAccumulate');
-const { enqueueMessageBuffer } = require('../functions/contractMessageQueue');
-const { createCollection, ingest } = require('../functions/fabricMessageCollection');
-const { purchaseContentHashHex } = require('../functions/publishedDocumentEnvelope');
+const sidechainState = require('../types/chain').sidechain;
+const { createMemoryStore, parseContractMessageBody } = require('../types/contract').Journal.accumulate;
+const { enqueueMessageBuffer } = require('../types/contract').Journal.queue;
+const { createCollection, ingest } = require('../types/block').messages;
+const { purchaseContentHashHex } = require('../types/document').publishEnvelope;
 const { offlinePeerSettings } = require('./helpers/peer');
 
 const OWNER = new Key({ private: '1111111111111111111111111111111111111111111111111111111111111111' });
@@ -588,7 +588,7 @@ describe('Message legacy bodies', function () {
     });
 
     it('a field CONTRACT_PROPOSAL still verifies', function () {
-      const { createContractProposalMessage, verifyContractProposalPayload } = require('../functions/contractProposal');
+      const { createContractProposalMessage, verifyContractProposalPayload } = require('../types/contract').proposal;
       const inner = Message.fromVector(['P2P_BASE_MESSAGE', JSON.stringify({ type: 'X' })]).signWithKey(OWNER);
       const msg = createContractProposalMessage(OWNER, { messages: [inner], contractId: 'c1', psbtProposalBase64: 'AQID' });
       const parsed = Message.tryParseLegacyBody(Message.fromBuffer(msg.toBuffer()));
@@ -598,7 +598,7 @@ describe('Message legacy bodies', function () {
     });
 
     it('Peer reads field BitcoinBlock and CONTRACT_PROPOSAL frames', function () {
-      const { createContractProposalMessage } = require('../functions/contractProposal');
+      const { createContractProposalMessage } = require('../types/contract').proposal;
       const inner = Message.fromVector(['P2P_BASE_MESSAGE', JSON.stringify({ type: 'X' })]).signWithKey(OWNER);
       const fieldProposal = createContractProposalMessage(OWNER, { messages: [inner], contractId: 'c9' });
       const proposalBody = Message.tryParseLegacyBody(fieldProposal).value;

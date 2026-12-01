@@ -11,7 +11,7 @@ const {
   bountyForRun,
   answerHashForRun,
   verifyWrongRun
-} = require('../functions/computeJob');
+} = require('../types/program').computeJob;
 const Bond = require('../types/bond');
 const Witness = require('../types/witness');
 
@@ -38,13 +38,16 @@ const program = {
 };
 
 describe('compute jobs', function () {
-  it('refuses a nonempty opcode script and a nested input', function () {
-    assert.throws(() => offer({
-      program: { language: 'fabric-opcodes', source: 'OP_TRUE' },
+  it('bonds a fabric opcode program and refuses a nested input', function () {
+    const opcodeJob = offer({
+      program: { language: 'fabric', source: 'OP_TRUE' },
       priceSats: 1,
       bondSats: 1,
       challengeWindowBlocks: 1
-    }), /opcode table/);
+    });
+    assert.strictEqual(opcodeJob.type, 'ComputeOffer');
+    const ran = rerun({ language: 'fabric', source: 'OP_TRUE' }, { n: 1 });
+    assert.strictEqual(ran.ok, true, ran.error);
     const empty = offer({
       program: { language: 'fabric-opcodes', source: '' },
       priceSats: 1,
@@ -79,14 +82,14 @@ describe('compute jobs', function () {
       challengeWindowBlocks: 10
     }), /trusted/);
     const steps = [];
-    for (let i = 0; i < 257; i++) steps.push({ op: 'Push', value: 1 });
+    for (let i = 0; i < 16385; i++) steps.push({ op: 'Push', value: 1 });
     assert.throws(() => offer({
-      program: { language: 'fabric-execution', source: { version: 1, steps } },
+      program: { language: 'fabric', source: { version: 1, steps } },
       input: null,
       priceSats: 20000,
       bondSats: 20000,
       challengeWindowBlocks: 10
-    }), /256 steps/);
+    }), /16384 steps/);
   });
 
   it('pays the worker for an honest run and slashes a forged commitment', function () {
@@ -133,10 +136,10 @@ describe('compute jobs', function () {
     assert.strictEqual(other.ok, true, other.error);
     assert.notStrictEqual(other.jobCommitmentHex, honest.jobCommitmentHex);
     assert.strictEqual(other.runCommitmentHex, honest.runCommitmentHex);
-    const opcodes = rerun({ language: 'fabric-opcodes', steps: [] }, { n: 1 });
-    const opcodesOther = rerun({ language: 'fabric-opcodes', steps: [] }, { n: 2 });
+    const opcodes = rerun({ language: 'fabric', source: '' }, { n: 1 });
+    const opcodesOther = rerun({ language: 'fabric', source: '' }, { n: 2 });
     assert.strictEqual(opcodes.ok, true, opcodes.error);
-    assert.deepStrictEqual(opcodes.stack[0], { n: 1 });
+    assert.deepStrictEqual(JSON.parse(Buffer.from(opcodes.stack[0]).toString('utf8')), { n: 1 });
     assert.notStrictEqual(opcodes.jobCommitmentHex, opcodesOther.jobCommitmentHex);
 
     const bounty = bountyForRun({

@@ -2,7 +2,7 @@
 
 const { composeUseCases } = require('./packs');
 const { e2eRegtestEnabled } = require('../lib/regtestBeacon');
-const sidechainState = require('../../../functions/sidechainState');
+const sidechainState = require('../../../types/chain').sidechain;
 
 const packs = composeUseCases(['beacon-registry', 'document-market']);
 

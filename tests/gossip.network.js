@@ -30,8 +30,8 @@ const {
   validateGossipFrame,
   gossipRelayPeerSettings,
   lookupGossipType
-} = require('../functions/gossipNetwork');
-const { buildContractProposalPayload } = require('../functions/contractProposal');
+} = require('../types/network');
+const { buildContractProposalPayload } = require('../types/contract').proposal;
 const { offlinePeerSettings, waitUntil, getFreePort } = require('./helpers/peer');
 
 describe('@fabric/core gossip network catalog', function () {

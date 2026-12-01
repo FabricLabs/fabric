@@ -7,24 +7,15 @@
  * caught before a downstream pin bump.
  *
  * Usage: `node scripts/check-downstream-imports.js [dir …] [--json]`
- * Repositories default to the siblings in `DEFAULT_REPOS` (missing ones are
- * skipped), or `FABRIC_DOWNSTREAM` (comma list of paths). Exits 1 when an
- * import does not resolve.
+ * Directories come from the arguments, or from `FABRIC_DOWNSTREAM` (a comma
+ * list of paths) when no arguments are given. Exits 1 when an import does
+ * not resolve.
  */
 
 const fs = require('fs');
 const path = require('path');
 
 const CORE_ROOT = path.resolve(__dirname, '..');
-const DEFAULT_REPOS = Object.freeze([
-  'hub.fabric.pub',
-  'fabric-http',
-  'fabric-browser-extension',
-  'star-citizen-live',
-  'goon.vc',
-  'fabric-discord',
-  'sensemaker'
-]);
 const SOURCE_EXTENSIONS = new Set(['.js', '.cjs', '.mjs', '.jsx', '.ts', '.tsx']);
 // Generated bundles, staged copies, and archives: their imports follow the sources.
 const SKIP_DIRS = new Set([
@@ -125,7 +116,7 @@ function defaultRepos () {
   if (process.env.FABRIC_DOWNSTREAM) {
     return process.env.FABRIC_DOWNSTREAM.split(',').map((s) => s.trim()).filter(Boolean).map((p) => path.resolve(p));
   }
-  return DEFAULT_REPOS.map((name) => path.resolve(CORE_ROOT, '..', name));
+  return [];
 }
 
 function main (argv) {
@@ -152,4 +143,4 @@ if (require.main === module) {
   process.exitCode = main(process.argv.slice(2));
 }
 
-module.exports = { checkDownstream, findImports, resolvesInCore, DEFAULT_REPOS };
+module.exports = { checkDownstream, findImports, resolvesInCore };

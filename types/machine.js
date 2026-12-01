@@ -196,32 +196,287 @@ function assertStepsAllowed (allowList, steps) {
   };
 }
 
+const machineRunner = (function () {
+
+/**
+ * Full {@link Machine}/{@link Program} runner for Hub-style execution programs
+ * (`language: 'fabric-execution'`): structured `{ op, ... }` steps with a real
+ * stack (Push/Pop/Dup/ADD/FabricOpcode/DelegationSignRequest).
+ *
+ *
+ * @see docs/PROGRAM.md
+ */
+
+const { jsonSafe } = require('../functions/fabricCanonicalJson');
+
+const DEFAULT_MAX_STEPS = 16384;
+const DEFAULT_MAX_STACK = 1024;
+const DEFAULT_MAX_DEPTH = 16;
+const DEFAULT_MAX_TRACE = 512;
+
+/** Outer wire names that are transport keepalives — not allowed in FabricOpcode steps. */
+const NON_EXECUTION_FABRIC_TYPES = new Set(['Ping', 'Pong']);
+
+/**
+ * Optional Hub registry resolver. Core stays free of Hub deps; Hub injects
+ * `options.resolveFabricEntry` or we no-op metadata frames.
+ * @type {null|function}
+ */
+let _resolveFabricEntry = null;
+
+/**
+ * @param {function} fn `(step) => { name, opcodeDec, stability?, encoding?, notes? }`
+ */
+function setFabricEntryResolver (fn) {
+  _resolveFabricEntry = typeof fn === 'function' ? fn : null;
+}
+
+function normalizeOpName (op) {
+  const raw = String(op || '').trim();
+  if (!raw) return '';
+  const lower = raw.toLowerCase();
+  const map = {
+    push: 'Push',
+    pop: 'Pop',
+    dup: 'Dup',
+    add: 'ADD',
+    fabricopcode: 'FabricOpcode',
+    delegationsignrequest: 'DelegationSignRequest'
+  };
+  return map[lower] || raw;
+}
+
+function defaultResolveFabricEntry (step) {
+  if (_resolveFabricEntry) return _resolveFabricEntry(step);
+  const hasName = step.fabricType != null && String(step.fabricType).trim() !== '';
+  const name = hasName ? String(step.fabricType).trim() : 'Unknown';
+  if (NON_EXECUTION_FABRIC_TYPES.has(name)) {
+    throw new Error(`${name} is a transport keepalive, not an Execution program opcode`);
+  }
+  const opcodeDec = step.fabricOpcode != null ? Number(step.fabricOpcode) : null;
+  return {
+    name,
+    opcodeDec: Number.isFinite(opcodeDec) ? opcodeDec : null,
+    stability: null,
+    encoding: null,
+    notes: null
+  };
+}
+
+/**
+ * Content-address a Hub execution program via {@link Program}.
+ * @param {object} program `{ version?, steps: [...] }`
+ * @returns {{ program: object, programHash: string }}
+ */
+function executionProgramFromHub (program) {
+  const Program = require('./program');
+  const safe = jsonSafe(program && typeof program === 'object' ? program : {});
+  const prog = Program.from({
+    language: 'fabric-execution',
+    source: safe
+  });
+  const compiled = prog.compile();
+  if (!compiled.ok) {
+    throw new Error(compiled.error || 'fabric-execution compile failed');
+  }
+  return { program: prog, programHash: prog.programHash };
+}
+
+/**
+ * Run structured execution steps on a {@link Machine} stack.
+ *
+ * Allow-list precedence when `options.machine` is injected:
+ * 1. non-empty `options.allowedOpcodes` / genesis opcodes (applied via
+ *    `setAllowedOpcodes`)
+ * 2. otherwise the Machine's existing `allowedOpcodes`
+ *
+ * @param {object} program Hub `{ steps: [...] }`
+ * @param {object} [options]
+ * @param {string[]} [options.allowedOpcodes]
+ * @param {object} [options.genesis]
+ * @param {Machine} [options.machine]
+ * @returns {Object}
+ */
+function isolateForced (options) {
+  if (options && options.inProcess === true) return true;
+  return typeof process !== 'undefined' && process != null && process.env &&
+    process.env.FABRIC_PROGRAM_ISOLATE === '1';
+}
+
+function clampLimit (value, fallback, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  // A positive fraction floors to 0. The isolate treats that as one step.
+  const whole = Math.max(1, Math.floor(n));
+  if (whole > max) return max;
+  return whole;
+}
+
+function runExecutionProgram (program, options = {}) {
+  if (isolateForced(options)) {
+    return runExecutionProgramInProcess(program, options);
+  }
+  const wrapped = Object.assign({}, options);
+  if (typeof wrapped.resolveFabricEntry !== 'function') {
+    wrapped.resolveFabricEntry = defaultResolveFabricEntry;
+  }
+  const Machine = require('./machine');
+  if (!Machine.nodeIsolate()) return Machine.runIsolatedAsync(program, wrapped);
+  return Machine.runIsolated(program, wrapped);
+}
+
+function runExecutionProgramInProcess (program, options = {}) {
+  const steps = program && program.steps;
+  if (!Array.isArray(steps)) {
+    return { ok: false, error: 'program.steps must be an array', programHash: null, runCommitmentHex: null };
+  }
+
+  const maxSteps = clampLimit(options.maxSteps, DEFAULT_MAX_STEPS, 16384);
+  const maxStack = clampLimit(options.maxStack, DEFAULT_MAX_STACK, 1024);
+  const maxDepth = clampLimit(options.maxDepth, DEFAULT_MAX_DEPTH, 64);
+  const maxTrace = clampLimit(options.maxTrace, DEFAULT_MAX_TRACE, 8192);
+  const resolveFabricEntry = typeof options.resolveFabricEntry === 'function'
+    ? options.resolveFabricEntry
+    : defaultResolveFabricEntry;
+
+  if (steps.length > maxSteps) {
+    return {
+      ok: false,
+      error: `program exceeds maxSteps (${maxSteps})`,
+      programHash: null,
+      runCommitmentHex: null
+    };
+  }
+
+  let prog = null;
+  let programHash = null;
+  try {
+    const built = executionProgramFromHub(program);
+    prog = built.program;
+    programHash = built.programHash;
+  } catch (e) {
+    return {
+      ok: false,
+      error: e && e.message ? e.message : String(e),
+      programHash: null,
+      runCommitmentHex: null
+    };
+  }
+
+  const Machine = require('./machine');
+  let allowList = Machine.normalizeOpcodeAllowList(options.allowedOpcodes || []);
+  if (!allowList.length && options.genesis) {
+    allowList = Machine.opcodesFromGenesis(options.genesis);
+  }
+  const machine = options.machine instanceof Machine
+    ? options.machine
+    : new Machine({
+      deterministic: true,
+      allowedOpcodes: allowList.length ? allowList : null
+    });
+  if (options.machine instanceof Machine) {
+    if (allowList.length) {
+      // Prefer explicit opts / genesis list over any preloaded Machine allow-list.
+      machine.setAllowedOpcodes(allowList);
+    } else {
+      allowList = machine.allowedOpcodes || [];
+    }
+  }
+
+  // Structured execution owns the stack. The thread interpreter is the same
+  // loop a Worker runs, so an in-process call cannot drift from the isolate.
+  machine.stack = [];
+  machine._program = prog;
+  const threadOptions = {
+    maxSteps,
+    maxStack,
+    maxDepth,
+    maxTrace,
+    allowedOpcodes: allowList,
+    useResolvedEntries: options.useResolvedEntries === true
+  };
+  if (Object.prototype.hasOwnProperty.call(options, 'seedValue')) {
+    threadOptions.seedValue = options.seedValue;
+  }
+  const result = require('./machine').runPayload({
+    kind: 'fabric-execution',
+    steps,
+    options: threadOptions
+  }, { resolveFabricEntry });
+  const trace = Array.isArray(result.trace) ? result.trace : [];
+  const stack = Array.isArray(result.stack) ? result.stack.slice() : [];
+  machine.stack = stack;
+  if (result.ok === true) {
+    ++machine.clock;
+    const tip = result.tip != null ? result.tip : (stack.length ? stack[stack.length - 1] : null);
+    machine._state.content = tip != null ? tip : machine._state.content;
+    if (typeof machine.commit === 'function') machine.commit();
+    return {
+      ok: true,
+      stepsExecuted: result.stepsExecuted,
+      stack,
+      tip,
+      trace,
+      programHash,
+      runCommitmentHex: prog.runCommitmentHex({ tip, stack: trace }),
+      program: prog,
+      machine
+    };
+  }
+  return {
+    ok: false,
+    error: result.error,
+    trace,
+    stack,
+    tip: null,
+    programHash,
+    runCommitmentHex: null,
+    program: prog,
+    machine
+  };
+}
+
+return {
+  DEFAULT_MAX_STEPS,
+  DEFAULT_MAX_STACK,
+  DEFAULT_MAX_DEPTH,
+  DEFAULT_MAX_TRACE,
+  NON_EXECUTION_FABRIC_TYPES,
+  setFabricEntryResolver,
+  executionProgramFromHub,
+  runExecutionProgram,
+  runExecutionProgramInProcess,
+  normalizeOpName
+};
+
+})();
+const machineRunnerModule = machineRunner;
 const {
   DEFAULT_MAX_STEPS,
   DEFAULT_MAX_STACK
-} = require('../functions/executionProgramRunner');
+} = machineRunnerModule;
 
 /**
- * Step cap for one `compute`. Settings may lower or raise it up to 4096.
+ * Step cap for one `compute`. Settings may lower or raise it up to 16384.
  * @param {Object} settings
  * @returns {number}
  * @private
  */
 function stepCap (settings) {
   const n = Number(settings && settings.maxSteps);
-  if (Number.isFinite(n) && n > 0) return Math.min(Math.floor(n), 4096);
+  if (Number.isFinite(n) && n > 0) return Math.min(Math.floor(n), 16384);
   return DEFAULT_MAX_STEPS;
 }
 
 /**
- * Stack cap for one `compute`. Settings may lower or raise it up to 256.
+ * Stack cap for one `compute`. Settings may lower or raise it up to 1024.
  * @param {Object} settings
  * @returns {number}
  * @private
  */
 function stackCap (settings) {
   const n = Number(settings && settings.maxStack);
-  if (Number.isFinite(n) && n > 0) return Math.min(Math.floor(n), 256);
+  if (Number.isFinite(n) && n > 0) return Math.min(Math.floor(n), 1024);
   return DEFAULT_MAX_STACK;
 }
 
@@ -533,7 +788,7 @@ class Machine extends Actor {
    * @returns {{ok: boolean, error: (string|undefined), manifest: (Object|undefined)}}
    */
   parseManifest (raw, program = null) {
-    const { parseProgramManifestV1 } = require('../functions/fabricProgramManifest');
+    const { parseProgramManifestV1 } = require('./program');
     const parsed = parseProgramManifestV1(raw);
     if (!parsed.ok) return parsed;
     if (program) {
@@ -616,7 +871,7 @@ class Machine extends Actor {
     try {
       const Program = require('./program');
       const prog = program instanceof Program ? program : Program.from(program || {});
-      if (opts.isolate === true && prog.language === 'fabric-opcodes') {
+      if (opts.isolate === true && prog.language === 'fabric' && prog.fabricForm !== 'execution') {
         const compiled = prog.compile();
         if (!compiled.ok) {
           return {
@@ -638,10 +893,10 @@ class Machine extends Actor {
           workerUrl: opts.workerUrl
         });
       }
-      if (prog.language === 'fabric-execution') {
+      if (prog.language === 'fabric' && prog.fabricForm === 'execution') {
         const {
           runExecutionProgram
-        } = require('../functions/executionProgramRunner');
+        } = machineRunner;
         if (opts.genesis) this.applyGenesisOpcodes(opts.genesis);
         const src = prog.settings.source && typeof prog.settings.source === 'object'
           ? prog.settings.source
@@ -718,6 +973,11 @@ class Machine extends Actor {
   }
 
   commit () {
+    if (this._lastRun && !this.transaction) {
+      const Transaction = require('./transaction');
+      const key = this.settings && this.settings.key ? this.key : null;
+      this.transaction = Transaction.fromRun(this._lastRun, key);
+    }
     if (!this.history) this.history = [];
     if (!this.observer) return false;
 
@@ -808,8 +1068,8 @@ class Machine extends Actor {
   static isolateThreadSource () {
     return [
       "'use strict';",
-      'var ISOLATE_MAX_STEPS = 256;',
-      'var ISOLATE_MAX_STACK = 64;',
+      'var ISOLATE_MAX_STEPS = 16384;',
+      'var ISOLATE_MAX_STACK = 1024;',
       'var DEFAULT_MAX_DEPTH = 16;',
       'var DEFAULT_MAX_TRACE = 512;',
       'var OP_NAMES = { push: "Push", pop: "Pop", dup: "Dup", add: "ADD", fabricopcode: "FabricOpcode", delegationsignrequest: "DelegationSignRequest" };',
@@ -987,12 +1247,12 @@ class Machine extends Actor {
    * @private
    */
   static _prepareExecutionIsolate (program, options = {}) {
-    const { executionProgramFromHub, normalizeOpName } = require('../functions/executionProgramRunner');
+    const { executionProgramFromHub, normalizeOpName } = machineRunner;
     const steps = program && program.steps;
     if (!Array.isArray(steps)) {
       return { failure: Machine._isolateFailure('program.steps must be an array', null, null), built: null, payload: null };
     }
-    const stepCapForIsolate = isolateClampInt(options.maxSteps, 256, 4096);
+    const stepCapForIsolate = isolateClampInt(options.maxSteps, 16384, 16384);
     if (steps.length > stepCapForIsolate) {
       return {
         failure: Machine._isolateFailure(`program exceeds maxSteps (${stepCapForIsolate})`, null, null),
@@ -1290,8 +1550,8 @@ module.exports = Machine;
 // Opcode interpreter for Machine.runPayload. The worker script is these
 // functions' source. It is not a hardened virtual machine, and it does not
 // evaluate caller JavaScript. attachPort runs only inside that script.
-var ISOLATE_MAX_STEPS = 256;
-var ISOLATE_MAX_STACK = 64;
+var ISOLATE_MAX_STEPS = 16384;
+var ISOLATE_MAX_STACK = 1024;
 var DEFAULT_MAX_DEPTH = 16;
 var DEFAULT_MAX_TRACE = 512;
 var OP_NAMES = {
@@ -1373,8 +1633,8 @@ function isolateFail (error, trace, stack) {
 
 function isolateRunExecutionSteps (steps, options, host) {
   var opts = options && typeof options === 'object' ? options : {};
-  var maxSteps = isolateClampInt(opts.maxSteps, ISOLATE_MAX_STEPS, 4096);
-  var maxStack = isolateClampInt(opts.maxStack, ISOLATE_MAX_STACK, 256);
+  var maxSteps = isolateClampInt(opts.maxSteps, ISOLATE_MAX_STEPS, 16384);
+  var maxStack = isolateClampInt(opts.maxStack, ISOLATE_MAX_STACK, 1024);
   var maxDepth = isolateClampInt(opts.maxDepth, DEFAULT_MAX_DEPTH, 64);
   var maxTrace = isolateClampInt(opts.maxTrace, DEFAULT_MAX_TRACE, 8192);
   var allowList = Array.isArray(opts.allowedOpcodes) ? opts.allowedOpcodes : [];
@@ -1492,8 +1752,8 @@ function isolateRunExecutionSteps (steps, options, host) {
 function isolateRunOpcodeSteps (payload) {
   var opts = payload && typeof payload === 'object' ? payload : {};
   var steps = Array.isArray(opts.steps) ? opts.steps : [];
-  var maxSteps = isolateClampInt(opts.maxSteps, ISOLATE_MAX_STEPS, 4096);
-  var maxStack = isolateClampInt(opts.maxStack, ISOLATE_MAX_STACK, 256);
+  var maxSteps = isolateClampInt(opts.maxSteps, ISOLATE_MAX_STEPS, 16384);
+  var maxStack = isolateClampInt(opts.maxStack, ISOLATE_MAX_STACK, 1024);
   var allowList = Array.isArray(opts.allowedOpcodes) ? opts.allowedOpcodes : [];
   var stack = [];
   if (Object.prototype.hasOwnProperty.call(opts, 'seedValue')) stack.push(opts.seedValue);
@@ -1586,3 +1846,760 @@ Machine.runPayload = isolateRunPayload;
 Machine._isolateOnMessage = isolateOnMessage;
 Machine._isolateReplyTo = isolateReplyTo;
 Machine._isolateAttachPort = isolateAttachPort;
+
+Machine.runner = machineRunner;
+
+const machineOpcodes = (function () {
+
+/**
+ * Stack opcodes for `fabric run`. Bitcoin script plus the Fabric extensions
+ * the `.script` grammar names (`OP_PUSH`, `OP_IF` with an immediate).
+ *
+ * {@link Machine#compute} calls every step and pushes the return value, so it
+ * cannot skip an `OP_ELSE` branch. `executeScript` is the interpreter. The
+ * same names are still `Machine#define`d so a run carries the stdlib on its
+ * opcode table.
+ *
+ *
+ * @see docs/PROGRAM.md
+ */
+
+const bitcoin = require('bitcoinjs-lib');
+
+const Key = require('./key');
+
+const MAX_STEPS = 16384;
+const MAX_STACK = 1024;
+const MAX_VERIFY_DEPTH = 4;
+const SCHNORR_TAG = 'Fabric/Message';
+
+const NO_PUSH = Symbol('no-push');
+
+const OPCODE_NAMES = Object.freeze([
+  'OP_PUSH',
+  'OP_IF',
+  'OP_NOTIF',
+  'OP_ELSE',
+  'OP_ENDIF',
+  'OP_TRUE',
+  'OP_FALSE',
+  'OP_DUP',
+  'OP_DROP',
+  'OP_EQUAL',
+  'OP_EQUALVERIFY',
+  'OP_SHA256',
+  'OP_HASH160',
+  'OP_VERIFY',
+  'OP_CHECKSIG',
+  'OP_VERIFY_MESSAGE'
+]);
+
+const OPCODE_SET = new Set(OPCODE_NAMES);
+
+const TRUE_BYTES = Buffer.from([0x01]);
+const FALSE_BYTES = Buffer.alloc(0);
+
+/**
+ * Bitcoin CastToBool. Empty and negative zero (trailing 0x80, rest zero) are false.
+ * @param {Buffer} value
+ * @returns {boolean}
+ */
+function castToBool (value) {
+  const buf = Buffer.isBuffer(value) ? value : Buffer.from(value || []);
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] !== 0) {
+      if (i === buf.length - 1 && buf[i] === 0x80) return false;
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Minimal Bitcoin script number.
+ * @param {number} n
+ * @returns {Buffer}
+ */
+function scriptNumber (n) {
+  return Buffer.from(bitcoin.script.number.encode(n));
+}
+
+/**
+ * Bitcoin ASM: an even-length hex token of two or more digits is raw bytes
+ * (`80` is negative zero, `616263` is "abc"). A single digit, zero, or a
+ * signed decimal is a script number (`1`, `0`, `-1`). Anything else is UTF-8.
+ * @param {string} arg
+ * @returns {Buffer}
+ */
+function immediateBytes (arg) {
+  const text = String(arg);
+  if (/^[0-9a-fA-F]+$/.test(text) && text.length >= 2 && text.length % 2 === 0) {
+    return Buffer.from(text, 'hex');
+  }
+  if (/^-?(0|[1-9]\d*)$/.test(text)) return scriptNumber(Number(text));
+  return Buffer.from(text, 'utf8');
+}
+
+/**
+ * @param {Buffer} left
+ * @param {Buffer} right
+ * @returns {boolean}
+ */
+function bytesEqual (left, right) {
+  const a = Buffer.isBuffer(left) ? left : immediateBytes(String(left));
+  const b = Buffer.isBuffer(right) ? right : immediateBytes(String(right));
+  return a.length === b.length && a.equals(b);
+}
+
+/**
+ * @param {Array<*>} stack
+ * @returns {*}
+ */
+function pop (stack) {
+  if (!stack.length) throw new Error('stack empty');
+  return stack.pop();
+}
+
+/**
+ * Lift a compressed or x-only pubkey with {@link Key}. Returns the Key, or null.
+ * @param {string} hex
+ * @returns {Key|null}
+ */
+function keyForPubkey (hex) {
+  const raw = String(hex || '').trim().toLowerCase().replace(/^0x/, '');
+  const candidates = [];
+  if (/^0[23][0-9a-f]{64}$/.test(raw)) candidates.push(raw);
+  else if (/^[0-9a-f]{64}$/.test(raw)) candidates.push('02' + raw, '03' + raw);
+  else return null;
+  for (let i = 0; i < candidates.length; i++) {
+    try {
+      const key = new Key({ public: candidates[i] });
+      if (key && key.public) return key;
+    } catch (_) { /* try the other parity */ }
+  }
+  return null;
+}
+
+/**
+ * @param {Array<string>} args
+ * @returns {{ sig: (string|null), pub: (string|null), message: string }}
+ */
+function partitionChecksigArgs (args) {
+  let sig = null;
+  let pub = null;
+  const rest = [];
+  for (let i = 0; i < args.length; i++) {
+    const hex = String(args[i]).trim().toLowerCase().replace(/^0x/, '');
+    if (!sig && /^[0-9a-f]{128}$/.test(hex)) sig = hex;
+    else if (!pub && (/^[0-9a-f]{64}$/.test(hex) || /^0[23][0-9a-f]{64}$/.test(hex))) pub = hex;
+    else rest.push(String(args[i]));
+  }
+  return { sig, pub, message: rest.join(' ') };
+}
+
+/**
+ * Fabric message check: `OP_VERIFY_MESSAGE <pubkey>` does not pop the stack.
+ * Schnorr is under the tag <code>Fabric/Message</code>. This is not Bitcoin
+ * <code>OP_CHECKSIG</code>.
+ * @param {Array<string>} args
+ * @param {object} input
+ * @returns {{ ok: boolean, op: string, pubkeyOk: boolean, signature: string }}
+ */
+function checksig (args, input) {
+  const extra = input && Array.isArray(input.args) ? input.args : [];
+  const parts = partitionChecksigArgs((args || []).concat(extra));
+  const message = parts.message || (input && input.messageText ? String(input.messageText) : '');
+  if (!parts.pub) {
+    return { op: 'OP_VERIFY_MESSAGE', ok: false, pubkeyOk: false, signature: parts.sig ? 'invalid' : 'absent' };
+  }
+  const key = keyForPubkey(parts.pub);
+  if (!key) {
+    return { op: 'OP_VERIFY_MESSAGE', ok: false, pubkeyOk: false, signature: parts.sig ? 'invalid' : 'absent' };
+  }
+  if (!parts.sig) {
+    return { op: 'OP_VERIFY_MESSAGE', ok: false, pubkeyOk: true, signature: 'absent' };
+  }
+  let verified = false;
+  try {
+    verified = key.verifySchnorr(Buffer.from(message, 'utf8'), Buffer.from(parts.sig, 'hex'), SCHNORR_TAG);
+  } catch (_) {
+    verified = false;
+  }
+  return {
+    op: 'OP_VERIFY_MESSAGE',
+    ok: verified === true,
+    pubkeyOk: true,
+    signature: verified === true ? 'ok' : 'invalid'
+  };
+}
+
+/**
+ * @param {{ op: string, args: Array<string> }} step
+ * @param {Array<*>} stack
+ * @param {object} input
+ * @returns {*}
+ */
+function applyOp (step, stack, input) {
+  const op = step.op;
+  const args = step.args || [];
+  switch (op) {
+    case 'OP_PUSH': {
+      if (!args.length) throw new Error('OP_PUSH requires a value');
+      return immediateBytes(args[0]);
+    }
+    case 'OP_TRUE':
+      return TRUE_BYTES;
+    case 'OP_FALSE':
+      return FALSE_BYTES;
+    case 'OP_DUP': {
+      if (!stack.length) throw new Error('stack empty');
+      return Buffer.from(stack[stack.length - 1]);
+    }
+    case 'OP_DROP':
+      pop(stack);
+      return NO_PUSH;
+    case 'OP_EQUAL':
+      return bytesEqual(pop(stack), pop(stack)) ? TRUE_BYTES : FALSE_BYTES;
+    case 'OP_EQUALVERIFY': {
+      if (!bytesEqual(pop(stack), pop(stack))) throw new Error('OP_EQUALVERIFY failed');
+      return NO_PUSH;
+    }
+    case 'OP_SHA256':
+      return Buffer.from(bitcoin.crypto.sha256(pop(stack)));
+    case 'OP_HASH160':
+      return Buffer.from(bitcoin.crypto.hash160(pop(stack)));
+    case 'OP_VERIFY':
+      if (!castToBool(pop(stack))) throw new Error('OP_VERIFY failed');
+      return NO_PUSH;
+    case 'OP_CHECKSIG':
+      throw new Error('OP_CHECKSIG is a Bitcoin opcode');
+    case 'OP_IF':
+    case 'OP_NOTIF':
+    case 'OP_ELSE':
+    case 'OP_ENDIF':
+      throw new Error(op + ' is a control opcode');
+    case 'OP_VERIFY_MESSAGE':
+      return verifyMessage(input || {});
+    default:
+      throw new Error('opcode not defined: ' + op);
+  }
+}
+
+/**
+ * Run a FabricScript body carried on a message. Body-hash first.
+ * @param {object} input
+ * @returns {object}
+ */
+function verifyMessage (input) {
+  const depth = input && input.verifyDepth ? input.verifyDepth : 0;
+  if (depth >= MAX_VERIFY_DEPTH) throw new Error('OP_VERIFY_MESSAGE nested too deep');
+  const message = input && input.message;
+  if (!message) {
+    return { op: 'OP_VERIFY_MESSAGE', ok: false, pubkeyOk: false, signature: 'absent' };
+  }
+  const { verifyBodyHash } = require('./block').messages;
+  if (!verifyBodyHash(message)) throw new Error('body-hash-mismatch');
+  let body = null;
+  try {
+    body = JSON.parse(message.data || '');
+  } catch (_) {
+    body = null;
+  }
+  if (!body || body.type !== 'FabricScript' || !body.object) {
+    return { op: 'OP_VERIFY_MESSAGE', ok: false, pubkeyOk: false, signature: 'absent' };
+  }
+  const steps = Array.isArray(body.object.steps) ? body.object.steps : [];
+  const inner = executeScript(steps, {
+    verifyDepth: depth + 1,
+    messageText: body.object.script || ''
+  });
+  if (!inner.ok) throw new Error(inner.error || 'script failed');
+  if (inner.report && inner.report.op) return inner.report;
+  const tip = inner.tip;
+  if (tip && typeof tip === 'object' && tip.op) return tip;
+  return {
+    op: 'OP_VERIFY_MESSAGE',
+    ok: true,
+    pubkeyOk: false,
+    signature: 'absent',
+    tip
+  };
+}
+
+/**
+ * Whether every conditional frame is executing.
+ * @param {Array<boolean>} frames
+ * @returns {boolean}
+ */
+function executing (frames) {
+  for (let i = 0; i < frames.length; i++) {
+    if (!frames[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * @param {string} hex
+ * @returns {Buffer}
+ */
+function stackItem (hex) {
+  const text = String(hex == null ? '' : hex);
+  if (text.length % 2 !== 0 || /[^0-9a-fA-F]/.test(text)) return Buffer.from(text, 'utf8');
+  return Buffer.from(text, 'hex');
+}
+
+/**
+ * Bitcoin VM first. At most one Fabric opcode may follow, and it is not a script byte.
+ * <code>ok</code> means the script did not abort. <code>accepts</code> is Bitcoin's success rule.
+ * @param {Array<{ op: string, args: Array<string> }>} steps
+ * @param {object} [input]
+ * @param {object} [limits]
+ * @returns {object}
+ */
+function executeScript (steps, input, limits) {
+  void limits;
+  const bag = input && typeof input === 'object' ? input : {};
+  const list = Array.isArray(steps) ? steps : [];
+  let split;
+  let compiledHex = '';
+  try {
+    const api = require('./program').scriptBitcoin;
+    split = api.splitFabricTail(list);
+    if (!split.ok) {
+      return { ok: false, accepts: false, stack: [], tip: null, trace: [], error: split.error };
+    }
+    if (split.bitcoin.length) compiledHex = api.compileSteps(split.bitcoin).hex;
+  } catch (err) {
+    return {
+      ok: false,
+      accepts: false,
+      stack: [],
+      tip: null,
+      trace: [],
+      error: err && err.message ? err.message : String(err)
+    };
+  }
+  let vm;
+  if (!split.bitcoin.length) {
+    const initial = bag.state && Array.isArray(bag.state.stack) ? bag.state.stack : [];
+    const initialAlt = bag.state && Array.isArray(bag.state.altstack) ? bag.state.altstack : [];
+    vm = {
+      completed: true,
+      accepts: initial.length > 0,
+      stack: initial,
+      altstack: initialAlt,
+      trace: [],
+      error: null,
+      scriptHex: ''
+    };
+  } else {
+    const Script = require('./script');
+    vm = Script.execute(compiledHex, {
+      kind: bag.kind === 'tapscript' ? 'tapscript' : 'script',
+      context: bag.context,
+      witness: bag.witness,
+      state: bag.state,
+      steps: bag.steps
+    });
+  }
+  const stack = (vm.stack || []).map(stackItem);
+  const altstack = (vm.altstack || []).map(stackItem);
+  if (split.bitcoin.length && vm.completed !== true) {
+    return {
+      ok: false,
+      accepts: false,
+      stack: stack,
+      altstack: altstack,
+      tip: null,
+      trace: vm.trace || [],
+      scriptHex: vm.scriptHex || compiledHex,
+      error: vm.error || 'script rejected',
+      report: null
+    };
+  }
+  if (!split.tail) {
+    return {
+      ok: vm.completed === true,
+      accepts: vm.accepts === true,
+      stack: stack,
+      altstack: altstack,
+      tip: stack.length ? stack[stack.length - 1] : null,
+      trace: vm.trace || [],
+      scriptHex: vm.scriptHex || compiledHex,
+      error: vm.completed === true ? null : (vm.error || 'script rejected'),
+      report: null
+    };
+  }
+  try {
+    if (split.tail.op === 'OP_CONTRACT') {
+      const called = callContract(split.tail, vm, bag.contract);
+      if (!called.ok) {
+        return {
+          ok: false,
+          accepts: false,
+          stack: stack,
+          altstack: altstack,
+          tip: null,
+          trace: vm.trace || [],
+          error: called.error,
+          report: null
+        };
+      }
+      bag.report = { op: 'OP_CONTRACT', method: called.method, ok: true };
+      return {
+        ok: true,
+        accepts: true,
+        stack: stack,
+        altstack: altstack,
+        tip: called.value,
+        trace: vm.trace || [],
+        scriptHex: vm.scriptHex || compiledHex,
+        error: null,
+        report: bag.report,
+        contractCall: called
+      };
+    }
+    const report = split.tail.args && split.tail.args.length
+      ? checksig(split.tail.args, bag)
+      : verifyMessage(bag);
+    if (report && report.op) bag.report = report;
+    const flag = report && report.ok === true ? TRUE_BYTES : FALSE_BYTES;
+    return {
+      ok: true,
+      accepts: vm.accepts === true,
+      stack: stack,
+      altstack: altstack,
+      tip: stack.length ? stack[stack.length - 1] : flag,
+      trace: vm.trace || [],
+      scriptHex: vm.scriptHex || compiledHex,
+      error: null,
+      report: bag.report || null
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      accepts: false,
+      stack: stack,
+      altstack: altstack,
+      tip: null,
+      trace: vm.trace || [],
+      error: err && err.message ? err.message : String(err),
+      report: null
+    };
+  }
+}
+
+/**
+ * @param {{ op: string, args: Array<string> }} step
+ * @param {object} vm
+ * @param {object} contract
+ * @returns {{ ok: boolean, method: string, value: *, error: (string|null) }}
+ */
+function callContract (step, vm, contract) {
+  const allowed = ['programKind', 'programSource', 'programWitness', 'programContext', 'interpret', 'step'];
+  const method = step.args && step.args.length ? String(step.args[0]) : 'interpret';
+  if (allowed.indexOf(method) < 0) {
+    return { ok: false, method: method, value: null, error: 'not a contract method: ' + method };
+  }
+  if (!contract || typeof contract[method] !== 'function') {
+    return { ok: false, method: method, value: null, error: 'OP_CONTRACT requires a contract' };
+  }
+  if (contract._inOpcode) {
+    return { ok: false, method: method, value: null, error: 'OP_CONTRACT re-entered' };
+  }
+  contract._inOpcode = true;
+  let value;
+  try {
+    const flow = {
+      stack: vm.stack || [],
+      altstack: vm.altstack || [],
+      accepts: vm.accepts === true,
+      fromOpcode: true
+    };
+    value = method === 'interpret' || method === 'step'
+      ? contract[method](flow)
+      : contract[method]();
+  } finally {
+    contract._inOpcode = false;
+  }
+  return { ok: true, method: method, value: value, error: null };
+}
+
+/**
+ * Register the stdlib on a Machine. Execution of `.script` control flow uses
+ * {@link executeScript}; these definitions keep the names on the opcode table.
+ * @param {Machine} machine
+ * @returns {Machine}
+ */
+function defineStackOpcodes (machine) {
+  machine.setAllowedOpcodes(OPCODE_NAMES);
+  for (let i = 0; i < OPCODE_NAMES.length; i++) {
+    const name = OPCODE_NAMES[i];
+    machine.define(name, function stackOpcode (opcodeInput) {
+      const scratch = [];
+      const value = applyOp({ op: name, args: [] }, scratch, opcodeInput || {});
+      return value === NO_PUSH ? null : value;
+    });
+  }
+  return machine;
+}
+
+return {
+  OPCODE_NAMES,
+  MAX_STEPS,
+  MAX_STACK,
+  executeScript,
+  defineStackOpcodes,
+  keyForPubkey,
+  checksig,
+  castToBool,
+  immediateBytes,
+  scriptNumber
+};
+
+})();
+Machine.opcodes = machineOpcodes;
+
+/**
+ * Key for a run commitment. A Machine's generated key is not used unless the
+ * caller configured one. No key leaves the transaction unsigned.
+ * @param {Object} [opts]
+ * @returns {Key|Object|null}
+ */
+function commitmentKey (opts) {
+  if (!opts) return null;
+  if (opts.key) return opts.key;
+  const machine = opts.machine;
+  if (machine && machine.settings && machine.settings.key && machine.key && machine.key.private) {
+    return machine.key;
+  }
+  const contract = opts.contract;
+  if (contract && contract.settings && contract.settings.identity) return contract.settings.identity;
+  return null;
+}
+
+/**
+ * @param {Object} [opts]
+ * @param {Object} result
+ * @param {Transaction} transaction
+ */
+function rememberRun (opts, result, transaction) {
+  if (!opts) return;
+  if (opts.machine) {
+    opts.machine._lastRun = result;
+    opts.machine.transaction = transaction;
+  }
+  if (opts.contract) {
+    opts.contract._lastRun = result;
+    opts.contract.transaction = transaction;
+  }
+}
+
+/**
+ * The run commitment is the Bitcoin txid from {@link Transaction.fromRun}.
+ * @param {Object} result
+ * @param {Object} [opts]
+ * @returns {Object}
+ */
+function withCommitment (result, opts) {
+  const Transaction = require('./transaction');
+  const transaction = Transaction.fromRun(result, commitmentKey(opts));
+  const committed = Object.assign({}, result, {
+    transaction: transaction,
+    signature: transaction.signature,
+    runCommitmentHex: transaction.txid
+  });
+  rememberRun(opts, committed, transaction);
+  return committed;
+}
+
+/**
+ * @param {Object} plain
+ * @param {string} language
+ * @param {*} source
+ * @returns {string|null}
+ */
+function programHashOf (plain, language, source) {
+  try {
+    const Program = require('./program');
+    const prog = Program.from({ language: language, source: source });
+    if (prog.compile().ok) return prog.programHash;
+  } catch (_) { /* the run still commits */ }
+  return plain && plain.programHash ? plain.programHash : null;
+}
+
+/**
+ * Bitcoin Script, Tapscript, fabric-opcodes, and Simplicity. Synchronous.
+ * Returns null for fabric-execution, which {@link Machine.run} awaits.
+ * @param {Object} program
+ * @param {Object} [options]
+ * @returns {Object|null}
+ */
+function runSync (program, options) {
+  const opts = options || {};
+  const Program = require('./program');
+  const plain = program instanceof Program ? program : Program.from(program || {});
+  const language = plain.language;
+  if (language === 'fabric' && plain.fabricForm === 'execution') return null;
+  if (language === 'simplicity') {
+    const Simplicity = require('./simplicity');
+    const source = plain.source && plain.source.op ? plain.source : plain.settings.source;
+    const checked = Simplicity.check(source);
+    if (!checked.ok) {
+      return withCommitment({
+        ok: false,
+        error: checked.error,
+        completed: false,
+        accepts: false,
+        stack: [],
+        programHash: programHashOf(plain, 'simplicity', source)
+      }, opts);
+    }
+    const executed = Simplicity.run(source, opts.input);
+    return withCommitment({
+      ok: executed.ok === true,
+      completed: executed.ok === true,
+      accepts: executed.ok === true,
+      clean: executed.ok === true,
+      stack: [],
+      tip: executed.value,
+      value: executed.value,
+      cells: executed.cells || null,
+      scriptHex: null,
+      programHash: programHashOf(plain, 'simplicity', source),
+      error: executed.ok ? null : executed.error
+    }, opts);
+  }
+  if (language === 'script' || language === 'tapscript') {
+    const Script = require('./script');
+    const kind = language === 'tapscript' ? 'tapscript' : 'script';
+    const source = plain.bytecode && (Buffer.isBuffer(plain.bytecode) || typeof plain.bytecode === 'string')
+      ? plain.bytecode
+      : (plain.source != null ? plain.source : plain.settings.source);
+    const scriptOpts = Object.assign({}, opts, { kind: kind });
+    delete scriptOpts.maxSteps;
+    delete scriptOpts.maxStack;
+    const executed = opts.steps === 1
+      ? Script.debug(source, scriptOpts)
+      : Script.execute(source, scriptOpts);
+    return withCommitment(Object.assign({}, executed, {
+      tip: executed.stack && executed.stack.length ? executed.stack[executed.stack.length - 1] : null,
+      programHash: programHashOf(plain, kind, source)
+    }), opts);
+  }
+  if (language === 'fabric') {
+    const { executeScript } = Machine.opcodes;
+    const parseScript = require('./program').run.parseScript;
+    const text = typeof plain.source === 'string'
+      ? plain.source
+      : (Array.isArray(plain.steps) ? plain.steps.join(' ') : '');
+    const parsed = parseScript(text);
+    if (!parsed.ok) {
+      return withCommitment({
+        ok: false,
+        error: parsed.error,
+        completed: false,
+        accepts: false,
+        stack: [],
+        programHash: plain.programHash || null
+      }, opts);
+    }
+    const executed = executeScript(parsed.steps, {
+      contract: opts.contract,
+      message: opts.message,
+      messageText: opts.messageText,
+      kind: opts.kind,
+      context: opts.context,
+      witness: opts.witness,
+      state: opts.state,
+      steps: opts.steps
+    });
+    return withCommitment({
+      ok: executed.ok === true,
+      completed: executed.ok === true,
+      accepts: executed.accepts === true,
+      clean: false,
+      stack: executed.stack,
+      altstack: executed.altstack || [],
+      tip: executed.tip,
+      scriptHex: executed.scriptHex || null,
+      programHash: programHashOf(plain, 'fabric', text),
+      error: executed.ok ? null : executed.error,
+      report: executed.report || null,
+      contractCall: executed.contractCall || null
+    }, opts);
+  }
+  return withCommitment({
+    ok: false,
+    error: 'unsupported language: ' + language,
+    completed: false,
+    accepts: false,
+    stack: [],
+    programHash: plain.programHash || null
+  }, opts);
+}
+
+/**
+ * Synchronous verifier for the Bitcoin VM and the one Fabric opcode.
+ * @param {Object} program
+ * @param {Object} [options]
+ * @returns {Object}
+ */
+Machine.runScript = function runScript (program, options) {
+  const ran = runSync(program, options);
+  if (!ran) throw new Error('Machine.runScript does not run fabric-execution');
+  return ran;
+};
+
+/**
+ * Verify a program. Bitcoin Script, Tapscript, and fabric-opcodes share one
+ * engine. Simplicity stays on its Bit Machine. A run's commitment is the
+ * Bitcoin txid from {@link Transaction.fromRun}.
+ * @param {Object} program
+ * @param {Object} [options]
+ * @returns {Promise<Object>}
+ */
+Machine.run = async function run (program, options) {
+  const opts = options || {};
+  const sync = runSync(program, opts);
+  if (sync) return sync;
+  const Program = require('./program');
+  const plain = program && program.language ? program : Program.from(program || {});
+  const { runExecutionProgram } = Machine.runner;
+  const source = plain.source && plain.source.steps ? plain.source : plain.settings.source;
+  const executed = await runExecutionProgram(source, opts);
+  return withCommitment(Object.assign({
+    completed: executed.ok === true,
+    accepts: executed.ok === true,
+    clean: executed.ok === true,
+    scriptHex: null,
+    programHash: executed.programHash || plain.programHash
+  }, executed), opts);
+};
+
+/**
+ * Seal a verified run onto a contract tip.
+ * @param {Object} tip
+ * @param {Object} result
+ * @returns {Object}
+ */
+Machine.bindRun = function bindRun (tip, result) {
+  return require('./program').bindRun(tip, result);
+};
+
+/**
+ * Tapscript leaf at version 0xc0 for an L1 agreement.
+ * @param {Object} result
+ * @param {Object} [opts]
+ * @returns {Object}
+ */
+Machine.toScriptLeaf = function toScriptLeaf (result, opts) {
+  const options = opts || {};
+  return require('./policy').buildScriptLeaf({
+    id: options.id || 'script',
+    scriptHex: result && result.scriptHex,
+    asm: options.asm,
+    witnessShape: options.witnessShape || 'custom'
+  });
+};
+

@@ -6,7 +6,7 @@ const Federation = require('../types/federation');
 const {
   parseStatechainPathPolicy,
   validatePatchesAgainstPolicy
-} = require('../functions/sidechainState');
+} = require('../types/chain').sidechain;
 const { musig2EpochAggregateStatus, tryAggregateEpochWitness } = require('../types/beacon');
 
 const {

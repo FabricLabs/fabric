@@ -247,9 +247,9 @@ Implementation: statics on [`types/contract.js`](../types/contract.js) (`Contrac
 | Machine/Program run bind | `types/program.js` (`Program.bindRun`, `Program.validateBinding`) |
 | Accumulate / fold | `functions/contractMessageAccumulate.js` (signer authz + primitives + withdrawal fold) |
 | Token grants | `Contract.issueCapability` / `Contract.verifyCapability`, `types/token.js` |
-| Tip Schnorr | `functions/contractStateSigning.js` |
+| Tip Schnorr | `Contract.stateSigning` in `types/contract.js` |
 | P2TR ladder | `types/policy.js` (`Policy`) |
-| Sidechain doc | `functions/sidechainState.js`, `contractStatechains.js` |
+| Sidechain doc | `Chain.sidechain` (`types/chain.js`), `Contract.sidechain` |
 | Hub tracked accept | Hub `functions/trackedApplicationContracts.js` (`Contract.normalizeGenesis` + `Contract.resolveSpend`) |
 
 ---

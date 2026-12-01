@@ -23,26 +23,23 @@
  *   node scripts/fetch-magnet.js serve <directory>
  */
 
-try {
-  require('../functions/fabricHomeEnv').loadFabricHomeEnv();
-} catch (_) { /* home env is optional */ }
+require('../types/environment').loadFabricHomeEnv();
 
 const fs = require('fs');
 const path = require('path');
 
-const {
-  BITCOIN_CHAIN_MAGNETS,
-  DEFAULT_BITCOIN_CHAIN_ID,
-  bitcoinDatadir,
-  bitcoinImportHint,
-  getBitcoinChainMagnet,
-  placementFor
-} = require('../functions/bitcoinChainMagnets');
-const { hashFile } = require('../functions/documentLibrary');
+function bitcoinChainCatalog () {
+  const file = path.join(__dirname, '../.local/functions/bitcoinChainMagnets.js');
+  if (!fs.existsSync(file)) {
+    throw new Error('Bitcoin chain magnets are a local catalog at .local/functions/bitcoinChainMagnets.js');
+  }
+  return require(file);
+}
+const { hashFile } = require('../types/directory');
 const Filesystem = require('../types/filesystem');
 const { parseMagnet } = require('../functions/magnet');
 const { aria2Args, fetchMagnet, findAria2 } = require('../functions/torrentFetch');
-const { fabricHomeDir } = require('../functions/fabricHomeEnv');
+const { fabricHomeDir } = require('../types/environment');
 
 function printHelp () {
   console.log(`Usage: node scripts/fetch-magnet.js <command> [options]
@@ -53,7 +50,7 @@ function printHelp () {
   serve <directory>            Serve a filesystem whose state message is already staged
 
 fetch:
-  --bitcoin <id>               Catalog id (see list). Default id is ${DEFAULT_BITCOIN_CHAIN_ID}
+  --bitcoin <id>               Catalog id (see list). The default id is the local catalog's default
   --magnet <uri>               Any public magnet
   --torrent <file>             A .torrent file
   --datadir <dir>              Bitcoin Core datadir (BITCOIN_DATADIR, else the platform default)
@@ -134,6 +131,7 @@ function formatArgv (args) {
 }
 
 function printCatalog () {
+  const { BITCOIN_CHAIN_MAGNETS, DEFAULT_BITCOIN_CHAIN_ID } = bitcoinChainCatalog();
   console.log('id\tnetwork\theight\tkind\tcore\tinfohash');
   for (let i = 0; i < BITCOIN_CHAIN_MAGNETS.length; i++) {
     const entry = BITCOIN_CHAIN_MAGNETS[i];
@@ -160,6 +158,7 @@ function resolveFetch (args) {
   const selected = [args.bitcoin, args.magnet, args.torrent].filter(Boolean);
   if (selected.length > 1) throw new Error('pass one of --bitcoin, --magnet, or --torrent');
   if (args.bitcoin) {
+    const { bitcoinDatadir, getBitcoinChainMagnet, placementFor } = bitcoinChainCatalog();
     const entry = getBitcoinChainMagnet(args.bitcoin);
     if (!entry) throw new Error(`unknown Bitcoin chain magnet ${args.bitcoin}`);
     const datadir = args.datadir ? path.resolve(args.datadir) : bitcoinDatadir();
@@ -276,7 +275,7 @@ async function fetchCommand (args) {
   if (plan.source.entry && result.filePath && fs.existsSync(result.filePath)) {
     await verifyCatalogFile(plan.source.entry, result.filePath);
     console.log('[FABRIC:MAGNET] import');
-    console.log(bitcoinImportHint(plan.source.entry, result.filePath));
+    console.log(bitcoinChainCatalog().bitcoinImportHint(plan.source.entry, result.filePath));
   }
   if (args.publish) {
     const ingress = plan.source.entry
@@ -293,7 +292,7 @@ function resolveKeySettings () {
   const fromEnv = keySettingsFromEnv(process.env);
   if (fromEnv) return { key: fromEnv, source: 'env' };
   try {
-    const wallet = require('../functions/fabricWalletIdentity').loadIdentityFromWalletFile();
+    const wallet = require('../types/key').loadIdentityFromWalletFile();
     if (wallet && wallet.xprv) return { key: { xprv: wallet.xprv }, source: 'wallet.json' };
   } catch (_) { /* no wallet */ }
   return { key: {}, source: 'ephemeral' };

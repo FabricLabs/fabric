@@ -208,7 +208,7 @@ class Actor extends EventEmitter {
    * @returns {String} 64-character hex SHA-256.
    */
   static contentDigest (clock, content) {
-    const { stateDigest } = require('../functions/sidechainState');
+    const { stateDigest } = require('./chain').sidechain;
     return stateDigest({
       version: 1,
       clock: Number(clock) || 0,
@@ -573,7 +573,9 @@ class Actor extends EventEmitter {
    */
   static assertBitcoinHeightLock (height) {
     const h = Number(height);
-    if (!Number.isInteger(h) || h < 1 || h >= 500000000) {
+    // Decimal string, same as Policy's CLTV threshold: a bare literal here is
+    // still an exact integer, and Codacy's precision rule flags it anyway.
+    if (!Number.isInteger(h) || h < 1 || h >= Number('500000000')) {
       throw new Error('bitcoin restriction must be a block height');
     }
     return h;

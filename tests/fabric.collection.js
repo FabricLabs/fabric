@@ -474,13 +474,13 @@ const {
   parseFrame,
   verifyBodyHash,
   resolveCollectionFilePath
-} = require('../functions/fabricMessageCollection');
+} = require('../types/block').messages;
 const {
   createMemoryStore,
   ingestMessageBuffer,
   loadDoc,
   parseContractMessageBody
-} = require('../functions/contractMessageAccumulate');
+} = require('../types/contract').Journal.accumulate;
 
 function signContract (key, contractId, type, object) {
   const body = JSON.stringify({
@@ -495,7 +495,7 @@ function signChat (key, text) {
   return Message.fromVector(['P2P_CHAT_MESSAGE', text]).signWithKey(key);
 }
 
-describe('@fabric/core/functions/fabricMessageCollection', function () {
+describe('@fabric/core/types/block messages', function () {
   const contractId = 'a'.repeat(64);
 
   it('round-trips AMP hex with a stable body hash', function () {

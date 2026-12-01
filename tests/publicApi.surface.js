@@ -14,15 +14,12 @@ const CANONICAL_REQUIRES = [
   '@fabric/core/types/message',
   '@fabric/core/types/peer',
   '@fabric/core/constants',
-  '@fabric/core/functions/cliDocumentExchange',
+  '@fabric/core/types/documentBook',
   '@fabric/core/types/htlc',
   '@fabric/core/types/document',
-  '@fabric/core/functions/publishedDocumentEnvelope',
-  '@fabric/core/functions/documentPaymentHash',
+  '@fabric/core/types/chain',
   '@fabric/core/types/program',
   '@fabric/core/types/machine',
-  '@fabric/core/functions/sidechainState',
-  '@fabric/core/functions/fabricProgramManifest'
 ];
 
 function resolvePackageExport (subpath) {
@@ -76,7 +73,7 @@ describe('@fabric/core public API surface (0.1 RC)', function () {
   it('PUBLIC_API.md documents scoped claim and canonical import table', function () {
     const md = fs.readFileSync(path.join(ROOT, 'PUBLIC_API.md'), 'utf8');
     assert.ok(md.includes('@fabric/core/types/peer'));
-    assert.ok(md.includes('@fabric/core/functions/cliDocumentExchange'));
+    assert.ok(md.includes('@fabric/core/types/documentBook'));
     assert.ok(/not.*sandbox/i.test(md) || /not a sandboxed/i.test(md));
     assert.ok(md.includes('CliDocumentExchange') || md.includes('document exchange'));
   });
@@ -97,7 +94,7 @@ describe('@fabric/core public API surface (0.1 RC)', function () {
   });
 
   it('CliDocumentExchange and Htlc export expected symbols', function () {
-    const cli = require('../functions/cliDocumentExchange');
+    const cli = require('../types/documentBook').exchange;
     assert.strictEqual(typeof cli.CliDocumentExchange, 'function');
     assert.ok(Array.isArray(cli.DOCUMENT_EXCHANGE_CLI_PACKS));
     const Htlc = require('../types/htlc');

@@ -8,7 +8,7 @@ const path = require('path');
 const EventEmitter = require('events');
 const Service = require('../types/service');
 const { MAX_MESSAGE_SIZE } = require('../constants');
-const { stateDigest } = require('../functions/sidechainState');
+const { stateDigest } = require('../types/chain').sidechain;
 
 /** Skip real networking and heartbeat ticks during short unit tests. */
 const FAST_SERVICE = Object.freeze({ networking: false, interval: 86400000 });
@@ -1050,7 +1050,7 @@ describe('@fabric/core/types/service', function () {
 const Chain = require('../types/chain');
 const Contract = require('../types/contract');
 const Message = require('../types/message');
-const sidechain = require('../functions/sidechainState');
+const sidechain = require('../types/chain').sidechain;
 const Bitcoin = require('../services/bitcoin');
 const State = require('../types/state');
 const Store = require('../types/store');

@@ -471,7 +471,7 @@ class Service extends Actor {
     let applied;
     let sidechain;
     try {
-      sidechain = require('../functions/sidechainState');
+      sidechain = require('./chain').sidechain;
       applied = sidechain.applyPatchesToState({
         version: 1,
         clock: clock,
@@ -551,7 +551,7 @@ class Service extends Actor {
   _appendStagingRow (row) {
     if (!this.fs || typeof this.fs.writeFile !== 'function') return;
     try {
-      const { appendJournalEntrySync } = require('../functions/sidechainState');
+      const { appendJournalEntrySync } = require('./chain').sidechain;
       appendJournalEntrySync(this.fs, row);
     } catch (exception) {
       this.emit('error', `Exception staging beat: ${exception.message || exception}`);

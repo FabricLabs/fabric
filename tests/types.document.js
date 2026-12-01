@@ -19,8 +19,8 @@ const DocumentBlobTransferBook = require('../types/documentBook').DocumentBlobTr
 const { HEADER_SIZE, MAX_MESSAGE_SIZE } = require('../constants');
 const Key = require('../types/key');
 const { DOCUMENT_LIST_TYPE, compactDocumentRow, buildDocumentList, chunkDocumentList, documentListFits, foldDocumentList, contractMessageEnvelopeReserve, ampObjectBudget } = require('../types/document');
-const { createCollection, collectionTipId, ingest } = require('../functions/fabricMessageCollection');
-const { COMPACTABLE_TYPES, compactJournalEntries } = require('../functions/contractMessageAccumulate');
+const { createCollection, collectionTipId, ingest } = require('../types/block').messages;
+const { COMPACTABLE_TYPES, compactJournalEntries } = require('../types/contract').Journal.accumulate;
 
 const RATE = HTLC_MINIMUM_SATS;
 
@@ -1543,7 +1543,7 @@ describe('functions/documentList', function () {
 });
 
 
-const { CONTRACT_BODY_TYPES } = require('../functions/applicationNamespaces');
+const { CONTRACT_BODY_TYPES } = require('../types/contract').namespaces;
 const revisions = require('../types/document');
 
 function version (text, name = 'notes.txt') {

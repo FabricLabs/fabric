@@ -6,7 +6,7 @@ const bitcoin = require('bitcoinjs-lib');
 const { secp256k1, schnorr } = require('@noble/curves/secp256k1.js');
 
 const Storage = require('../services/storage');
-const { CliDocumentExchange } = require('../functions/cliDocumentExchange');
+const { CliDocumentExchange } = require('../types/documentBook').exchange;
 const Challenge = require('../types/challenge');
 const Document = require('../types/document');
 const Peer = require('../types/peer');

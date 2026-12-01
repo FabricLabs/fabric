@@ -4,7 +4,6 @@ peer-to-peer agreements. **JavaScript (`types/message.js`, `types/peer.js`) is t
 canonical protocol definition for `@fabric/core` 0.1.x.**
 
 ## Canonical wire documentation (read these)
-
 | Doc | Purpose |
 |-----|---------|
 | [docs/MESSAGE_BODY.md](docs/MESSAGE_BODY.md) | **Current** 208-byte header, body integrity (`hash` = double-SHA256), Lightning-style `preimage`, typed body fields |
@@ -17,7 +16,6 @@ Do **not** treat older header sketches in this file’s git history as normative
 Historical drafts and analysis notes are listed in [docs/NON_CANONICAL.md](docs/NON_CANONICAL.md).
 
 ## Wire frame (summary)
-
 **Header (208 bytes)** ‖ **body** (`size` bytes):
 
 | Offset | Size | Field |
@@ -37,7 +35,6 @@ Inbound peers **drop** frames whose body hash does not match the header, then
 verify the BIP-340 author signature before dispatch. See `types/peer.js`.
 
 ## Peering (session)
-
 Peers are identified by Fabric identity (compressed secp256k1 public key /
 related encodings). Session open:
 
@@ -57,7 +54,6 @@ Which AMP types are public flood vs directed/session is
 (`node scripts/gossip-relay.js --list-types`).
 
 ## Compute & contracts
-
 Local execution uses `Program` + `Machine` ([docs/PROGRAM.md](docs/PROGRAM.md)).
 Distributed Beacon / federation sealing is composed by Hub on top of core helpers
 ([docs/DISTRIBUTED_EXECUTION.md](docs/DISTRIBUTED_EXECUTION.md)) — not a standalone
@@ -71,9 +67,8 @@ $ fabric
 ```
 
 ## Forks: hard vs soft
-
-**Status:** Draft guidance for `@fabric/core` 0.1.x (`VERSION_NUMBER = 0x01`).  
-**Audience:** Core / Hub / app authors deciding whether a change can roll out gradually or needs a coordinated cut.  
+**Status:** Draft guidance for `@fabric/core` 0.1.x (`VERSION_NUMBER = 0x01`).
+**Audience:** Core / Hub / app authors deciding whether a change can roll out gradually or needs a coordinated cut.
 **Related:** [MESSAGE_BODY.md](docs/MESSAGE_BODY.md), [MESSAGES.md](MESSAGES.md), [POLICY.md](POLICY.md), [CHAIN.md](docs/CHAIN.md), [CONTRACTS.md](docs/CONTRACTS.md), [APPLICATION_NAMESPACES.md](docs/APPLICATION_NAMESPACES.md), [C-JS-PARITY.md](docs/C-JS-PARITY.md).
 
 Fabric does **not** ship Bitcoin-style soft-fork activation bits. Use the
@@ -122,9 +117,9 @@ Example: a soft mesh opcode that carries a new Taproot policy can still **hard-f
 
 1. **AMP header** — `VERSION_NUMBER`, `HEADER_SIZE` (208), field offsets, `hash` / `preimage` semantics ([constants.js](constants.js), [types/message.js](types/message.js), [MESSAGE_BODY.md](docs/MESSAGE_BODY.md)). Keep C (`src/constants.h`) in lockstep ([C-JS-PARITY.md](docs/C-JS-PARITY.md)).
 2. **Opcode remap / reuse** — same numeric type, new meaning; or packing that renumbers existing codes.
-3. **Typed body schemas** for an existing first-class opcode ([messageBodyCodec](functions/messageBodyCodec.js) / Message field registries).
+3. **Typed body schemas** for an existing first-class opcode ([`types/message.js`](types/message.js) field registries).
 4. **Beacon signing string / epoch digests** — [types/beacon.js](types/beacon.js); threshold never meets or wrong seals.
-5. **Sidechain digest / clock formula** — [sidechainState.js](functions/sidechainState.js); Beacon observers diverge.
+5. **Sidechain digest / clock formula** — `Chain.sidechain` in [types/chain.js](types/chain.js); Beacon observers diverge.
 6. **Chain tip rules** — `consensus: 'federation'|'gossip'|'pow'` mismatch on merge; federation `parent === tip` ([types/chain.js](types/chain.js), [CHAIN.md](docs/CHAIN.md)).
 7. **Taproot address identity** — `internalKeyMode` (`nums` vs `musig2`), program-run hashlock leaves ([policy.js](types/policy.js): `Policy.compile`, `Policy.withRunHashlock`). Overlay Hub Accept; do **not** freeze mode into Beacon genesis.
 8. **ARC genesis → `Actor(definition).id`** — republishing a different genesis creates a **new namespace** ([CONTRACTS.md](docs/CONTRACTS.md)).
@@ -148,7 +143,7 @@ Example: a soft mesh opcode that carries a new Taproot policy can still **hard-f
 | Module | Soft hotspot | Hard hotspot |
 |--------|--------------|--------------|
 | `types/beacon.js` | Empty validators never ready | Epoch append / threshold / witness fail-closed; `canonicalEpochForFederation` / `signingStringForBeaconEpoch` |
-| `functions/sidechainState.js` | Stricter path policy (reject patches) | `stateDigest` / `patchCommitmentDigestHex` / clock |
+| `Chain.sidechain` (`types/chain.js`) | Stricter path policy (reject patches) | `stateDigest` / `patchCommitmentDigestHex` / clock |
 | `functions/fabricProgramManifest.js` | Unknown program not run | Changing what feeds Beacon contracts / sidechain roots |
 | `types/chain.js` | Gossip union by id (local) | Federation tip parent rule; consensus mode mismatch |
 

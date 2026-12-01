@@ -195,7 +195,7 @@ const Program = require('../types/program');
 const {
   runExecutionProgram,
   executionProgramFromHub
-} = require('../functions/executionProgramRunner');
+} = require('../types/machine').runner;
 
 describe('executionProgramRunner / Machine fabric-execution', function () {
   it('runs Push/Dup/Pop/ADD on Machine stack', function () {
@@ -315,7 +315,7 @@ const {
   buildExecutionRunOutput,
   computeExecutionRunCommitmentHex,
   computeFabricProgramRunFromExecution
-} = require('../functions/executionRunBridge');
+} = require('../types/program');
 
 describe('executionRunBridge / FabricProgramRun forward digest', function () {
   it('keeps legacy ExecutionRun digest stable', function () {
@@ -495,7 +495,7 @@ describe('Contract.observePayment / L1 payment', function () {
 });
 
 describe('program execution limits', function () {
-  const { runExecutionProgram } = require('../functions/executionProgramRunner');
+  const { runExecutionProgram } = require('../types/machine').runner;
 
   it('keeps the receiver stack for an in-process run', async function () {
     const machine = new Machine();

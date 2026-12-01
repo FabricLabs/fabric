@@ -13,7 +13,7 @@ const crypto = require('crypto');
 
 const Message = require('../types/message');
 const Peer = require('../types/peer');
-const { purchaseContentHashHex } = require('../functions/publishedDocumentEnvelope');
+const { purchaseContentHashHex } = require('../types/document').publishEnvelope;
 const {
   NODEA,
   NODEB,
@@ -254,7 +254,7 @@ const {
   toJSON,
   fromJSON,
   replay
-} = require('../functions/fabricMessageCollection');
+} = require('../types/block').messages;
 const { NetworkHarness } = require('./simulator/lib/network');
 
 const FIXTURE_PATH = path.join(__dirname, 'fixtures', 'application-contract-chain.json');
@@ -428,14 +428,14 @@ const { pubkeyXOnly } = require('../types/key');
 const {
   GOVERNANCE_ACTIONS,
   signProposalVote
-} = require('../functions/groupChangeGovernance');
+} = require('../types/federation').governance;
 const {
   createMemoryStore,
   ingestContractPublishBuffer,
   ingestMessageBuffer,
   loadDoc,
   tipFromDoc
-} = require('../functions/contractMessageAccumulate');
+} = require('../types/contract').Journal.accumulate;
 
 const CREATED_AT = '2026-08-16T00:00:00.000Z';
 

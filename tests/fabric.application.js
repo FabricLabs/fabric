@@ -242,7 +242,7 @@ const {
   signingStringForGroupChangeProposal,
   signProposalVote,
   verifyProposalVote
-} = require('../functions/groupChangeGovernance');
+} = require('../types/federation').governance;
 const {
   createMemoryStore,
   ingestMessageBuffer,
@@ -250,17 +250,17 @@ const {
   normalizeGenesis,
   isSyncTrackedType,
   loadDoc
-} = require('../functions/contractMessageAccumulate');
+} = require('../types/contract').Journal.accumulate;
 const {
   enqueueMessageBuffer,
   entryHexList,
   listQueuedMessages
-} = require('../functions/contractMessageQueue');
+} = require('../types/contract').Journal.queue;
 const {
   createPending,
   markReceived,
   phaseFlags
-} = require('../functions/contractMessageCommit');
+} = require('../types/contract').Journal.commit;
 const Contract = require('../types/contract');
 
 /** Representative Federation group messageTypes allow-list (application catalogs may extend). */

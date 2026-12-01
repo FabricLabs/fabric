@@ -6,10 +6,8 @@ Passport v2 replaces the earlier site login (`SITE_LOGIN_REQUEST`,
 delegation signing, and `fabric://login` deep links. Nothing is compatible
 with them: the old frames are unknown types and are refused.
 
-Code: `functions/passport` (frames), `functions/accountKeys` (keys),
-`@fabric/http` `functions/passportRelyingParty`, `functions/passportHttp`,
-`functions/passportPage`, and `functions/fabricDelegate`. A sign-in answered
-by another participant (a desktop app, a Hub) is a delegation request:
+Code: `types/passport` (frames) and `types/key` account keys. A sign-in answered
+by another participant is a delegation request:
 [DELEGATION.md](DELEGATION.md).
 
 ## Parties
@@ -169,11 +167,12 @@ It gets the binding as `binding` in the challenge body, sends it back as
 `X-Fabric-Binding`, and receives a Bearer `token` instead of a cookie. A
 browser request never receives a token.
 
-Apps may mount the same relying party under other paths (goon.vc uses
-`/services/members/passport/*`).
+Apps may mount the same relying party under other paths.
 
 ## Page protocol
-`@fabric/http` `functions/passportPage` is the page side:
+The page side:
+
+
 
 1. The page asks whether Passport is there: it posts `{ source: 'fabric-site',
    type: 'PASSPORT_HELLO', v: 2 }` to its own origin and transfers one end of a
@@ -310,7 +309,7 @@ that carries peer fields.
 A cosigner proof in a v3 assertion is scoped
 `passport:peer:<peer>:<challengeHash>`.
 
-Code: `functions/passport` (`createConnect`, `createPeerChallenge`,
+Code: `types/passport` (`createConnect`, `createPeerChallenge`,
 `signAssertion`, `verifyAssertion`, `createPeerSession`, `createResume`,
 `createRefusal` and their readers).
 

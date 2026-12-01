@@ -86,7 +86,7 @@ Fold is idempotent by message hash and arrival-order independent.
 
 **Portable collections:** persist and replay those AMP hex frames as
 [`FabricMessageCollection`](../MESSAGES.md#fabric-message-collections)
-(`functions/fabricMessageCollection.js`) — JSONL or a JSON document whose
+(`Block.messages`, `types/block/messages.js`) — JSONL or a JSON document whose
 `messages[].hex` is `Message.toBuffer()`. Journal rows that already carry
 `fabricMessage.hex` ingest directly.
 
@@ -105,7 +105,7 @@ Hub stores under `contract-message-queue/` and later-relays on peer connect
 (`ListContractMessageQueue` / `DrainContractMessageQueue`).
 
 **Tip attestation:** journal tips use
-[`functions/contractStateSigning`](../functions/contractStateSigning.js)
+`Contract.stateSigning` on [`types/contract.js`](../types/contract.js)
 (`kind: ContractStateTip`, same k-of-n witness shape as Beacon epochs). Hub must
 track this module when sealing contract-namespace sidechains.
 

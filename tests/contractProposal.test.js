@@ -3,7 +3,7 @@
 const assert = require('assert');
 const Key = require('../types/key');
 const Message = require('../types/message');
-const contractProposal = require('../functions/contractProposal');
+const contractProposal = require('../types/contract').proposal;
 const {
   createContractProposalMessage,
   buildContractProposalPayload,

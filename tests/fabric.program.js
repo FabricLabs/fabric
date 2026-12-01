@@ -34,11 +34,11 @@ describe('@fabric/core/types/program', function () {
     assert.ok(r.scriptHex && r.scriptHex.length >= 2);
   });
 
-  it('solidity compile is unsupported stub', function () {
+  it('solidity is not a program language', function () {
     const p = Program.from({ language: 'solidity', source: 'contract C {}' });
     const r = p.compile();
     assert.strictEqual(r.ok, false);
-    assert.ok(/not implemented/.test(r.error));
+    assert.ok(/unsupported language/.test(r.error));
   });
 
   it('runCommitmentHex is stable for same result', function () {

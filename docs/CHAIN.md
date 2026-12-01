@@ -14,9 +14,10 @@ entry type:
 (`signblockscript`, threshold block signers); application **data** blocks for
 authored observations.
 
-**Sidechain document helpers** (`functions/sidechainState`) hold the sealed JSON
-document. Tip digests feed that document / app snapshots — raw gossip never
-becomes Beacon consensus.
+**Sidechain.** A sidechain is a `Chain` of `Block`s. Bitcoin blocks and
+transactions are the standard encoding (`chain.toBitcoin()`, `block.toBitcoin()`,
+`transaction.toBitcoin()`). `chain.document()` is the JSON encoding of Fabric
+transitions carried on those blocks. JSON is not the chain. A sidechain is the local name for that Chain when it holds L2 state. L1 is always Bitcoin, the mainchain. Peg-in and peg-out are on-chain transactions.
 
 Related: [DISTRIBUTED_EXECUTION.md](./DISTRIBUTED_EXECUTION.md), [PROGRAM.md](./PROGRAM.md).
 
@@ -43,7 +44,14 @@ const Block = require('@fabric/core/types/block');
 | `signatures` / `federationWitness` | Optional Elements-style multi-sig |
 
 Methods: `digest()`, `signingString()`, `sign(key)`, `addSignature(pubkey, sig)`,
-`validate({ consensus, validators, threshold, bits })`, `toRecord()` / `fromRecord()`.
+`validate({ consensus, validators, threshold, bits })`, `toRecord()` / `fromRecord()`,
+`addMessage`, `toMessageCollection()`, `fromMessageCollection(doc)`.
+
+`transactions` are the Bitcoin-shaped leaves. Fabric Messages are the block's
+other body (`Block.messages`). Passing a `FabricMessageCollection` document
+constructs a block whose `data.root` and `data.merkleRoot` are that
+collection, and whose id commits to them. Adding a message to any other
+block keeps the playnet id.
 
 ### Chain API
 
@@ -51,7 +59,9 @@ Methods: `digest()`, `signingString()`, `sign(key)`, `addSignature(pubkey, sig)`
 |---------|-----|
 | Construct | `Chain.create({ consensus })`, `fromJSON` / `toJSON` |
 | Mutate | `append(block)`, `pop`, `merge`, `truncateAt`, `pruneByBeaconHeight` |
-| Read | `tip`, `height`, `entries` / `blocks`, `at`, `replay`, `digest` |
+| Read | `tip`, `height`, `entries` / `blocks`, `at`, `replay`, `digest`, `document`, `isSubsidyComplete()` |
+| Encode | `toBitcoin()` (standard), `toJSON()` / `document()` (JSON output), `encode('bitcoin'\|'json')` |
+| Fabric transition | `apply(patches, policy)` appends a block; the JSON view is derived |
 | Split | `split({ by: 'clock'\|'time'\|'author'\|'predicate', ... })` |
 | Verify | `verify(validators?, threshold?)` |
 | Beacon codec | `fromBeaconMessages`, `toBeaconMessages` |

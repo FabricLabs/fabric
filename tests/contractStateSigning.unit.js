@@ -9,7 +9,7 @@ const {
   verifyContractStateTip,
   mergeTipSignatures,
   tipDigestHex
-} = require('../functions/contractStateSigning');
+} = require('../types/contract').stateSigning;
 
 describe('contractStateSigning', function () {
   const contractId = 'abcd'.repeat(16);

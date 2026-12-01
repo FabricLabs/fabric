@@ -1984,7 +1984,7 @@ describe('@fabric/core/types/peer', function () {
       it('CONTRACT_PUBLISH Beacon/ARC members.signers rejects non-validator front-run', function () {
         const peer = new Peer({ listen: false, peersDb: null });
         const Key = require('../types/key');
-        const { beaconContractDefinition } = require('../functions/beaconContractDefinition');
+        const { beaconContractDefinition } = require('../types/beacon');
         const owner = new Key();
         const attacker = new Key();
         const ownerPub = String(owner.pubkey).toLowerCase();
