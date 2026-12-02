@@ -413,6 +413,7 @@ describe('services/market (channel and credit rails)', function () {
       network: 'regtest',
       tipHeight: () => TIP,
       confirmations: () => 6,
+      payoutAddress: sellerKey.address,
       publish: (body) => wire.toBuyer.push(body),
       creditLimitSats: opts.creditLimitSats != null ? opts.creditLimitSats : 100000,
       preimageFor: (hash, htlc) => sellerPeer.documentExchangePreimage(hash, { amountSats: htlc ? htlc.amountSats : 0 })

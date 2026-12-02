@@ -548,7 +548,7 @@ function channelBooks (extra = {}) {
   const out = [];
   for (let i = 0; i < 2; i++) {
     const p = party();
-    const book = new ChannelBook(Object.assign({ localPrivateKey: p.priv, network: 'regtest', confirmations: () => 6, tipHeight: () => 10, publish: (body) => wires.get(book).push(body) }, extra));
+    const book = new ChannelBook(Object.assign({ localPrivateKey: p.priv, network: 'regtest', confirmations: () => 6, tipHeight: () => 10, payoutAddress: p.address, publish: (body) => wires.get(book).push(body) }, extra));
     wires.set(book, []);
     out.push({ p, book });
   }

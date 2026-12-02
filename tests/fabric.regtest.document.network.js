@@ -280,6 +280,7 @@ describe('local Fabric network document exchange on its own regtest', function (
       network: 'regtest',
       tipHeight: () => tip,
       confirmations: (txid) => confirmed.get(String(txid).toLowerCase()) || 0,
+      payoutAddress: () => p2wpkh(sellerBook.localPubkey),
       publish: (body) => outbound.toBuyer.push(body)
     });
     buyer.on('generic', (ev) => {

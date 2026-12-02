@@ -12,7 +12,7 @@ const {
 const { encodeFabricUri } = require('../types/message');
 const { importSeed, deriveAccount } = require('../types/key').Accounts;
 const { classifyGossipWireType, isPublicGossipFloodType } = require('../types/network');
-const { createChallenge, verifyAssertion } = require('../types/passport');
+const { createChallenge, verifyAssertion, pairwiseIdentityKey } = require('../types/passport');
 
 const d = Delegation;
 
@@ -437,7 +437,9 @@ describe('@fabric/core/types/delegation frames', function () {
       assert.strictEqual(back.ok, true, back.error);
       assert.strictEqual(back.result.request, read.hash);
       assert.strictEqual(back.result.answer.type, 'PASSPORT_ASSERTION');
-      assert.strictEqual(back.result.answer.author, HUB.identity.pubkey.slice(2));
+      // Signed with the Hub's identity for this site, not its main key (M7).
+      assert.strictEqual(back.result.answer.author, pairwiseIdentityKey(HUB.identity.key, { origin: SITE }).pubkey.slice(2));
+      assert.notStrictEqual(back.result.answer.author, HUB.identity.pubkey.slice(2));
     });
 
     it('an assertion that outlives its challenge does not answer the request', function () {

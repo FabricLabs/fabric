@@ -1492,6 +1492,7 @@ function notificationFor (read, context = {}) {
  * @param {string} params.network
  * @param {Object} [params.wallet] To disclose `wallet`.
  * @param {Key} [params.cosignerKey] To disclose `cosigner`.
+ * @param {string} [params.identity] `pairwise` (default) or `main`; see `signAssertion`.
  * @param {number} [params.now]
  * @param {Key} key The identity key that answers.
  * @returns {Object}
@@ -1509,6 +1510,7 @@ function answerPassport (read, params = {}, key) {
     device: read.request.requester,
     sessionKey: read.request.sessionKey || undefined,
     clientNonce: read.request.clientNonce || undefined,
+    identity: params.identity,
     now: params.now
   }, key);
 }
@@ -2066,7 +2068,10 @@ class Delegation extends EventEmitter {
       if (fields.answer) {
         const answered = delegation.readResult(made.message, this._opts());
         if (!answered.ok) throw new Error(answered.error);
-        if (!this._signers(state, 'given', item.grant).has(answered.result.answer.author)) {
+        // A sign-in is signed with the identity derived for its site or peer,
+        // which by design can't be traced to this participant's key; the result
+        // frame around it is what this participant signs.
+        if (read.scope !== 'passport' && !this._signers(state, 'given', item.grant).has(answered.result.answer.author)) {
           throw new Error('the answer must be signed by this participant\'s identity or granted cosigner key');
         }
         // The requester runs the same check; an answer it would refuse is never recorded.
@@ -2240,11 +2245,14 @@ class Delegation extends EventEmitter {
       if (!out) return { ok: false, error: 'not a result for this participant\'s request' };
       const target = out.target ? delegation.xOnly(out.target) : null;
       if (target && read.author !== target) return { ok: false, error: 'the result is not from the participant asked' };
-      if (read.result.answer && !this._signers(state, 'received', out.grant, read.author).has(read.result.answer.author)) {
-        return { ok: false, error: 'the answer is not signed by the participant asked' };
-      }
       if (read.result.answer) {
         const asked = delegation.readRequest(Buffer.from(out.hex, 'hex'), Object.assign({}, this._opts(), { now: out.at }));
+        // A sign-in's assertion is signed by a per-site identity (see `_answer`);
+        // the result frame, already checked to come from the participant asked, binds it.
+        const scope = asked.ok ? asked.scope : null;
+        if (scope !== 'passport' && !this._signers(state, 'received', out.grant, read.author).has(read.result.answer.author)) {
+          return { ok: false, error: 'the answer is not signed by the participant asked' };
+        }
         const mismatch = asked.ok ? answerError(asked, read.result.answer.buffer) : `the request no longer reads: ${asked.error}`;
         if (mismatch) return { ok: false, error: mismatch };
       }

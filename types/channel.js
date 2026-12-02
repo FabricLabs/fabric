@@ -1687,6 +1687,30 @@ class ChannelSession {
     return !!s.pending || s.remoteRevokedThrough < s.number - 1 || s.localRevokedThrough < s.number - 1;
   }
 
+  /**
+   * Whether the counterparty still holds a commitment we signed for a state
+   * at or below `n` that is not the one we kept: a proposal we abandoned in a
+   * tie-break (`remoteAlternates`), live until that state is revoked. Until
+   * then nothing that state added is final — the counterparty may broadcast
+   * the alternate without it.
+   * @param {number} [n] state number (default: any)
+   * @returns {boolean}
+   */
+  hasUnrevokedAlternate (n = Infinity) {
+    const alt = this._state.remoteAlternates || {};
+    return Object.keys(alt).some((k) => Number(k) <= n && Array.isArray(alt[k]) && alt[k].length > 0);
+  }
+
+  /**
+   * Whether state `n` is final for us: the counterparty revoked every state
+   * before it and holds no unrevoked alternate at or below it.
+   * @param {number} n
+   * @returns {boolean}
+   */
+  isFinal (n) {
+    return this._state.remoteRevokedThrough >= n - 1 && !this.hasUnrevokedAlternate(n);
+  }
+
   /** @private */
   _localSecret (n) { return Channel.commitmentSecret(this._seed, n); }
   /** @private */
@@ -1837,6 +1861,10 @@ class ChannelSession {
       throw new Error('revoke: signed ChannelRevoke artifact required');
     }
     if (Math.floor(Number(revoke.number)) !== n) throw new Error(`revoke: expected state ${n}, got ${revoke.number}`);
+    // Only a state already replaced can be revoked: revealing the secret of
+    // the current or a future state would let the watermark skip a state the
+    // counterparty never revoked.
+    if (!(n >= 0 && n < s.number)) throw new Error(`revoke: state ${n} is not replaced yet (current ${s.number})`);
     const secret = String(revoke.perCommitmentSecret || '').toLowerCase();
     if (!HEX64.test(secret)) throw new Error('revoke: perCommitmentSecret must be 32-byte hex');
     const known = s.revokedSecrets[n];
@@ -1857,7 +1885,11 @@ class ChannelSession {
     delete s.remoteCommitments[n];
     delete s.remoteAlternates[n];
     s.revokedSecrets[n] = secret;
-    if (n > s.remoteRevokedThrough) s.remoteRevokedThrough = n;
+    // The watermark covers contiguous revocations only: every state at or
+    // below it has a verified secret.
+    let w = s.remoteRevokedThrough;
+    while (s.revokedSecrets[w + 1]) w++;
+    s.remoteRevokedThrough = w;
   }
 
   /**
@@ -2427,6 +2459,9 @@ class ChannelSession {
     s.localSats = Math.floor(Number(body.remoteSats) || 0);
     s.remoteSats = Math.floor(Number(body.localSats) || 0);
     if (s.localSats !== 0) throw new Error('receive: non-funder must open with a zero balance');
+    // Our balance on the funder's commitment pays our own payout address,
+    // announced in the reply; the funder's `remoteAddress` is never used.
+    if (!this._payoutScript(this.localAddress)) throw new Error('receive: no valid payout address (localAddress) for this channel');
     const remote = this._signRemote([], 0, { localSats: s.localSats, remoteSats: s.remoteSats }, s.feeSats);
     this._localCommitment = this._buildLocal([], 0, { localSats: s.localSats, remoteSats: s.remoteSats }, s.feeSats);
     this._rememberLocal(this._localCommitment);
@@ -2442,10 +2477,37 @@ class ChannelSession {
       signatureHex: remote.sigHex,
       psbtBase64: remote.sig,
       perCommitmentPoint: this._localPoint(0),
-      nextPerCommitmentPoint: this._localPoint(1)
+      nextPerCommitmentPoint: this._localPoint(1),
+      payoutAddress: this.localAddress
     });
     s.outbox.update = reply;
     return reply;
+  }
+
+  /**
+   * output script for `address` on this channel's network, or `null`
+   * @private
+   */
+  _payoutScript (address) {
+    const a = String(address || '').trim();
+    if (!a) return null;
+    try { return bitcoin.address.toOutputScript(a, networkForFabricName(this.network)); } catch (_) { return null; }
+  }
+
+  /**
+   * Funder: adopt the payout address the counterparty named in its reply to
+   * `ChannelOpen`, before anything is signed, and rebuild our commitment #0.
+   * @private
+   */
+  _adoptRemotePayout (address) {
+    const s = this._state;
+    if (s.number !== 0 || s.lastSigned) throw new Error('receive: payout address only on the reply to ChannelOpen');
+    if (!this._payoutScript(address)) throw new Error('receive: counterparty payoutAddress is not a valid address on this network');
+    const a = String(address).trim();
+    if (a === this.remoteAddress) return;
+    this.remoteAddress = a;
+    this._localCommitment = this._buildLocal([], 0);
+    this._rememberLocal(this._localCommitment);
   }
 
   /**
@@ -2454,6 +2516,7 @@ class ChannelSession {
    */
   _receiveCountersignature (body) {
     const s = this._state;
+    if (s.number === 0 && body.perCommitmentPoint && body.payoutAddress != null) this._adoptRemotePayout(body.payoutAddress);
     const check = Channel.verifyCommitmentSignature(this._localCommitment.psbtBase64, body.signatureHex || body.psbtBase64, this.funding.remotePubkey, this.network);
     if (!check.ok) throw new Error(`receive: ${check.reason}`);
     if (s.number === 0 && body.perCommitmentPoint) {
@@ -2714,7 +2777,7 @@ class ChannelSession {
       if (h.direction === 'received') {
         const pre = this._preimages.get(h.paymentHashHex);
         if (pre) {
-          if (!onChain && current && live && !this.busy && this.canFulfil(current, tip)) {
+          if (!onChain && current && live && !this.busy && !this.hasUnrevokedAlternate() && this.canFulfil(current, tip)) {
             try { bodies.push(this.fulfillHtlc(h.id, pre)); continue; } catch (_) { /* fall through to the on-chain path */ }
           }
           if (onChain || expire - tip <= delay + safety) {
