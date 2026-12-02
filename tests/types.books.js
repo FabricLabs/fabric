@@ -908,12 +908,12 @@ describe('adversarial: Book family and Market', function () {
 
     it('an Infinity-priced offer cannot block a plan that a free offer covers', function () {
       const book = new DocumentBook();
-      book.ingestInventoryResponse({ origin: 'evil', items: [JSON.parse('{"id":"doc","rateSats":1e999,"sealed":true}')] });
-      book.ingestInventoryResponse({ origin: 'honest', items: [{ id: 'doc', rateSats: 0 }] });
+      book.ingestInventoryResponse({ origin: 'evil', items: [JSON.parse('{"id":"doc","rateSats":1e999,"sealed":true,"exchange":1}')] });
+      book.ingestInventoryResponse({ origin: 'honest', items: [{ id: 'doc', rateSats: 0, sealed: true, exchange: 1 }] });
       const market = new Market({ budgetSats: 10000, tickMs: 0, book });
       const planned = market.planFor({ documentId: 'doc', blobTotal: 1 });
       assert.ok(planned.ok, planned.error);
-      assert.strictEqual(planned.plan.get(0).sellerAddress, 'honest');
+      assert.strictEqual(planned.offer.sellerAddress, 'honest');
       assert.strictEqual(planned.costSats, 0);
     });
 

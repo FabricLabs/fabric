@@ -153,8 +153,24 @@ describe('@fabric/core/types/documentExchange', function () {
       assert.strictEqual(m.buyer.status, 'complete');
       const paid = m.buyer.markPaid({ creditRef: 'ref-1', channelId: 'c1' });
       assert.ok(m.seller.receiveFunded(paid).ok);
+      // A signed notice is a claim, not a transfer: complete only on confirmation.
+      assert.strictEqual(m.seller.status, 'revealed');
+      assert.ok(m.seller.confirmCredit().ok);
       assert.strictEqual(m.seller.status, 'complete');
+      assert.strictEqual(m.seller.confirmCredit().ok, false);
       assert.throws(() => m.buyer.markPaid({ creditRef: 'ref-2' }), /nothing to pay/);
+    });
+
+    it('refuses new funding once the terms have expired, even before tick', function () {
+      const m = setup();
+      run(m, 'htlc', 3000);
+      for (const d of m.deliveries) m.buyer.receiveBlob(d);
+      assert.ok(m.buyer.canFund().ok);
+      m.advance(DocumentExchange.MAX_EXCHANGE_TTL_MS + 1);
+      const can = m.buyer.canFund();
+      assert.strictEqual(can.ok, false);
+      assert.strictEqual(m.buyer.status, 'expired');
+      assert.throws(() => m.buyer.markFunded({ txid: 'ab'.repeat(32) }), /cannot fund while expired/);
     });
 
     it('free rail: the reveal follows the blobs with no payment', function () {

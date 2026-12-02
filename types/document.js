@@ -44,7 +44,6 @@
 
 const crypto = require('crypto');
 const { secp256k1 } = require('@noble/curves/secp256k1.js');
-const taggedHash = require('./hash256').tagged;
 const { ecdhSharedX } = require('../functions/groupChatSeal');
 
 const {
@@ -61,6 +60,8 @@ const State = require('./state');
 // exactly the number of sealed plaintext chunks in a 2^32 − 1 byte file.
 const DEFAULT_BLOB_CHUNK_BYTES = DOCUMENT_CHUNK_BYTES;
 const SEALED_BLOB_CHUNK_BYTES = DOCUMENT_SEALED_CHUNK_BYTES;
+/** `exchange` on a public listing: buy through `types/documentExchange` v1. */
+const DOCUMENT_EXCHANGE_LISTING_VERSION = 1;
 
 const BLOB_INDEX_TYPE = 'DocumentBlobIndex';
 const BLOB_MERKLE_ALGO = 'DocumentTree';
@@ -1141,61 +1142,32 @@ class Document extends State {
   // ---------------------------------------------------------------------
 
   /**
-   * `P2P_INVENTORY_RESPONSE` item — hash-only. `contentHashHex` on each blob is
-   * the per-blob payment hash so one HTLC per blob (and multi-seller plans) work
-   * with the existing `Book`.
-   * A full list lets the buyer recompute the root (`verifyOfferLeaves`); a
-   * subset (`indexes`) carries an inclusion proof per blob instead.
+   * Public listing (`P2P_INVENTORY_RESPONSE` item) for a sealed document:
+   * its id, byte size, blob count, and price, nothing else. Hashes, payment
+   * hashes, and IVs are only ever sent inside a negotiated exchange
+   * (`types/documentExchange`), re-keyed for that one buyer.
    * @param {Object} [opts]
    * @param {number} [opts.rateSats] Per-blob ask.
    * @param {string} [opts.documentId]
-   * @param {number[]} [opts.indexes] Subset of blob indexes.
-   * @param {boolean} [opts.proofs] Attach proofs even to a full list.
    * @param {number} [opts.creditRateSats] Per-blob price on the credit rail
-   *   (pay after verify over a channel); advertised with `paymentModes`.
+   *   (pay after the blobs open, over a channel); advertised with `paymentModes`.
    * @returns {Object}
    */
   inventoryItem (opts = {}) {
     const rateSats = Math.max(0, Math.floor(Number(opts.rateSats) || 0));
     const creditRateSats = Number(opts.creditRateSats) > 0 ? Math.floor(Number(opts.creditRateSats)) : null;
-    const id = opts.documentId || this._meta.documentId;
-    const want = Array.isArray(opts.indexes) ? new Set(opts.indexes.map(Number)) : null;
-    const withProofs = !!want || opts.proofs === true;
     const item = {
-      id,
+      id: opts.documentId || this._meta.documentId,
+      size: this._meta.size,
+      blobTotal: this._meta.blobTotal,
       rateSats,
       sealed: this._meta.sealed,
-      merkleRootHex: this._meta.merkleRootHex,
-      blobTotal: this._meta.blobTotal,
-      chunkBytes: this._meta.chunkBytes,
-      size: this._meta.size,
-      perBlob: this._meta.sealed,
-      network: 'bitcoin',
-      blobs: this._blobs.filter((b) => !want || want.has(b.index)).map((b) => {
-        const pay = this.paymentHashFor(b.index);
-        const out = {
-          index: b.index,
-          total: b.total,
-          blobHashHex: b.blobHashHex,
-          size: b.size,
-          rateSats,
-          contentHash: pay,
-          contentHashHex: pay
-        };
-        // Public (it rides every unpaid frame); lets buyers pin it.
-        if (b.iv) out.iv = b.iv;
-        if (withProofs) {
-          const proof = this.proofFor(b.index);
-          if (proof) out.proof = proof;
-        }
-        return out;
-      })
+      exchange: DOCUMENT_EXCHANGE_LISTING_VERSION
     };
     if (creditRateSats != null && this._meta.sealed) {
       item.creditRateSats = creditRateSats;
       item.paymentModes = ['htlc', 'credit'];
     }
-    if (this._meta.publisher) item.publisher = this._meta.publisher;
     return item;
   }
 
@@ -3183,6 +3155,7 @@ Document.createBlobBatch = createBlobBatch;
 Document.isWellFormedBlobBatch = isWellFormedBlobBatch;
 Document.openBlobBatch = openBlobBatch;
 Document.SCHEME = SCHEME;
+Document.EXCHANGE_LISTING_VERSION = DOCUMENT_EXCHANGE_LISTING_VERSION;
 Document.SEALED_SCHEMES = SEALED_SCHEMES;
 Document.wrapBlobKey = wrapBlobKey;
 Document.unwrapBlobKey = unwrapBlobKey;

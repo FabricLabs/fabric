@@ -219,6 +219,10 @@ class Watchtower extends Service {
       // Registered clients may use the whole tower except what sessions hold;
       // sessions never take more than their pool.
       if (this._filings.size >= this.settings.maxFilings) throw new Error('Watchtower: tower filing cap');
+    } else if (sessionOnly && !this._sessionFilings.has(id) && this._sessionFilings.size >= this.settings.maxSessionFilings) {
+      // A registered filing replaced through a session enters the session
+      // pool: it needs room there. Same-class fee updates never do.
+      throw new Error('Watchtower: session filing cap');
     }
     const stored = {
       type: TYPE,
@@ -283,9 +287,9 @@ class Watchtower extends Service {
       type: 'WatchtowerState',
       version: 1,
       filings: [...this._filings.values()],
-      // Clients admitted by a session when they filed; on import they are
-      // re-admitted the same way and stay in the session pool.
-      sessionClients: [...new Set([...this._sessionFilings].map((id) => id.split('|')[0]))]
+      // Exactly the filings admitted by a session (`client|hint`); on import
+      // only these rows are re-admitted that way and rejoin the session pool.
+      sessionFilings: [...this._sessionFilings]
     };
   }
 
@@ -297,10 +301,11 @@ class Watchtower extends Service {
    */
   import (snapshot = {}) {
     const list = snapshot && Array.isArray(snapshot.filings) ? snapshot.filings : [];
-    const sessions = new Set(snapshot && Array.isArray(snapshot.sessionClients) ? snapshot.sessionClients : []);
+    const sessions = new Set(snapshot && Array.isArray(snapshot.sessionFilings) ? snapshot.sessionFilings.map((id) => String(id).toLowerCase()) : []);
     for (const row of list) {
       const client = Key.pubkeyXOnly(row && row.pubkey);
-      const opts = client && sessions.has(client) ? { sessionPubkey: client } : {};
+      const id = client ? `${client}|${String((row && row.hint) || '').toLowerCase()}` : null;
+      const opts = id && sessions.has(id) ? { sessionPubkey: client } : {};
       try { this.file(row, opts); } catch (_) { /* drop malformed, unregistered, or over-cap rows */ }
     }
     return this._filings.size;

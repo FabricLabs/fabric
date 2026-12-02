@@ -142,6 +142,47 @@ describe('@fabric/core/types/peer inbound admission', function () {
       assert.deepStrictEqual(dialed.sort(), ['198.51.100.1:7777', 'outside.example:7777']);
     });
 
+    it('classifies every spelling of an IPv6 address the same way', function () {
+      const peer = offlinePeer();
+      const from = '203.0.113.5:7777';
+      for (const host of ['::ffff:7f00:1', '0:0:0:0:0:ffff:127.0.0.1', '0:0:0:0:0:0:0:1', '0000::0001', '::ffff:a9fe:a9fe', '::ffff:c0a8:1', '::7f00:1', '64:ff9b::a00:1', '2002:c0a8:101::1', '0:0:0:0:0:0:0:0', 'FE80:0::1', '[::ffff:10.0.0.1]', 'fe80::1%eth0']) {
+        assert.strictEqual(queued(peer, host, from), false, host);
+      }
+      assert.strictEqual(queued(peer, '2606:4700::1111', from), true);
+      assert.strictEqual(queued(peer, '::ffff:8.8.4.4', from), true);
+    });
+
+    it('dials the address the lookup checked, not the name again', async function () {
+      const dns = require('dns');
+      const original = dns.lookup;
+      const dialed = [];
+      const peer = offlinePeer();
+      peer._connect = (addr, opts) => dialed.push([addr, opts && opts.address]);
+      try {
+        dns.lookup = (host, opts, cb) => cb(null, [{ address: '93.184.216.34', family: 4 }]);
+        peer._dialPeeringCandidate('rebind.example:7777', 'rebind.example', { origin: '203.0.113.5:7777' });
+        await new Promise((resolve) => setImmediate(resolve));
+      } finally {
+        dns.lookup = original;
+      }
+      assert.deepStrictEqual(dialed, [['rebind.example:7777', '93.184.216.34']]);
+    });
+
+    it('a queued learned candidate keeps its origin after other candidates leave the queue', function () {
+      const peer = offlinePeer({ peering: { maxCandidates: 2 } });
+      const dialed = [];
+      peer._connect = (addr) => dialed.push(addr);
+      // Queued before the filter could know better (e.g. a policy change):
+      // provenance must still be checked at dial time.
+      peer._enqueuePeeringCandidate('198.51.100.40', 7777, { origin: '203.0.113.5:7777', learned: true });
+      peer.candidates[0].host = '10.0.0.40';
+      peer._enqueuePeeringCandidate('198.51.100.41', 7777, { origin: '203.0.113.5:7777', learned: true });
+      peer.candidates.splice(1, 1);
+      peer._enqueuePeeringCandidate('198.51.100.42', 7777, { origin: '203.0.113.5:7777', learned: true });
+      peer._fillPeerSlots();
+      assert.ok(!dialed.some((a) => a.startsWith('10.0.0.40')), JSON.stringify(dialed));
+    });
+
     it('a local caller may queue any address; only network-learned candidates are filtered', function () {
       const peer = offlinePeer();
       peer._enqueuePeeringCandidate('127.0.0.1', 7777);

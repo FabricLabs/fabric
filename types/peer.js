@@ -494,26 +494,74 @@ function isLoopbackHost (host) {
  */
 function classifyPeerHost (host) {
   let h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
-  if (mapped) h = mapped[1];
   if (h === 'localhost' || h.endsWith('.localhost')) return 'loopback';
   const kind = net.isIP(h);
-  if (kind === 4) {
-    const [a, b] = h.split('.').map(Number);
-    if (a === 127) return 'loopback';
-    if (a === 0 || a >= 224) return 'unroutable';
-    if (a === 169 && b === 254) return 'linklocal';
-    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127)) return 'private';
-    return 'public';
-  }
-  if (kind === 6) {
-    if (h === '::1') return 'loopback';
-    if (h === '::' || /^ff/.test(h)) return 'unroutable';
-    if (/^fe[89ab]/.test(h)) return 'linklocal';
-    if (/^f[cd]/.test(h)) return 'private';
-    return 'public';
-  }
+  if (kind === 4) return classifyIPv4(h);
+  if (kind === 6) return classifyIPv6(ipv6Groups(h));
   return 'hostname';
+}
+
+/**
+ * @param {string} h dotted-quad IPv4 (already validated by `net.isIP`)
+ * @returns {string} see {@link classifyPeerHost}
+ * @private
+ */
+function classifyIPv4 (h) {
+  const [a, b] = h.split('.').map(Number);
+  if (a === 127) return 'loopback';
+  if (a === 0 || a >= 224) return 'unroutable';
+  if (a === 169 && b === 254) return 'linklocal';
+  if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127)) return 'private';
+  return 'public';
+}
+
+/**
+ * Parse an IPv6 literal (validated by `net.isIP`) into its eight 16-bit
+ * groups, whatever the spelling: compressed or expanded, with leading zeros,
+ * a zone id, or a dotted IPv4 tail. Equivalent spellings give equal groups.
+ * @param {string} h
+ * @returns {number[]}
+ * @private
+ */
+function ipv6Groups (h) {
+  let s = String(h).split('%')[0];
+  const tail = /^(.*:)(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(s);
+  if (tail) {
+    const q = tail.slice(2).map(Number);
+    s = `${tail[1]}${((q[0] << 8) | q[1]).toString(16)}:${((q[2] << 8) | q[3]).toString(16)}`;
+  }
+  const compressed = s.includes('::');
+  const [head, rest] = compressed ? s.split('::') : [s, ''];
+  const left = head ? head.split(':') : [];
+  const right = rest ? rest.split(':') : [];
+  const fill = compressed ? Array(Math.max(0, 8 - left.length - right.length)).fill('0') : [];
+  return left.concat(fill, right).slice(0, 8).map((g) => parseInt(g || '0', 16) || 0);
+}
+
+/**
+ * Classify parsed IPv6 groups. Addresses that carry an IPv4 address
+ * (IPv4-mapped `::ffff:0:0/96`, IPv4-compatible `::/96`, NAT64
+ * `64:ff9b::/96`, 6to4 `2002::/16`) take the embedded address's class, so
+ * `::ffff:7f00:1` is loopback and `::ffff:a9fe:a9fe` is link-local.
+ * @param {number[]} g eight groups
+ * @returns {string}
+ * @private
+ */
+function classifyIPv6 (g) {
+  const v4 = (hi, lo) => classifyIPv4(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+  const zero = (from, to) => g.slice(from, to).every((x) => x === 0);
+  if (zero(0, 8)) return 'unroutable';
+  if (zero(0, 7) && g[7] === 1) return 'loopback';
+  if (zero(0, 5) && g[5] === 0xffff) return v4(g[6], g[7]);
+  if (zero(0, 6)) return v4(g[6], g[7]);
+  if (g[0] === 0x64 && g[1] === 0xff9b && zero(2, 6)) return v4(g[6], g[7]);
+  if (g[0] === 0x2002) return v4(g[1], g[2]);
+  if ((g[0] & 0xff00) === 0xff00) return 'unroutable';
+  if (g[0] === 0x100 && zero(1, 4)) return 'unroutable';
+  if ((g[0] & 0xffc0) === 0xfe80) return 'linklocal';
+  if ((g[0] & 0xffc0) === 0xfec0) return 'private';
+  if ((g[0] & 0xfe00) === 0xfc00) return 'private';
+  return 'public';
 }
 const crypto = require('crypto');
 const { Level } = require('level');
@@ -684,7 +732,6 @@ const {
   isWellFormedBlobQuote,
   isWellFormedBlobBatch,
   openBlobBatch,
-  prepareSealedSale,
   advertiseSealedDocument,
   buildKeyRevealMessage,
   isWellFormedKeyReveal,
@@ -1930,10 +1977,12 @@ class Peer extends Service {
       : '';
     // Omit empty pubkey — callers historically expect `{ host, port }` when unknown.
     const candidate = { host: normalizedHost, port: normalizedPort };
-    if (!this._candidateOrigins) this._candidateOrigins = new Map();
-    if (meta.learned) this._candidateOrigins.set(key, meta.origin ? String(meta.origin) : null);
-    else this._candidateOrigins.delete(key);
-    while (this._candidateOrigins.size > max) this._candidateOrigins.delete(this._candidateOrigins.keys().next().value);
+    // Provenance rides with this exact candidate object (it leaves with it),
+    // so a learned candidate can never lose its origin and pass as local.
+    if (meta.learned) {
+      if (!this._candidateOrigins) this._candidateOrigins = new WeakMap();
+      this._candidateOrigins.set(candidate, { origin: meta.origin ? String(meta.origin) : null });
+    }
     if (pubkey) candidate.pubkey = pubkey;
     if (verifiedPubkey) candidate.verifiedPubkey = verifiedPubkey;
     this.candidates.push(candidate);
@@ -2883,8 +2932,11 @@ class Peer extends Service {
   /**
    * Open a Fabric connection to the target address and initiate the Fabric Protocol.
    * @param {String} target Target address.
+   * @param {Object} [opts]
+   * @param {string} [opts.address] IP address to open the socket to instead of
+   * resolving `target`'s host again (a lookup already checked it).
    */
-  _connect (target) {
+  _connect (target, opts = {}) {
     if (!target || typeof target !== 'string') {
       this.emit('error', '[FABRIC:PEER:_connect] target must be a non-empty string');
       return;
@@ -2953,7 +3005,8 @@ class Peer extends Service {
       this._upsertPeerRegistry(target, { address: target });
 
       // Set up the NOISE socket
-      socket = net.createConnection(url.port || P2P_PORT, host);
+      const dialHost = opts && opts.address && net.isIP(String(opts.address)) ? String(opts.address) : host;
+      socket = net.createConnection(url.port || P2P_PORT, dialHost);
     } catch (err) {
       if (this._outboundDialTargets) this._outboundDialTargets.delete(target);
       throw err;
@@ -3400,7 +3453,15 @@ class Peer extends Service {
    * @private
    */
   _dialPeeringCandidate (addr, host, learned) {
-    if (!learned || classifyPeerHost(host) !== 'hostname') return this._connect(addr);
+    if (!learned) return this._connect(addr);
+    if (classifyPeerHost(host) !== 'hostname') {
+      const allowed = this._peeringTargetAllowed(host, learned.origin);
+      if (!allowed.ok) {
+        this.emit('warning', `[FABRIC:PEER] Skipping peering candidate ${addr}: ${allowed.reason}`);
+        return;
+      }
+      return this._connect(addr);
+    }
     dns.lookup(host, { all: true }, (err, addresses) => {
       if (err || !Array.isArray(addresses) || !addresses.length) {
         this.emit('warning', `[FABRIC:PEER] Skipping peering candidate ${addr}: ${err ? err.code || err.message : 'no address'}`);
@@ -3413,7 +3474,9 @@ class Peer extends Service {
           return;
         }
       }
-      this._connect(addr);
+      // Dial the checked address: a second lookup by the socket could
+      // answer differently (DNS rebinding). The name stays the slot key.
+      this._connect(addr, { address: addresses[0].address });
     });
   }
 
@@ -3470,8 +3533,8 @@ class Peer extends Service {
           continue;
         }
         this._candidateRetryAt.set(addr, now + retryAfter);
-        const learned = this._candidateOrigins && this._candidateOrigins.has(addr);
-        this._dialPeeringCandidate(addr, host, learned ? { origin: this._candidateOrigins.get(addr) } : null);
+        const learned = (this._candidateOrigins && this._candidateOrigins.get(candidate)) || null;
+        this._dialPeeringCandidate(addr, host, learned);
       } catch (exception) {
         this.emit('error', `Unable to fill open peer slot ${i}: ${exception}`);
       }
@@ -5543,8 +5606,7 @@ class Peer extends Service {
   _respondInventoryFromLocalDocuments (message, origin) {
     if (!origin || !origin.name) return false;
     const req = message.object || {};
-    const docs = this._state.content.documents;
-    if (!docs || typeof docs !== 'object') return false;
+    const docs = (this._state.content.documents && typeof this._state.content.documents === 'object') ? this._state.content.documents : {};
 
     if (req.offerBtc === true) {
       const rates = this._state.content.documentRates || {};
@@ -5561,6 +5623,8 @@ class Peer extends Service {
         const parsed = this._buildDocumentParsedForPublish(docId, body);
         const rateSats = Object.prototype.hasOwnProperty.call(rates, docId) ? rates[docId] : 0;
         if (maxSats != null && Number.isFinite(maxSats) && rateSats > maxSats) continue;
+        // Priced documents are listed (hash-free) with the sealed ones below.
+        if (this._getSealedBlobDocument(docId)) continue;
         const sealedMeta = this._getDocumentSealedMeta(docId);
         const bodyBuf = this.getDocumentBuffer(docId) || Buffer.alloc(0);
         const advertiseBuf = sealedMeta ? sealedMeta.ciphertext : bodyBuf;
@@ -5906,8 +5970,12 @@ class Peer extends Service {
    * Wire one exchange's outbound bodies and ciphertexts to its peer.
    * @private
    */
-  _bindExchange (exchange, peerAddress) {
-    exchange.on('send', (body) => this._writeExchangeFrame(peerAddress, 'DOCUMENT_EXCHANGE', body));
+  _bindExchange (exchange, peerAddress, row = null) {
+    exchange.on('send', (body) => {
+      const sent = this._writeExchangeFrame(peerAddress, 'DOCUMENT_EXCHANGE', body);
+      if (row) row.lastSendOk = sent !== false;
+      return sent;
+    });
     exchange.on('deliver', (d) => this._writeExchangeFrame(peerAddress, 'DOCUMENT_EXCHANGE_BLOB', {
       exchangeId: d.exchangeId,
       index: d.index,
@@ -5993,6 +6061,16 @@ class Peer extends Service {
       }
       // The host checks the payment (L1 HTLC, channel HTLC, credit transfer)
       // before revealing; see revealDocumentExchange / documentExchangePreimage.
+      // Credit completes only once the ledger shows the transfer: the
+      // `sealedBlobCreditSettled(ref)` hook here, or confirmDocumentExchangeCredit later.
+      if (ex.terms.rail === 'credit' && ex.status === 'revealed' && typeof this.settings.sealedBlobCreditSettled === 'function') {
+        let settled = false;
+        try {
+          const r = this.settings.sealedBlobCreditSettled({ ref: exchangeId, exchangeId, priceSats: ex.terms.priceSats, creditRef: out.funded && out.funded.creditRef, origin: peerAddress });
+          settled = r === true || !!(r && r.ok === true);
+        } catch (_) {}
+        if (settled) ex.confirmCredit();
+      }
       this.emit('documentExchangeFunded', { exchangeId, rail: ex.terms.rail, funded: out.funded, terms: ex.terms, origin: peerAddress, complete: ex.status === 'complete' });
     }
   }
@@ -6016,14 +6094,19 @@ class Peer extends Service {
     const doc = this._getSealedBlobDocument(open.documentId);
     if (!doc) return abortRaw('document not held');
     const rate = this._sealedBlobPriceSats(open.documentId);
+    const credit = this._sealedBlobCreditTerms(open.documentId);
+    // A credit-only listing (no base rate) is priced, never free.
+    const priced = rate > 0 || !!(credit && credit.rateSats > 0);
     let priceSats = rate * open.blobs.length;
-    if (open.rail === 'free' && priceSats > 0) return abortRaw('this document is not free');
-    if (open.rail !== 'free' && priceSats === 0) return abortRaw('this document is free: use the free rail');
+    if (open.rail === 'free' && priced) return abortRaw('this document is not free');
+    if (open.rail !== 'free' && !priced) return abortRaw('this document is free: use the free rail');
+    if ((open.rail === 'htlc' || open.rail === 'channel') && rate <= 0) return abortRaw('this document is sold on credit only');
     if (open.rail === 'credit') {
-      const credit = this._sealedBlobCreditTerms(open.documentId);
       const hook = this.settings.sealedBlobCredit;
       if (!credit || typeof hook !== 'function') return abortRaw('no credit on this document');
       priceSats = credit.rateSats * open.blobs.length;
+      // Before the hook: a refused open must not leave credit reserved.
+      if (priceSats > open.maxSats) return abortRaw('price is above maxSats');
       const row = this.peers && this.peers[peerAddress];
       const request = { buyer: peerAddress, buyerPubkey: (row && row.publicKey) || null, documentId: open.documentId, blobIndexes: open.blobs.slice(), priceSats, ref: open.exchangeId, limitSats: credit.limitSats };
       let ok = false;
@@ -6039,7 +6122,7 @@ class Peer extends Service {
     const exchange = new DocumentExchange({ role: 'seller', key: this._exchangeKey() });
     const row = { exchange, role: 'seller', peer: peerAddress, created: Date.now() };
     this._documentExchanges.set(open.exchangeId, row);
-    this._bindExchange(exchange, peerAddress);
+    this._bindExchange(exchange, peerAddress, row);
     const plaintextFor = (index) => {
       const leaf = doc.blob(index);
       const ct = doc.bytesFor(index);
@@ -6089,8 +6172,13 @@ class Peer extends Service {
       // Bind before start so the open goes out on `send`.
       const id = { value: null };
       exchange.once('send', (b) => { id.value = b.exchangeId; this._documentExchanges.set(b.exchangeId, row); });
-      this._bindExchange(exchange, peerAddress);
+      this._bindExchange(exchange, peerAddress, row);
       exchange.start(params);
+      if (row.lastSendOk === false) {
+        // The seller never got the open: no row for an exchange that never began.
+        if (id.value) this._documentExchanges.delete(id.value);
+        return { ok: false, error: 'open not sent (connection refused the frame)' };
+      }
       return { ok: true, exchangeId: id.value };
     } catch (err) {
       return { ok: false, error: err.message };
@@ -6127,6 +6215,9 @@ class Peer extends Service {
       priceSats: ex.terms.priceSats,
       blobs,
       paid: opened.paid,
+      // The buyer's own secret: lets its channel host fulfil the HTLC it offered.
+      secretHex: opened.secretHex,
+      paymentHashHex: ex.terms.paymentHashHex,
       origin: row.peer
     });
   }
@@ -6158,6 +6249,32 @@ class Peer extends Service {
     } catch (err) {
       return { ok: false, error: err.message };
     }
+  }
+
+  /**
+   * Buyer: may new funding for this exchange start now (all ciphertexts held,
+   * terms not expired)? Check before committing funds.
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  canFundDocumentExchange (exchangeId) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    return row.exchange.canFund();
+  }
+
+  /**
+   * Seller on the credit rail: the ledger shows the buyer's transfer for
+   * this exchange; complete it.
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  confirmDocumentExchangeCredit (exchangeId) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'seller') return { ok: false, error: 'unknown exchange' };
+    const out = row.exchange.confirmCredit();
+    if (out.ok) this.emit('documentExchangeCreditSettled', { exchangeId: row.exchange.exchangeId, origin: row.peer });
+    return out;
   }
 
   /**
@@ -6214,20 +6331,71 @@ class Peer extends Service {
 
   /**
    * Seller: the HTLC preimage for an exchange, by payment hash — for a
-   * channel host's `preimageFor`, or to claim the L1 HTLC. Only for a funded
-   * exchange, and only when the HTLC pays at least the agreed price.
+   * channel host's `preimageFor`, or to claim the L1 HTLC. Given
+   * `amountSats`, the caller vouches that an HTLC paying that much to this
+   * hash is committed (a channel HTLC, or a confirmed L1 output): the secret
+   * is released when it covers the price, even before the buyer's funded
+   * notice. Without it, only after that notice.
    * @param {string} paymentHashHex
-   * @param {Object} [opts] `{ amountSats }` what the HTLC pays
+   * @param {Object} [opts] `{ amountSats }` what the committed HTLC pays
    * @returns {string|null}
    */
   documentExchangePreimage (paymentHashHex, opts = {}) {
     const ph = String(paymentHashHex || '').toLowerCase();
     for (const row of this._documentExchanges.values()) {
       if (row.role !== 'seller' || row.exchange.paymentHashHex !== ph) continue;
-      if (opts.amountSats != null && Number(opts.amountSats) < row.exchange.priceSats) return null;
-      return row.exchange.preimage();
+      const ex = row.exchange;
+      if (opts.amountSats != null) {
+        if (Number(opts.amountSats) < ex.priceSats) return null;
+        if (['quoted', 'funded', 'revealed', 'complete'].includes(ex.status)) return ex.export().secretHex;
+        return null;
+      }
+      return ex.preimage();
     }
     return null;
+  }
+
+  /**
+   * Snapshot of every unfinished exchange, for the host to persist and hand
+   * back to {@link Peer#importDocumentExchanges} after a restart. It holds
+   * the seller's secrets and the buyer's ciphertexts: store it as sensitive.
+   * Without it a buyer that restarts after funding keeps its HTLC but loses
+   * the ciphertext the revealed secret would open.
+   * @returns {Object} `{ type: 'DocumentExchanges', exchanges: [{ peer, created, state }] }`
+   */
+  exportDocumentExchanges () {
+    const finished = ['complete', 'fraud', 'aborted', 'expired'];
+    const exchanges = [];
+    for (const row of this._documentExchanges.values()) {
+      if (finished.includes(row.exchange.status)) continue;
+      exchanges.push({ peer: row.peer, created: row.created, state: row.exchange.export() });
+    }
+    return { type: 'DocumentExchanges', version: 1, exchanges };
+  }
+
+  /**
+   * Restore exchanges from {@link Peer#exportDocumentExchanges}. Each one is
+   * rebound to its peer address; frames for it are handled again once that
+   * peer is connected under the same address.
+   * @param {Object} snapshot
+   * @returns {number} exchanges restored
+   */
+  importDocumentExchanges (snapshot = {}) {
+    const list = snapshot && Array.isArray(snapshot.exchanges) ? snapshot.exchanges : [];
+    let n = 0;
+    for (const item of list) {
+      try {
+        const exchange = DocumentExchange.import(item.state, { key: this._exchangeKey() });
+        const id = exchange.exchangeId;
+        if (!id || this._documentExchanges.has(id)) continue;
+        this._documentExchanges.set(id, { exchange, role: exchange.role, peer: String(item.peer), created: Number(item.created) || Date.now() });
+        this._bindExchange(exchange, String(item.peer));
+        n++;
+      } catch (err) {
+        this.emit('warning', `[FABRIC:PEER] could not restore a document exchange: ${err.message}`);
+      }
+    }
+    return n;
   }
 
   /**
@@ -6449,8 +6617,6 @@ class Peer extends Service {
     const reg = this._state.content.documentSealedBlobs || {};
     const rates = this._state.content.documentRates || {};
     const maxSats = req.maxSats;
-    const wantBlob = /^[0-9a-f]{64}$/i.test(String(req.blobHashHex || '')) ? String(req.blobHashHex).toLowerCase() : null;
-    const wantRoot = /^[0-9a-f]{64}$/i.test(String(req.merkleRootHex || '')) ? String(req.merkleRootHex).toLowerCase() : null;
     const items = [];
     for (const docId of Object.keys(reg)) {
       const doc = Document.fromRecord(reg[docId].record);
@@ -6458,25 +6624,8 @@ class Peer extends Service {
       const credit = this._sealedBlobCreditTerms(docId);
       const cheapest = credit ? Math.min(rateSats || Infinity, credit.rateSats) : rateSats;
       if (maxSats != null && Number.isFinite(maxSats) && cheapest > maxSats) continue;
-      if (wantRoot && String(doc.merkleRootHex || '').toLowerCase() !== wantRoot) continue;
-      let indexes;
-      if (wantBlob) {
-        indexes = doc.blobs.filter((b) => b.blobHashHex === wantBlob).map((b) => b.index);
-        if (!indexes.length) continue;
-      }
-      // A subset carries an inclusion proof per blob.
-      const item = doc.inventoryItem({ documentId: docId, rateSats, indexes, creditRateSats: credit && credit.rateSats });
-      if (this.settings.attachInventoryHtlc && rateSats > 0) {
-        try {
-          for (const b of item.blobs) {
-            const htlc = this._attachHtlcOfferToItem({ id: `${docId}#${b.index}` }, req, b.contentHashHex, rateSats);
-            if (htlc) b.htlc = htlc;
-          }
-        } catch (e) {
-          this.emit('warning', `[FABRIC:PEER] inventory HTLC attach failed for ${docId}: ${e.message}`);
-        }
-      }
-      items.push(item);
+      // Public: id, size, blob count, price. Everything else is negotiated.
+      items.push(doc.inventoryItem({ documentId: docId, rateSats, creditRateSats: credit && credit.rateSats }));
     }
     return items;
   }
@@ -6550,8 +6699,12 @@ class Peer extends Service {
    */
   _sendP2pFileSendToPeer (documentId, peerAddress, opts = {}) {
     if (!isWireDocumentId(documentId)) return false;
-    const sealedBlobDoc = this._getSealedBlobDocument(documentId);
-    if (sealedBlobDoc) return this._sendSealedBlobsToPeer(sealedBlobDoc, documentId, peerAddress, opts);
+    // A sealed document is sold only through a negotiated exchange: its
+    // stored ciphertext, hashes, and keys never go out as such.
+    if (this._getSealedBlobDocument(documentId)) {
+      this.emit('documentRequestRefused', { documentId, peerAddress, reason: 'sold through a document exchange (openDocumentExchange)' });
+      return false;
+    }
     const span = this._documentSpan(documentId);
     if (span) return this._sendSpanToPeer(span, documentId, peerAddress, opts);
     const docs = this._state.content.documents;
@@ -7962,6 +8115,8 @@ class Peer extends Service {
    * @private
    */
   _sendSealedBlobQuote (documentId, blobIndex, peerAddress, opts = {}) {
+    // Static per-blob quotes are retired: sales are negotiated exchanges.
+    if (this._getSealedBlobDocument(documentId)) return null;
     const conn = peerAddress && this.connections[peerAddress];
     if (!conn || !conn._writeFabric) return null;
     const out = this.quoteSealedBlob({ documentId, blobIndex });
@@ -7984,6 +8139,7 @@ class Peer extends Service {
    * @returns {Object|null}
    */
   _sendSealedBlobBatch (documentId, start, end, peerAddress, opts = {}) {
+    if (this._getSealedBlobDocument(documentId)) return null;
     const conn = peerAddress && this.connections[peerAddress];
     if (!conn || !conn._writeFabric) return null;
     const out = this.quoteSealedBatch({ documentId, start, end, amountSats: opts.amountSats, maxSats: opts.maxSats });
@@ -8230,20 +8386,21 @@ class Peer extends Service {
     this._state.content.documents[documentId] = body;
     this._state.content.documentRates[documentId] = rateSats;
 
-    // Priced docs: seal plaintext; HTLC payment hash = SHA256(content key).
+    delete this._state.content.documentSealed[documentId];
+    delete this._state.content.documentContentKeys[documentId];
+
+    // Priced docs are sealed with random blob keys and sold only through
+    // negotiated exchanges. Nothing derived from the content is published:
+    // the listing names the id, size, blob count, and price.
     if (rateSats > 0 && this.settings.sealPricedDocuments !== false) {
-      const sale = prepareSealedSale(Buffer.from(body, 'utf8'));
-      this._state.content.documentSealed[documentId] = {
-        ciphertextBase64: sale.ciphertext.toString('base64'),
-        paymentHashHex: sale.paymentHashHex,
-        encryption: sale.encryption,
-        plaintextSha256: sale.plaintextSha256
-      };
-      this._state.content.documentContentKeys[documentId] = sale.keyHex;
-    } else {
-      delete this._state.content.documentSealed[documentId];
-      delete this._state.content.documentContentKeys[documentId];
+      const doc = Document.seal(Buffer.from(body, 'utf8'));
+      const perBlob = Math.max(HTLC_MINIMUM_SATS, Math.ceil(rateSats / Math.max(1, doc.blobTotal)));
+      this.commit();
+      const out = this.publishSealedDocument(doc, { rateSats: perBlob, documentId });
+      if (!out.ok) this.emit('warning', `[FABRIC:PEER] could not list ${documentId} for exchange: ${out.error}`);
+      return out.ok;
     }
+    this._forgetSealedBlobDocument(documentId);
 
     this.commit();
 

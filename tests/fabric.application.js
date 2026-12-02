@@ -17,6 +17,22 @@ describe('@fabric/core/types/service (FabricShell)', function () {
       assert.equal(typeof FabricShell, 'function');
     });
 
+    it('keeps the encrypted store in memory when no key is configured, and keys it from a seed', function () {
+      const saved = process.env.FABRIC_SEED;
+      delete process.env.FABRIC_SEED;
+      try {
+        const bare = new FabricShell();
+        assert.strictEqual(bare.store.settings.persistent, false, 'a random, unsaved node key never writes to disk');
+        const seed = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+        const a = new FabricShell({ seed, path: './stores/test-shell-a' });
+        const b = new FabricShell({ seed, path: './stores/test-shell-b' });
+        assert.notStrictEqual(a.store.settings.persistent, false);
+        assert.strictEqual(a.store.codec.key.pubkey, b.store.codec.key.pubkey, 'the same seed gives the same codec key on every run');
+      } finally {
+        if (saved !== undefined) process.env.FABRIC_SEED = saved;
+      }
+    });
+
     it('has a normal lifecycle', async function () {
       const app = new FabricShell();
       await app.start();

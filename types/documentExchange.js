@@ -22,12 +22,23 @@
  *    fulfil, or `DocumentExchangeReveal`. The buyer derives every `K'_i` and
  *    opens what it already holds.
  *
- * This is a fair exchange: the buyer pays only for ciphertext it holds and
- * the terms commit to, and the payment releases exactly the secret that opens
- * it. If a blob does not open, the signed terms, `S`, and that ciphertext are
- * a {@link DocumentExchange.verifyFraud} proof anyone can check. A blob is
+ * What it guarantees: delivery of decryptable committed ciphertext. The
+ * buyer pays only for ciphertext it holds and the terms commit to, and the
+ * payment releases exactly the secret that opens it. If a blob does not open,
+ * the signed terms, `S`, and that ciphertext are a
+ * {@link DocumentExchange.verifyFraud} proof anyone can check. It does **not**
+ * prove the plaintext is the document the buyer asked for: public listings
+ * carry no content hash, so a seller could commit to other bytes. That
+ * binding needs a commitment the buyer already trusts (a signed revision, a
+ * pinned SHA-256): `Market#want(id, { sha256Hex })` checks the assembled
+ * document against it and rejects (and penalizes) a mismatch. A blob is
  * never encrypted the same way twice, so no two buyers (and no observer) see
  * the same hash for the same content.
+ *
+ * Credit: the buyer's signed funded notice is only a claim. A seller's
+ * exchange stays `revealed` until its host confirms the ledger transfer
+ * ({@link DocumentExchange#confirmCredit}). New funding is refused once the
+ * terms expire ({@link DocumentExchange#canFund}), even before `tick`.
  *
  * Bodies are JSON objects signed with BIP340 under the `Fabric/DocumentExchange`
  * tag over their canonical form without `signature`. The class below is the
@@ -697,14 +708,28 @@ class DocumentExchange extends EventEmitter {
   }
 
   /**
+   * Buyer: may new funding start now? Every ciphertext is held and the
+   * terms' deadline has not passed (an expired exchange expires here, even
+   * before `tick`). Call before committing funds. Settling an HTLC already
+   * funded is not new funding and does not go through this check.
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  canFund () {
+    if (this.role !== 'buyer') return fail('only a buyer funds');
+    if (this._state.status === 'delivered' && this._expired()) this._to('expired');
+    if (this._state.status !== 'delivered') return fail(`cannot fund while ${this._state.status}`);
+    return { ok: true };
+  }
+
+  /**
    * Buyer: record the payment and produce the funded notice. Only once every
    * ciphertext is held (pay for nothing you have not checked).
    * @param {Object} [details] `{ txid?, vout?, channelId?, htlcId?, creditRef? }`
    * @returns {Object} signed funded body (also emitted as `send`)
    */
   markFunded (details = {}) {
-    if (this.role !== 'buyer') throw new Error('only a buyer funds');
-    if (this._state.status !== 'delivered') throw new Error(`cannot fund while ${this._state.status}`);
+    const can = this.canFund();
+    if (!can.ok) throw new Error(can.error);
     const body = createFunded(Object.assign({ terms: this._state.terms }, details), this._priv);
     this._state.funded = body;
     this._to('funded');
@@ -832,10 +857,24 @@ class DocumentExchange extends EventEmitter {
     const read = readFunded(body, { terms: this._state.terms });
     if (!read.ok) return read;
     this._state.funded = read.funded;
-    // Credit: the secret went first; payment ends the exchange.
-    if (this._state.status === 'revealed') this._to('complete');
-    else this._to('funded');
+    // Credit: the secret went first. A signed notice says who claims to have
+    // paid, not that the transfer happened: the exchange stays `revealed`
+    // until the host confirms the ledger transfer (confirmCredit).
+    if (this._state.status !== 'revealed') this._to('funded');
     return read;
+  }
+
+  /**
+   * Seller on the credit rail: the host's ledger shows the buyer's transfer
+   * for this exchange; the exchange completes.
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  confirmCredit () {
+    if (this.role !== 'seller' || this._state.status !== 'revealed' || !this._state.terms || this._state.terms.rail !== 'credit') {
+      return fail(`no credit to confirm while ${this._state.status}`);
+    }
+    this._to('complete');
+    return { ok: true };
   }
 
   /**

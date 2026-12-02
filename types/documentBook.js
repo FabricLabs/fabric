@@ -843,6 +843,8 @@ class DocumentBook extends Book {
         // the chunk opened) next to the HTLC ask.
         creditRateSats: sealed && Number.isSafeInteger(Number(it.creditRateSats)) && Number(it.creditRateSats) > 0 ? Number(it.creditRateSats) : null,
         paymentModes: Array.isArray(it.paymentModes) ? it.paymentModes.filter((m) => m === 'htlc' || m === 'credit') : null,
+        // A public listing bought through a negotiated exchange (id, size, count, price only).
+        exchange: Number(it.exchange) === 1 && sealed,
         peerScore,
         latencyMs,
         hops,

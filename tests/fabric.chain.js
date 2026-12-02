@@ -437,6 +437,25 @@ describe('@fabric/core/types/chain', function () {
       await assert.rejects(() => new Chain({}).append(forged), /does not commit to this block/);
     });
 
+    it('refuses a recorded block whose payload changed under its original id', async function () {
+      const source = new Chain({});
+      const played = await source.generateBlock();
+      const applied = source.apply([{ op: 'add', path: '/paid', value: false }]).block;
+      // A playnet id covers only { parent, transactions }: added patches are not vouched for.
+      const padded = played.toRecord();
+      padded.data = { patches: [{ op: 'add', path: '/paid', value: true }] };
+      await assert.rejects(() => new Chain({}).append(padded), /does not commit to this block/);
+      // An apply() record whose patches changed no longer matches its digest.
+      const edited = JSON.parse(JSON.stringify(applied.toRecord()));
+      edited.data.patches[0].value = true;
+      await assert.rejects(() => new Chain({}).append(edited), /does not commit to this block/);
+      // Unchanged records still replay, and the folded state is the original.
+      const replay = new Chain({});
+      await replay.append(played.toRecord());
+      await replay.append(applied.toRecord());
+      assert.strictEqual(replay.document().content.paid, false);
+    });
+
     it('mines after apply() or a playnet block on a fresh chain', async function () {
       const afterApply = new Chain({ bits: 0x207fffff });
       afterApply.apply([{ op: 'add', path: '/x', value: 1 }]);

@@ -10,7 +10,6 @@ const { CliDocumentExchange } = require('../types/documentBook').exchange;
 const Challenge = require('../types/challenge');
 const Document = require('../types/document');
 const Peer = require('../types/peer');
-const Message = require('../types/message');
 const { HTLC_MINIMUM_SATS } = require('../constants');
 
 function keypair () {
@@ -282,24 +281,33 @@ describe('services/storage', function () {
     }), /spent/);
   });
 
-  it('a peer sells one chunk with no Hub process', function () {
-    const seller = new Peer({ listen: false, sealPricedDocuments: true });
+  it('a peer sells one chunk with no Hub process (negotiated exchange)', async function () {
+    const opts = { listen: false, networking: false, peersDb: null, upnp: false, peers: [] };
+    const seller = new Peer(opts);
+    const buyer = new Peer(opts);
+    for (const p of [seller, buyer]) p.on('warning', () => {});
+    seller.connections.buyer = { _writeFabric: (buf) => { setImmediate(() => buyer._handleFabricMessage(buf, { name: 'seller' }, null)); return true; } };
+    buyer.connections.seller = { _writeFabric: (buf) => { setImmediate(() => seller._handleFabricMessage(buf, { name: 'buyer' }, null)); return true; } };
+    seller.peers.buyer = { publicKey: buyer.key.pubkey };
+    buyer.peers.seller = { publicKey: seller.key.pubkey };
     const plain = crypto.randomBytes(100);
     const sealed = Document.seal(plain, { chunkBytes: 2048 });
     const pub = seller.publishSealedDocument(sealed, { rateSats: HTLC_MINIMUM_SATS });
     assert.strictEqual(pub.ok, true, pub.error);
-    const written = [];
-    seller.connections.buyer = { _writeFabric: (buf) => written.push(buf) };
-    assert.ok(seller._sendP2pFileSendToPeer(pub.documentId, 'buyer', {
-      revealKey: false,
-      settlementId: 's'
-    }));
-    const sends = written.map((buf) => Message.fromBuffer(buf)).filter((m) => m.type === 'P2P_FILE_SEND');
-    assert.ok(sends.length >= 1);
-    const parsed = Message.tryParseLegacyBody(sends[0]);
-    assert.strictEqual(parsed.ok, true);
-    assert.strictEqual(parsed.value.sealed, true);
-    assert.ok(parsed.value.body);
+    // The static path no longer sells sealed documents.
+    assert.ok(!seller._sendP2pFileSendToPeer(pub.documentId, 'buyer', { revealKey: false, settlementId: 's' }));
+    const blobs = sealed.blobs.map((b) => b.index);
+    const delivered = new Promise((resolve) => buyer.once('documentExchangeDelivered', resolve));
+    const opened = buyer.openDocumentExchange('seller', { documentId: pub.documentId, blobs, maxSats: HTLC_MINIMUM_SATS * blobs.length, rail: 'htlc' });
+    assert.ok(opened.ok, opened.error);
+    const ready = await delivered;
+    const funded = new Promise((resolve) => seller.once('documentExchangeFunded', resolve));
+    assert.ok(buyer.fundDocumentExchange(opened.exchangeId, { txid: 'cd'.repeat(32), vout: 0 }).ok);
+    await funded;
+    const secret = seller.documentExchangePreimage(ready.paymentHashHex, { amountSats: ready.priceSats });
+    const out = buyer.openDocumentExchangeWithSecret(ready.paymentHashHex, secret);
+    assert.ok(out.ok, out.error);
+    assert.ok(Buffer.concat(out.blobs.map((b) => b.plaintext)).equals(plain));
   });
 
   it('document-exchange CLI commit and sweep verbs call the storage service', async function () {

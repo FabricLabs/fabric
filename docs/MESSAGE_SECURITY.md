@@ -51,6 +51,7 @@ follows them cannot be made to sign something a site chose for it.
 | `Fabric/OracleAttestation` | Oracle attestations (peering capability, price quotes) |
 | `Fabric/FederationInvite` | Signed federation contract invites |
 | `Fabric/Token` | Signed capability tokens (`Token#toSignedString` payload JSON; `fabric-token-capability:1:<cap>` for `Token#sign`) — Hub admin tokens |
+| `Fabric/DocumentExchange` | Negotiated blob exchange bodies (`types/documentExchange`): open, terms, funded, reveal, abort |
 
 Add a tag there for every new purpose; do not reuse one whose strings could be
 confused with yours.

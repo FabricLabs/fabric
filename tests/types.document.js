@@ -11,7 +11,6 @@ const {
   BLOB_QUOTE_TYPE,
   SCHEME
 } = require('../types/document');
-const DocumentBook = require('../types/documentBook');
 const Message = require('../types/message');
 const { HTLC_MINIMUM_SATS } = require('../constants');
 const DocumentBlobTransferBook = require('../types/documentBook').DocumentBlobTransferBook;
@@ -26,10 +25,15 @@ const RATE = HTLC_MINIMUM_SATS;
 const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
 
 /** Frames a seller writes for `documentId` (ciphertext only, no key). */
+/**
+ * Sealed `P2P_FILE_SEND` frames as an old or hostile sender would write them.
+ * Sellers sell sealed documents only through negotiated exchanges now, but a
+ * buyer still has to bound and verify any such frames that arrive.
+ */
 function sealedSends (seller, documentId, opts = {}) {
   const written = [];
   seller.connections.buyer = { _writeFabric: (buf) => written.push(buf) };
-  seller._sendP2pFileSendToPeer(documentId, 'buyer', Object.assign({ revealKey: false, settlementId: 's' }, opts));
+  seller._sendSealedBlobsToPeer(seller._getSealedBlobDocument(documentId), documentId, 'buyer', Object.assign({ revealKey: false, settlementId: 's' }, opts));
   const sends = written.map((buf) => Message.fromBuffer(buf)).filter((m) => m.type === 'P2P_FILE_SEND');
   return { sends, bodies: sends.map((m) => Message.tryParseLegacyBody(m).value) };
 }
@@ -57,16 +61,19 @@ describe('types/document (sealed blob tree)', function () {
     assert.ok(doc.content().equals(plain));
   });
 
-  it('record() and inventoryItem() are hash-only (no name / mime / url)', function () {
+  it('record() is hash-only, and the public listing names only id, size, blob count, and price', function () {
     const doc = Document.seal(Buffer.from('hello world'), { publisher: '02' + 'ab'.repeat(32) });
     const rec = doc.record();
     for (const k of ['name', 'mime', 'url', 'title']) assert.ok(!(k in rec));
-    const item = doc.inventoryItem({ rateSats: 5 });
-    for (const k of ['name', 'mime', 'url', 'title']) assert.ok(!(k in item));
-    assert.strictEqual(item.id, doc.merkleRootHex);
-    assert.strictEqual(item.perBlob, true);
-    assert.strictEqual(item.blobs[0].contentHashHex, doc.paymentHashFor(0));
-    assert.notStrictEqual(item.blobs[0].contentHashHex, item.blobs[0].blobHashHex, 'payment hash never binds to the blob hash');
+    const item = doc.inventoryItem({ rateSats: 5, documentId: 'doc' });
+    assert.deepStrictEqual(Object.keys(item).sort(), ['blobTotal', 'exchange', 'id', 'rateSats', 'sealed', 'size']);
+    assert.strictEqual(item.exchange, Document.EXCHANGE_LISTING_VERSION);
+    const json = JSON.stringify(item);
+    for (const b of doc.blobs) {
+      assert.ok(!json.includes(b.blobHashHex), 'no blob hash in the listing');
+      assert.ok(!json.includes(b.paymentHashHex), 'no payment hash in the listing');
+    }
+    assert.ok(!json.includes(doc.merkleRootHex), 'no root in the listing');
   });
 
   it('a receiver rehydrates from the record, verifies bytes, and opens each blob with its own reveal', function () {
@@ -117,229 +124,6 @@ describe('types/document (sealed blob tree)', function () {
     assert.ok(doc.content().equals(plain));
   });
 
-  it('per-blob sealed inventory yields a multi-seller blob plan in the offer book', function () {
-    const doc = Document.seal(crypto.randomBytes(6000), { chunkBytes: 2048 });
-    const book = new DocumentBook();
-    const item = doc.inventoryItem({ rateSats: 10 });
-    book.ingestInventoryResponse({ origin: 'A', items: [item], latencyMs: 50 });
-    const cheaper = JSON.parse(JSON.stringify(item));
-    cheaper.blobs = [Object.assign({}, cheaper.blobs[1], { rateSats: 1 })];
-    cheaper.rateSats = 1;
-    book.ingestInventoryResponse({ origin: 'B', items: [cheaper], latencyMs: 50 });
-    const plan = book.pickBlobPlan(item.id, doc.blobTotal);
-    assert.strictEqual(plan.size, doc.blobTotal);
-    const sellers = new Set(Array.from(plan.values()).map((p) => p.sellerId));
-    assert.deepStrictEqual(Array.from(sellers).sort(), ['A', 'B']);
-    assert.strictEqual(plan.get(1).sellerId, 'B');
-  });
-
-  it('Peer: publishSealedDocument → per-blob frames + one key reveal per blob opens the document', function () {
-    const seller = new Peer({ listen: false, sealPricedDocuments: true });
-    const buyer = new Peer({ listen: false });
-    const plain = crypto.randomBytes(4000);
-    const doc = Document.seal(plain, { chunkBytes: 2048 });
-    assert.strictEqual(doc.blobTotal, 2);
-    // A paid blob must settle with an HTLC its claim can collect on chain.
-    assert.match(seller.publishSealedDocument(doc, { rateSats: RATE - 1 }).error, /HTLC minimum/);
-    const pub = seller.publishSealedDocument(doc, { rateSats: RATE });
-    assert.ok(pub.ok, pub.error);
-    const docId = pub.documentId;
-
-    // Inventory item from the seller's registry (hash-only, selector on blob hash).
-    const items = seller._sealedBlobInventoryItems({ blobHashHex: doc.blob(1).blobHashHex });
-    assert.strictEqual(items.length, 1);
-    assert.strictEqual(items[0].blobs.length, 1);
-    assert.strictEqual(items[0].blobs[0].index, 1);
-
-    // Capture frames the seller would write to the buyer's socket.
-    const written = [];
-    seller.connections['buyer'] = { _writeFabric: (buf) => written.push(buf) };
-    assert.ok(seller._sendP2pFileSendToPeer(docId, 'buyer', { revealKey: true, settlementId: 's' }));
-    const Message = require('../types/message');
-    const frames = written.map((buf) => Message.fromBuffer(buf));
-    const sends = frames.filter((m) => m.type === 'P2P_FILE_SEND');
-    const reveals = frames.filter((m) => m.type === 'DOCUMENT_KEY_REVEAL');
-    assert.strictEqual(sends.length, 2);
-    assert.strictEqual(reveals.length, 2);
-
-    // A frame the socket refuses (an older peer's frame cap) is not sent, and its key is not revealed.
-    const partial = [];
-    let sendCount = 0;
-    seller.connections['capped'] = {
-      _writeFabric: (buf) => {
-        const m = Message.fromBuffer(buf);
-        if (m.type === 'P2P_FILE_SEND' && sendCount++ === 0) return false;
-        partial.push(m);
-        return true;
-      }
-    };
-    assert.ok(seller._sendP2pFileSendToPeer(docId, 'capped', { revealKey: true, settlementId: 's' }));
-    assert.strictEqual(partial.filter((m) => m.type === 'P2P_FILE_SEND').length, 1);
-    assert.strictEqual(partial.filter((m) => m.type !== 'P2P_FILE_SEND').length, 1);
-    seller.connections['closed'] = { _writeFabric: () => false };
-    assert.strictEqual(seller._sendP2pFileSendToPeer(docId, 'closed', { revealKey: true, settlementId: 's' }), false);
-
-    let received = null;
-    buyer.on('documentReceived', (ev) => { received = ev; });
-    const opened = [];
-    buyer.on('documentBlobOpened', (ev) => opened.push(ev.blobIndex));
-    for (const m of sends) {
-      const r = buyer._ingestP2pFileSend({ object: Message.tryParseLegacyBody(m).value }, { name: 'seller' }, m);
-      assert.strictEqual(r.status, 'awaiting_key');
-      assert.strictEqual(r.perBlob, true);
-    }
-    const rowKey = `${docId}|${doc.merkleRootHex}`;
-    assert.ok(buyer.pendingSealedBlobs[rowKey], 'row keyed by document id + root');
-    const located = buyer.sealedBlobKeyForPaymentHash(doc.paymentHashFor(1));
-    assert.strictEqual(located.blobIndex, 1);
-    assert.strictEqual(located.frameHex, sends[1].toBuffer().toString('hex'), 'raw signed frame kept per blob');
-    for (const m of reveals) {
-      const body = Message.tryParseLegacyBody(m).value;
-      const r = buyer._handleDocumentContentKeyReveal(body.object, { name: 'seller' });
-      assert.ok(r.ok, r.error);
-    }
-    assert.deepStrictEqual(opened.sort(), [0, 1]);
-    assert.ok(received, 'documentReceived after last blob opened');
-    assert.ok(received.buffer.equals(plain));
-    assert.strictEqual(received.perBlob, true);
-    assert.strictEqual(buyer.pendingSealedBlobs[rowKey], undefined);
-  });
-
-  it('Peer: every frame must prove its leaf; forged shape, index, payment hash, and IV are refused', function () {
-    const seller = new Peer({ listen: false, sealPricedDocuments: true });
-    const buyer = new Peer({ listen: false });
-    const plain = crypto.randomBytes(4000);
-    const doc = Document.seal(plain, { chunkBytes: 2048 });
-    const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-    const written = [];
-    seller.connections['buyer'] = { _writeFabric: (buf) => written.push(buf) };
-    assert.ok(seller._sendP2pFileSendToPeer(documentId, 'buyer', { revealKey: false, settlementId: 's' }));
-    const Message = require('../types/message');
-    const sends = written.map((buf) => Message.fromBuffer(buf)).filter((m) => m.type === 'P2P_FILE_SEND');
-    const bodies = sends.map((m) => Message.tryParseLegacyBody(m).value);
-    assert.strictEqual(bodies.length, 2);
-    const refused = (patch) => {
-      const r = buyer._ingestP2pFileSend({ object: Object.assign({}, bodies[0], patch) }, { name: 'mallory' });
-      assert.strictEqual(r.status, 'reject', JSON.stringify(Object.keys(patch)));
-      return r;
-    };
-
-    assert.match(refused({ merkleRootHex: undefined }).error, /merkleRootHex/);
-    refused({ blobIndex: 7 });
-    refused({ blobIndex: 1 });
-    refused({ blobTotal: 3 });
-    refused({ proof: undefined });
-    refused({ paymentHashHex: 'ee'.repeat(32) });
-    refused({ iv: crypto.randomBytes(12).toString('base64') });
-    const junk = crypto.randomBytes(2048);
-    refused({ body: junk.toString('base64'), blobHashHex: crypto.createHash('sha256').update(junk).digest('hex') });
-    const other = Document.seal(crypto.randomBytes(2048), { chunkBytes: 2048 });
-    const ob = other.blob(0);
-    refused({ blobHashHex: ob.blobHashHex, paymentHashHex: ob.paymentHashHex, iv: ob.iv, body: other.bytesFor(0).toString('base64') });
-    const rowKey = `${documentId}|${bodies[0].merkleRootHex.toLowerCase()}`;
-    assert.strictEqual(buyer.pendingSealedBlobs[rowKey], undefined, 'nothing forged is held');
-
-    // Honest frames land from any seller of the same tree; origin is per part.
-    let r = buyer._ingestP2pFileSend({ object: bodies[0] }, { name: 'seller' }, sends[0]);
-    assert.strictEqual(r.status, 'awaiting_key');
-    r = buyer._ingestP2pFileSend({ object: bodies[1] }, { name: 'beta' }, sends[1]);
-    assert.strictEqual(r.status, 'awaiting_key');
-    assert.strictEqual(buyer.pendingSealedBlobs[rowKey].parts.get(0).origin, 'seller');
-    assert.strictEqual(buyer.pendingSealedBlobs[rowKey].parts.get(1).origin, 'beta');
-    r = buyer._ingestP2pFileSend({ object: bodies[0] }, { name: 'mallory' });
-    assert.strictEqual(r.duplicate, true);
-    assert.strictEqual(buyer.pendingSealedBlobs[rowKey].parts.get(0).origin, 'seller');
-
-    // Seller-fulfils channel rail: the HTLC preimage is K_i; open with it directly.
-    let received = null;
-    buyer.on('documentReceived', (ev) => { received = ev; });
-    assert.strictEqual(buyer.openSealedBlobWithKey({ documentId, keyHex: crypto.randomBytes(32).toString('hex') }).ok, false);
-    for (let i = 0; i < doc.blobTotal; i++) {
-      const out = buyer.openSealedBlobWithKey({ documentId, keyHex: doc.keyFor(i) });
-      assert.ok(out.ok, out.error);
-      assert.strictEqual(out.blobIndex, i, 'blob resolved from SHA256(key)');
-    }
-    assert.ok(received && received.buffer.equals(plain));
-  });
-
-  it('Peer: a purchase pins its own indexes; unbought indexes are refused', function () {
-    const seller = new Peer({ listen: false, sealPricedDocuments: true });
-    const doc = Document.seal(crypto.randomBytes(4000), { chunkBytes: 2048 });
-    const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-    const written = [];
-    seller.connections['buyer'] = { _writeFabric: (buf) => written.push(buf) };
-    seller._sendP2pFileSendToPeer(documentId, 'buyer', { revealKey: false, settlementId: 's' });
-    const Message = require('../types/message');
-    const bodies = written.map((buf) => Message.fromBuffer(buf)).filter((m) => m.type === 'P2P_FILE_SEND').map((m) => Message.tryParseLegacyBody(m).value);
-    const expect = (peer, index) => {
-      const blobHashHexes = [];
-      const paymentHashHexes = [];
-      blobHashHexes[index] = doc.blob(index).blobHashHex;
-      paymentHashHexes[index] = doc.paymentHashFor(index);
-      return peer.blobTransfers.expectTransfer({ documentId, merkleRootHex: doc.merkleRootHex, total: doc.blobTotal, blobHashHexes, paymentHashHexes, merge: true });
-    };
-    // Buying blob 1 after blob 0 keeps blob 0 pinned (Market#confirm merges).
-    const buyer = new Peer({ listen: false });
-    expect(buyer, 0);
-    const row = expect(buyer, 1);
-    assert.deepStrictEqual(row.expectedHashes, [doc.blob(0).blobHashHex, doc.blob(1).blobHashHex]);
-    assert.strictEqual(buyer._ingestP2pFileSend({ object: bodies[0] }, { name: 'seller' }).status, 'awaiting_key');
-
-    const single = new Peer({ listen: false });
-    expect(single, 1);
-    const r = single._ingestP2pFileSend({ object: bodies[0] }, { name: 'mallory' });
-    assert.strictEqual(r.status, 'reject');
-    assert.match(r.error, /did not buy/);
-    assert.strictEqual(single._ingestP2pFileSend({ object: bodies[1] }, { name: 'seller' }).status, 'awaiting_key');
-    assert.ok(single.openSealedBlobWithKey({ documentId, blobIndex: 1, keyHex: doc.keyFor(1) }).ok);
-
-    // Inventory advertises each blob's IV; the offer book keeps it.
-    const item = doc.inventoryItem({ rateSats: RATE });
-    assert.strictEqual(item.blobs[0].iv, bodies[0].iv);
-    const [offer] = new DocumentBook().ingestInventoryResponse({ origin: 'seller', items: [item] });
-    assert.strictEqual(offer.iv, bodies[0].iv);
-
-    // A frame's unauthenticated plaintextSha256 cannot veto the paid open.
-    const d = new Peer({ listen: false });
-    expect(d, 0);
-    d._ingestP2pFileSend({ object: Object.assign({}, bodies[0], { plaintextSha256: 'ab'.repeat(32) }) }, { name: 'mallory' });
-    assert.strictEqual(d._ingestP2pFileSend({ object: bodies[0] }, { name: 'seller' }).duplicate, true);
-    assert.ok(d.openSealedBlobWithKey({ documentId, blobIndex: 0, keyHex: doc.keyFor(0) }).ok);
-  });
-
-  it('Peer: pending sealed blobs are bounded by a global byte budget and a TTL', function () {
-    const seller = new Peer({ listen: false, sealPricedDocuments: true });
-    const framesFor = (bytes) => {
-      const doc = Document.seal(crypto.randomBytes(bytes), { chunkBytes: 2048 });
-      const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-      const written = [];
-      seller.connections['buyer'] = { _writeFabric: (buf) => written.push(buf) };
-      seller._sendP2pFileSendToPeer(documentId, 'buyer', { revealKey: false, settlementId: `s-${documentId}` });
-      const Message = require('../types/message');
-      return written.map((buf) => Message.fromBuffer(buf)).filter((m) => m.type === 'P2P_FILE_SEND');
-    };
-    const a = framesFor(2048);
-    const b = framesFor(2048);
-    // Budget fits one ~2 KiB row (ciphertext + its retained frame), not two.
-    const buyer = new Peer({ listen: false, maxPendingSealedBytes: 8 * 1024 });
-    assert.strictEqual(buyer._ingestP2pFileSend({ object: Message.tryParseLegacyBody(a[0]).value }, { name: 'seller' }, a[0]).status, 'awaiting_key');
-    assert.ok(Buffer.isBuffer([...Object.values(buyer.pendingSealedBlobs)[0].parts.values()][0].frame), 'retained frame is a Buffer, not hex');
-    assert.strictEqual(buyer._ingestP2pFileSend({ object: Message.tryParseLegacyBody(b[0]).value }, { name: 'seller' }, b[0]).status, 'awaiting_key');
-    assert.strictEqual(Object.keys(buyer.pendingSealedBlobs).length, 1, 'oldest row evicted to stay under budget');
-    assert.ok(Object.keys(buyer.pendingSealedBlobs)[0].startsWith(Message.tryParseLegacyBody(b[0]).value.name));
-    // A single frame larger than the whole budget is refused outright.
-    const tiny = new Peer({ listen: false, maxPendingSealedBytes: 64 });
-    const r = tiny._ingestP2pFileSend({ object: Message.tryParseLegacyBody(a[0]).value }, { name: 'seller' }, a[0]);
-    assert.strictEqual(r.status, 'reject');
-    assert.match(r.error, /budget/);
-    // Rows that never complete expire.
-    const ttl = new Peer({ listen: false, pendingSealedTtlMs: 1000 });
-    ttl._ingestP2pFileSend({ object: Message.tryParseLegacyBody(a[0]).value }, { name: 'seller' }, a[0]);
-    for (const row of Object.values(ttl.pendingSealedBlobs)) row.created -= 5000;
-    ttl._ingestP2pFileSend({ object: Message.tryParseLegacyBody(b[0]).value }, { name: 'seller' }, b[0]);
-    assert.strictEqual(Object.keys(ttl.pendingSealedBlobs).length, 1);
-  });
-
   it('Peer: request for one blob reveals only after authorizeDocumentKeyReveal for that blob', function () {
     const seller = new Peer({ listen: false });
     const doc = Document.seal(crypto.randomBytes(3000), { chunkBytes: 2048 });
@@ -349,105 +133,6 @@ describe('types/document (sealed blob tree)', function () {
     seller.authorizeDocumentKeyReveal({ documentId, contentHashHex: doc.paymentHashFor(1), settlementId: 'x' });
     assert.strictEqual(seller._mayRevealSealedBlobKey(documentId, parsed), true);
     assert.strictEqual(seller._mayRevealSealedBlobKey(documentId, Object.assign({}, parsed, { blobIndex: 0 })), false);
-  });
-
-  describe('verify before pay', function () {
-    const publish = (opts = {}) => {
-      const seller = new Peer(Object.assign({ listen: false }, opts.peer || {}));
-      const plain = opts.plain || crypto.randomBytes(4000);
-      const doc = Document.seal(plain, { chunkBytes: 2048 });
-      const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-      return Object.assign({ seller, plain, doc, documentId }, sealedSends(seller, documentId));
-    };
-
-    it('free ciphertext frames carry an inclusion proof and no plaintext hash', function () {
-      const { doc, bodies } = publish();
-      for (const b of bodies) {
-        assert.ok(Array.isArray(b.proof));
-        assert.ok(!('plaintextSha256' in b));
-        const v = DocumentBlobTransferBook.verifySealedFrame(b, { merkleRootHex: doc.merkleRootHex, blobTotal: doc.blobTotal });
-        assert.strictEqual(v.ok, true, v.error);
-      }
-      const item = doc.inventoryItem({ rateSats: RATE });
-      assert.ok(!('plaintextSha256' in item));
-      assert.ok(!('plaintextSha256' in doc.record()));
-      const leaves = item.blobs.map((b) => ({ index: b.index, blobHashHex: b.blobHashHex, contentHashHex: b.contentHashHex, iv: b.iv }));
-      assert.strictEqual(Document.verifyOfferLeaves({ merkleRootHex: item.merkleRootHex, blobTotal: item.blobTotal, blobs: leaves }).ok, true);
-    });
-
-    it('a blob-hash inventory selector returns one blob with its proof', function () {
-      const { seller, doc } = publish();
-      const [item] = seller._sealedBlobInventoryItems({ blobHashHex: doc.blob(1).blobHashHex });
-      assert.strictEqual(item.blobs.length, 1);
-      const b = item.blobs[0];
-      assert.ok(Array.isArray(b.proof));
-      assert.strictEqual(Document.verifyOfferLeaves({
-        merkleRootHex: item.merkleRootHex,
-        blobTotal: item.blobTotal,
-        blobs: [{ index: b.index, blobHashHex: b.blobHashHex, paymentHashHex: b.contentHashHex, iv: b.iv, proof: b.proof }]
-      }).ok, true);
-    });
-
-    it('forged, self-hashed junk, swapped hash / IV, and wrong-total frames never land', function () {
-      const { plain, doc, documentId, sends, bodies } = publish();
-      const buyer = new Peer({ listen: false });
-      const junk = crypto.randomBytes(2048);
-      const forgeries = [
-        { body: junk.toString('base64'), blobHashHex: sha256(junk) },
-        { paymentHashHex: 'ee'.repeat(32) },
-        { iv: crypto.randomBytes(12).toString('base64') },
-        { blobTotal: 3 },
-        { blobIndex: 1 }
-      ];
-      for (const over of forgeries) {
-        const r = buyer._ingestP2pFileSend({ object: Object.assign({}, bodies[0], over) }, { name: 'mallory' });
-        assert.strictEqual(r.status, 'reject', JSON.stringify(Object.keys(over)));
-      }
-      assert.strictEqual(Object.keys(buyer.pendingSealedBlobs).length, 0, 'nothing planted');
-      for (let i = 0; i < sends.length; i++) {
-        const r = buyer._ingestP2pFileSend({ object: bodies[i] }, { name: 'seller' }, sends[i]);
-        assert.strictEqual(r.status, 'awaiting_key');
-        assert.strictEqual(r.committed, true);
-      }
-      const rowKey = `${documentId}|${doc.merkleRootHex}`;
-      assert.strictEqual(buyer.pendingSealedBlobs[rowKey].parts.get(0).verified, true);
-      let received = null;
-      buyer.on('documentReceived', (ev) => { received = ev; });
-      for (let i = 0; i < doc.blobTotal; i++) assert.ok(buyer.openSealedBlobWithKey({ documentId, keyHex: doc.keyFor(i) }).ok);
-      assert.ok(received.buffer.equals(plain));
-    });
-
-    it('unproven frames are refused, with or without a purchase pin', function () {
-      const { doc, documentId, sends, bodies } = publish();
-      const rowKey = `${documentId}|${doc.merkleRootHex}`;
-      const junk = crypto.randomBytes(2048);
-      const unproven = Object.assign({}, bodies[0], { body: junk.toString('base64'), blobHashHex: sha256(junk), proof: undefined });
-
-      const a = new Peer({ listen: false });
-      assert.strictEqual(a._ingestP2pFileSend({ object: unproven }, { name: 'mallory' }).status, 'reject');
-      assert.strictEqual(a._ingestP2pFileSend({ object: Object.assign({}, unproven, { blobTotal: 3 }) }, { name: 'mallory' }).status, 'reject');
-      assert.strictEqual(a._ingestP2pFileSend({ object: Object.assign({}, bodies[1], { proof: undefined }) }, { name: 'seller' }).status, 'reject');
-      assert.strictEqual(a.pendingSealedBlobs[rowKey], undefined);
-      assert.strictEqual(a._ingestP2pFileSend({ object: bodies[0] }, { name: 'seller' }, sends[0]).status, 'awaiting_key');
-      assert.strictEqual(a.pendingSealedBlobs[rowKey].parts.get(0).verified, true);
-
-      const b = new Peer({ listen: false });
-      b.blobTransfers.expectTransfer({ documentId, merkleRootHex: doc.merkleRootHex, total: doc.blobTotal });
-      assert.strictEqual(b._ingestP2pFileSend({ object: Object.assign({}, bodies[0], { proof: undefined }) }, { name: 'seller' }).status, 'reject');
-      assert.strictEqual(b._ingestP2pFileSend({ object: bodies[0] }, { name: 'seller' }, sends[0]).status, 'awaiting_key');
-    });
-
-    it('a DocumentRequest for a per-blob document must name one held blob', function () {
-      const { seller, documentId } = publish({ peer: { autoFulfillDocumentRequests: false } });
-      assert.strictEqual(seller._documentRequestNamesBlob(documentId, { document: documentId }), false);
-      assert.strictEqual(seller._documentRequestNamesBlob(documentId, { document: documentId, blobIndex: 9 }), false);
-      assert.strictEqual(seller._documentRequestNamesBlob(documentId, { document: documentId, blobIndex: 1 }), true);
-      assert.strictEqual(seller._documentRequestNamesBlob('plain-doc', { document: 'plain-doc' }), true);
-      const pending = seller._queuePendingDocumentRequest(documentId, { name: 'buyer' }, { document: documentId });
-      assert.match(seller.approveDocumentRequest(pending.key).error, /blobIndex required/);
-      const one = seller._queuePendingDocumentRequest(documentId, { name: 'buyer' }, { document: documentId, blobIndex: 1 });
-      assert.strictEqual(seller.approveDocumentRequest(one.key).ok, true);
-    });
   });
 
   describe('seller secrets and payment hashes', function () {
@@ -505,58 +190,6 @@ describe('types/document (sealed blob tree)', function () {
       assert.strictEqual(hit.perBuyer, false);
       assert.strictEqual(hit.priceSats, RATE);
       assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(ph).keyHex, doc.keyFor(0), 'no htlc: no amount check (compat)');
-    });
-
-    it('per-buyer quotes: the HTLC preimage s unwraps K_i only for the quoted buyer', function () {
-      const seller = new Peer({ listen: false, sealedBlobPaymentMode: 'perBuyer' });
-      const plain = crypto.randomBytes(4000);
-      const doc = Document.seal(plain, { chunkBytes: 2048 });
-      const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-      const { sends, bodies } = sealedSends(seller, documentId);
-      assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(doc.paymentHashFor(0), { amountSats: RATE }), null, 'static K_i never published');
-
-      const written = [];
-      seller.connections.buyer = { _writeFabric: (buf) => written.push(buf) };
-      const quotes = [0, 1].map((i) => seller._sendSealedBlobQuote(documentId, i, 'buyer'));
-      const quoteMsgs = written.map((buf) => Message.fromBuffer(buf));
-      assert.strictEqual(quoteMsgs.length, 2);
-      for (let i = 0; i < 2; i++) {
-        assert.strictEqual(quoteMsgs[i].type, 'DOCUMENT_BLOB_QUOTE');
-        assert.strictEqual(Message.tryParseLegacyBody(quoteMsgs[i]).value.type, BLOB_QUOTE_TYPE);
-        assert.strictEqual(quotes[i].keyHashHex, doc.paymentHashFor(i));
-        assert.notStrictEqual(quotes[i].paymentHashHex, doc.paymentHashFor(i));
-        assert.strictEqual(quotes[i].amountSats, RATE);
-      }
-      const again = seller.quoteSealedBlob({ documentId, blobIndex: 0 }).quote;
-      assert.notStrictEqual(again.paymentHashHex, quotes[0].paymentHashHex, 'fresh secret per quote');
-
-      assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(quotes[0].paymentHashHex, { amountSats: RATE - 1 }), null);
-      const secrets = quotes.map((q) => seller.sealedBlobPreimageForPaymentHash(q.paymentHashHex, { amountSats: RATE }));
-      for (let i = 0; i < 2; i++) {
-        assert.strictEqual(secrets[i].perBuyer, true);
-        assert.strictEqual(sha256(Buffer.from(secrets[i].preimageHex, 'hex')), quotes[i].paymentHashHex);
-        assert.notStrictEqual(secrets[i].preimageHex, doc.keyFor(i));
-      }
-
-      // Someone who sees s on chain but holds no quote learns nothing.
-      const watcher = new Peer({ listen: false });
-      for (let i = 0; i < sends.length; i++) watcher._ingestP2pFileSend({ object: bodies[i] }, { name: 'seller' }, sends[i]);
-      assert.strictEqual(watcher.openSealedBlobWithKey({ keyHex: secrets[0].preimageHex }).ok, false);
-
-      const buyer = new Peer({ listen: false });
-      for (let i = 0; i < sends.length; i++) buyer._ingestP2pFileSend({ object: bodies[i] }, { name: 'seller' }, sends[i]);
-      for (const m of quoteMsgs) assert.ok(buyer._ingestSealedBlobQuote(Message.tryParseLegacyBody(m).value.object, { name: 'seller' }, m).ok);
-      const opened = [];
-      let received = null;
-      buyer.on('documentBlobOpened', (ev) => opened.push(ev));
-      buyer.on('documentReceived', (ev) => { received = ev; });
-      for (let i = 0; i < 2; i++) {
-        const out = buyer.openSealedBlobWithKey({ keyHex: secrets[i].preimageHex });
-        assert.ok(out.ok, out.error);
-      }
-      assert.strictEqual(opened[0].keyHex, doc.keyFor(0));
-      assert.strictEqual(opened[0].preimageHex, secrets[0].preimageHex);
-      assert.ok(received && received.buffer.equals(plain));
     });
 
     it('a quote that does not unwrap to the committed key is reported as fraud with the signed frame', function () {
@@ -712,42 +345,28 @@ describe('types/document (sealed blob tree)', function () {
       assert.ok(seller.quoteSealedBlob({ documentId, blobIndex: 2 }).ok, 'a settled quote frees its slot');
     });
 
-    it('approving a batch request whose quote is refused reports it and keeps the request', function () {
-      const seller = new Peer({ listen: false });
-      const doc = Document.seal(crypto.randomBytes(5000), { chunkBytes: 2048 });
-      const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-      // A connected buyer, so the refusal comes from the quote and not a missing socket.
-      const written = [];
-      seller.connections.buyer = { _writeFabric: (buf) => written.push(buf) };
-      seller.pendingDocumentRequests.r1 = { documentId, peerAddress: 'buyer', parsed: { quote: true, blobIndex: 0, batchEnd: 2, maxSats: RATE * 3 - 1 } };
-      const out = seller.approveDocumentRequest('r1');
-      assert.strictEqual(out.ok, false);
-      assert.match(out.error, /batch quote refused/);
-      assert.ok(seller.pendingDocumentRequests.r1, 'the request stays pending');
-      assert.strictEqual(written.length, 0, 'no frame goes out');
-      seller.pendingDocumentRequests.r1.parsed.maxSats = RATE * 3;
-      assert.strictEqual(seller.approveDocumentRequest('r1').ok, true);
-      assert.ok(written.length > 0, 'the quote within maxSats goes out');
-    });
   });
 
   describe('binary documents', function () {
-    it('a received non-UTF-8 document keeps its exact bytes', function () {
+    it('a non-UTF-8 document bought through an exchange keeps its exact bytes', async function () {
       const plain = Buffer.from([0xff, 0xfe, 0x00, 0x80, 0xc3, 0x28, ...crypto.randomBytes(3000)]);
-      const seller = new Peer({ listen: false });
+      const seller = new Peer({ listen: false, peersDb: null });
+      const buyer = new Peer({ listen: false, peersDb: null });
+      for (const p of [seller, buyer]) p.on('warning', () => {});
+      buyer.connections.seller = { _writeFabric: (buf) => { setImmediate(() => seller._handleFabricMessage(buf, { name: 'buyer' }, null)); return true; } };
+      seller.connections.buyer = { _writeFabric: (buf) => { setImmediate(() => buyer._handleFabricMessage(buf, { name: 'seller' }, null)); return true; } };
+      buyer.peers.seller = { publicKey: seller.key.pubkey };
+      seller.peers.buyer = { publicKey: buyer.key.pubkey };
       const doc = Document.seal(plain, { chunkBytes: 2048 });
-      const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-      const { sends, bodies } = sealedSends(seller, documentId);
-      const buyer = new Peer({ listen: false });
-      for (let i = 0; i < sends.length; i++) buyer._ingestP2pFileSend({ object: bodies[i] }, { name: 'seller' }, sends[i]);
-      for (let i = 0; i < doc.blobTotal; i++) assert.ok(buyer.openSealedBlobWithKey({ documentId, keyHex: doc.keyFor(i) }).ok);
+      const { documentId } = seller.publishSealedDocument(doc, { rateSats: 0, documentId: 'bin' });
+      const done = new Promise((resolve) => buyer.once('documentExchangeComplete', resolve));
+      buyer.openDocumentExchange('seller', { documentId, blobs: doc.blobs.map((b) => b.index), maxSats: 0, rail: 'free' });
+      const ev = await done;
+      const bytes = Buffer.concat(ev.blobs.map((b) => b.plaintext));
+      assert.ok(bytes.equals(plain));
+      buyer._storeReceivedDocument(documentId, bytes);
       assert.ok(buyer.getDocumentBuffer(documentId).equals(plain));
       assert.strictEqual(buyer._state.content.documentEncodings[documentId], 'base64');
-
-      // Re-serving the stored document sends the same bytes.
-      const relay = sealedSends(buyer, documentId);
-      const sent = Buffer.concat(relay.bodies.sort((x, y) => x.blobIndex - y.blobIndex).map((b) => Buffer.from(b.body, 'base64')));
-      assert.ok(sent.equals(plain));
     });
 
     it('UTF-8 documents are still stored as strings', function () {

@@ -1655,6 +1655,36 @@ class Service extends Actor {
  * @class FabricShell
  */
 class FabricShell extends Service {
+  /**
+   * Open the shell's encrypted store with a key that survives a restart:
+   * a configured seed (`settings.seed` or `FABRIC_SEED`, the same codec key
+   * as before), else configured key material for the node (`settings.key` /
+   * `xprv` / `private` / `mnemonic`, encrypting to the node's key). With
+   * neither, the node's key is random and never saved, so the store is kept
+   * in memory only (`ephemeral`) instead of writing values no later run
+   * could decrypt.
+   * @param {Object} settings
+   * @param {Object} node the shell's Peer
+   * @param {function(string)} [warn]
+   * @returns {Store}
+   * @private
+   */
+  static _openStore (settings, node, warn) {
+    const Codec = require('./codec');
+    const envSeed = typeof process !== 'undefined' && process.env && process.env.FABRIC_SEED;
+    if ((settings.seed != null && settings.seed !== '') || envSeed) return Store.openEncrypted(settings);
+    const given = settings.key;
+    const configured = Codec.hasKeyMaterial(settings) ||
+      (given instanceof Key ? !!given.private : Codec.hasKeyMaterial(given));
+    if (configured && node && node.key && node.key.private) {
+      return Store.openEncrypted(Object.assign({}, settings, { key: node.key }));
+    }
+    if (typeof warn === 'function' && settings.persistent !== false && settings.ephemeral !== true) {
+      warn('[FABRIC:APP] No seed or key configured: the encrypted store is in memory only.');
+    }
+    return Store.openEncrypted(Object.assign({}, settings, { key: undefined, ephemeral: true, persistent: false }));
+  }
+
   constructor (definition = {}) {
     super(definition);
 
@@ -1675,9 +1705,7 @@ class FabricShell extends Service {
     this.node = new Peer(this.settings);
     this.actor = new Actor(this.settings);
     this.machine = new Machine(this.settings);
-    // Encrypt to the node's own key, so the store opens again after a restart
-    // whenever the node's identity is persistent.
-    this.store = Store.openEncrypted(Object.assign({}, this.settings, { key: this.node.key }));
+    this.store = FabricShell._openStore(this.settings, this.node, (msg) => this.emit('warning', msg));
 
     this.tips = new Store({ path: './stores/tips' });
     this.stash = new Store({ path: './stores/stash' });

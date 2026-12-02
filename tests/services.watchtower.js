@@ -143,6 +143,39 @@ describe('@fabric/core/services/watchtower', function () {
     assert.strictEqual(restored.import(tower.export()), 12, 'session filings survive a restart');
   });
 
+  it('a replacement entering the session pool needs room, and restore keeps exactly the session rows', function () {
+    const operator = crypto.randomBytes(32);
+    const a = crypto.randomBytes(32);
+    const b = crypto.randomBytes(32);
+    const aX = Witness.xOnlyPubkeyHex(a);
+    const bX = Witness.xOnlyPubkeyHex(b);
+    let aRegistered = true;
+    const opts = { localPrivateKey: operator, admit: (x) => aRegistered && x === aX, maxFilings: 3, maxSessionFilings: 2, maxPerSessionClient: 2 };
+    const tower = new Watchtower(opts);
+    const txid = () => crypto.randomBytes(32).toString('hex');
+    const a1 = txid();
+    const a2 = txid();
+    tower.file(Watchtower.appointment({ commitmentTxid: a1, transactions: ['01'] }, a));
+    tower.file(Watchtower.appointment({ commitmentTxid: a2, transactions: ['02'] }, a));
+    const b1 = Watchtower.appointment({ commitmentTxid: txid(), transactions: ['03'] }, b);
+    tower.file(b1, { sessionPubkey: bX });
+    aRegistered = false;
+    // A1 moves into the session pool (1 of 2 used): room for it.
+    tower.file(Watchtower.appointment({ commitmentTxid: a1, transactions: ['11'] }, a), { sessionPubkey: aX });
+    // A2 would be a third session filing.
+    assert.throws(() => tower.file(Watchtower.appointment({ commitmentTxid: a2, transactions: ['12'] }, a), { sessionPubkey: aX }), /session filing cap/);
+    // A same-class fee update at capacity is fine.
+    tower.file(Watchtower.appointment({ commitmentTxid: a1, transactions: ['21'] }, a), { sessionPubkey: aX });
+
+    const snapshot = tower.export();
+    assert.deepStrictEqual(snapshot.sessionFilings.sort(), [`${aX}|${a1.slice(0, 32)}`, `${bX}|${b1.hint}`].sort());
+    const restored = new Watchtower(opts);
+    restored.import(snapshot);
+    const hints = restored.export().filings.map((row) => row.hint).sort();
+    // A2 was registered-only and A is no longer registered: dropped. B1 survives.
+    assert.deepStrictEqual(hints, [a1.slice(0, 32), b1.hint].sort());
+  });
+
   it('restores filings across a restart and replaces a hint in place', function () {
     const operator = party();
     const tower = new Watchtower({ localPrivateKey: operator.priv, maxPerClient: 2, maxFilings: 2 });

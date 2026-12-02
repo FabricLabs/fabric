@@ -264,6 +264,24 @@ describe('@fabric/core/types/delegation', function () {
     assert.match(out[3].error, /under this grant/);
   });
 
+  it('expired pending requests stop holding the per-grant cap', async function () {
+    let now = Date.now();
+    const clock = () => now;
+    const passport = new Delegation({ key: PASSPORT.identity.key, now: clock });
+    const hub = new Delegation({ key: HUB.identity.key, now: clock, maxPendingPerGrant: 2 });
+    const grant = await hub.grant({ grantee: PASSPORT.identity.pubkey, scopes: ['message'] });
+    await passport.receive(grant.uri);
+    const ask = async (text) => hub.receive((await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', text]) })).uri);
+    const first = await ask('a');
+    assert.ok(first.ok);
+    assert.ok((await ask('b')).ok);
+    assert.match((await ask('c')).error, /under this grant/);
+    now += 60 * 60 * 1000;
+    assert.ok((await ask('d')).ok, 'the unanswered, expired requests no longer count');
+    assert.strictEqual((await hub.inboxItem(first.hash) || { status: 'expired' }).status, 'expired');
+    assert.strictEqual((await hub.pending()).length, 1);
+  });
+
   it('serializes concurrent writes', async function () {
     const passport = new Delegation({ key: PASSPORT.identity.key });
     const hub = new Delegation({ key: HUB.identity.key });

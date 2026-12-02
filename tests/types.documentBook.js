@@ -1134,23 +1134,6 @@ describe('document L1 batches', function () {
     assert.strictEqual(market._lockError(1008), null);
   });
 
-  it('batches consecutive blobs on mainnet without paying a per-buyer quote hash', function () {
-    const market = new Market({ budgetSats: 1, tickMs: 0, network: 'mainnet' });
-    assert.strictEqual(market.settings.quotes, false);
-    assert.strictEqual(market.settings.l1Batch, true);
-    const planned = {
-      plan: new Map([
-        [0, { sellerId: 'a', sealed: true }],
-        [1, { sellerId: 'a', sealed: true }],
-        [2, { sellerId: 'b', sealed: true }]
-      ])
-    };
-    const batches = market._l1BatchRows(planned);
-    assert.deepStrictEqual(batches.map((b) => [b.seller, b.start, b.end]), [
-      ['a', 0, 1],
-      ['b', 2, 2]
-    ]);
-  });
 });
 
 const rand = () => crypto.randomBytes(32).toString('hex');

@@ -2210,15 +2210,22 @@ class Delegation extends EventEmitter {
   }
 
   /**
-   * Drop decided requests that could no longer be replayed: past their own
-   * expiry plus clock skew (a replay would be refused as expired). Pending
-   * requests stay until the operator decides them.
+   * A pending request past its own expiry can no longer be decided: mark it
+   * `expired` so it stops holding a pending slot (per grant and overall).
+   * Then drop decided requests that could no longer be replayed: past their
+   * own expiry plus clock skew (a replay would be refused as expired).
    * @private
    */
   _pruneInbox (state) {
     const now = this._now();
     for (const [hash, item] of Object.entries(state.inbox)) {
-      if (!item || item.status === 'pending') continue;
+      if (!item) continue;
+      if (item.status === 'pending') {
+        const expiresAt = Number.isFinite(item.until) ? item.until - DELEGATION_CLOCK_SKEW_MS : Infinity;
+        if (expiresAt > now) continue;
+        item.status = 'expired';
+        this.emit('requestExpired', { hash });
+      }
       const until = Number.isFinite(item.until) ? item.until : (Number(item.at) || 0) + DELEGATION_REQUEST_MAX_TTL_MS + 2 * DELEGATION_CLOCK_SKEW_MS;
       if (until < now) delete state.inbox[hash];
     }

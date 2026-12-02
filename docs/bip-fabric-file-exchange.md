@@ -32,11 +32,12 @@ Existing approaches (HTTP downloads, LN URL, ad-hoc torrents) do not share a sin
 ## Definitions
 
 - **Chunk** — A wire-sized piece of a file, at most `chunk_bytes` long (see [Chunking](#chunking)).
-- **Content key `K_i`** — 32-byte AES-256-GCM key sealing chunk `i`; convergent (derived from the chunk) or random.
+- **Content key `K_i`** — 32-byte AES-256-GCM key sealing chunk `i`; always random. Keys derived from content (convergent keys) are not allowed: they let anyone test a guess of a chunk against its public hashes.
 - **Chunk id** — `SHA256(ciphertext_i)` for a sealed chunk, `SHA256(plaintext_i)` for an unsealed one. Wire field `blobHashHex`.
 - **Payment hash** — The 32-byte value an HTLC locks to. For sealed chunks it is `SHA256(K_i)`. Wire field `contentHashHex` (accepted aliases on ingest: `contentHash`, `paymentHashHex`). This document calls it `payment_hash`.
 - **Document id** — The document tree root over the chunk leaves ([Document tree](#document-tree)). Wire field `merkleRootHex`; applications MAY keep a separate catalog id.
-- **Inventory** — List of `{ id, size?, mime?, rate_sats?, payment_hash?, blobs? }` a peer is willing to discuss.
+- **Inventory** — List of documents a peer is willing to sell. A sealed document is listed as `{ id, size, blobTotal, rateSats, sealed: true, exchange: 1 }` and nothing else; its hashes are only ever sent inside a negotiated exchange.
+- **Exchange** — One private, per-buyer sale of some chunks, negotiated between the two parties ([Negotiated exchange](#negotiated-exchange)).
 - **Consent** — Holder must approve before bytes leave their node (no silent auto-exfil on request alone).
 
 ## Specification
@@ -67,26 +68,23 @@ When a seller holds `id` and receives `document_request`:
 
 ### Sealed commitment (primary)
 
-For each chunk `P_i`:
+A seller holds each chunk `P_i` sealed under a random `K_i` and random 12-byte `iv_i` (`ciphertext_i = AES-256-GCM(K_i, iv_i, P_i) ‖ tag16`). Nothing derived from `K_i`, `iv_i`, or the ciphertext is published: a sale re-encrypts the chunks for one buyer.
 
-1. **Key.** Convergent (default):
-   - public scope: `K_i = taggedHash("Fabric/DocumentConvergentKey", 0x00 ‖ P_i)`
-   - community scope with secret `s`: `K_i = taggedHash("Fabric/DocumentConvergentKey", 0x01 ‖ SHA256(s) ‖ P_i)`
-   - private document: `K_i` is 32 random bytes per chunk; a seller MAY instead seal the whole document as one chunk under one random key.
+### Negotiated exchange
 
-   `taggedHash` is the BIP-340 construction `SHA256(SHA256(tag) ‖ SHA256(tag) ‖ msg)`.
-2. **IV.** Convergent: `iv_i = taggedHash("Fabric/DocumentConvergentIv", K_i)[0..12]`. Private: 12 random bytes. A convergent key is only ever used for one plaintext, so a derived IV is safe.
-3. **Seal.** `ciphertext_i = AES-256-GCM(K_i, iv_i, P_i) ‖ tag16`.
-4. **Commit.** `payment_hash_i = SHA256(K_i)`; `chunk_id_i = SHA256(ciphertext_i)`.
-5. **Deliver.** Ciphertext MAY be delivered before payment. `K_i` is revealed only by the seller's HTLC claim witness (or a key-reveal message after verified settlement).
+1. **Open** (buyer → seller, directed, BIP-340 signed under the tag `Fabric/DocumentExchange`): a fresh 32-byte `exchange_id`, the document id, the chunk indices (at most 128), the most the buyer will pay (`maxSats`), the payment rail (`htlc`, `channel`, `credit`, `free`), the buyer's x-only key, and an expiry.
+2. **Terms** (seller → buyer, signed under the same tag): the seller draws a fresh 32-byte secret `S` and, for each requested chunk, `K'_i = HKDF-SHA256(ikm = S, salt = exchange_id, info = "Fabric/DocumentExchange/v1/blob/" ‖ decimal(i))`, a random `iv'_i`, and `C'_i = AES-256-GCM(K'_i, iv'_i, P_i, aad = exchange_id ‖ u32(i)) ‖ tag16`. The terms name the open (by the SHA-256 of its signing string), the price, `payment_hash = SHA256(S)`, the seller's x-only key, and for each chunk its index, size, `SHA256(C'_i)`, and `iv'_i`. The ciphertexts follow, free.
+3. **Delivery.** The buyer keeps `C'_i` only when its size and hash match the terms. It MUST NOT pay before every committed ciphertext is held.
+4. **Funding.** An HTLC to `payment_hash` and the seller's key (on chain, [HTLC template](#p2tr-htlc-template), or in a payment channel), reported in a signed `DocumentExchangeFunded`.
+5. **Reveal.** `S` reaches the buyer through the seller's HTLC claim witness, a channel fulfil, or a signed `DocumentExchangeReveal`. The buyer derives every `K'_i` and opens what it holds. On the `credit` and `free` rails the seller reveals first; a credit buyer pays (by channel transfer naming the exchange) only once the chunks open.
 
-Sellers MUST NOT advertise `SHA256(P_i)` or a plaintext file digest: for guessable content it is a confirmation oracle. It travels only with the key reveal.
+The exchange guarantees delivery of decryptable committed ciphertext: the payment releases exactly the secret that opens ciphertext the buyer already verified against signed terms. It does not bind that plaintext to the requested document (listings carry no content hash); a buyer that needs that binding checks the assembled bytes against a commitment it already trusts (a signed revision or pinned SHA-256). If a chunk does not open, the signed terms, `S`, and that ciphertext are a fraud proof anyone can check. Because every exchange uses a fresh secret, no two buyers (and no observer) ever see the same hash for the same content.
 
-Because convergent keys depend only on the chunk, identical chunks get identical chunk ids and payment hashes whoever seals them, and identical files the same document id: sellers of the same content meet in one offer book, and a buyer never pays twice for a chunk it already holds. The trade-off is confirmation of a file: anyone holding a candidate file can test whether a root is that file. Private documents (random keys) and community-scoped secrets avoid it.
+Sellers MUST NOT advertise `SHA256(P_i)`, a plaintext digest, or any value derived from `K_i` or the ciphertext outside an exchange: for guessable content any of these is a confirmation oracle.
 
 #### Why `SHA256(K)` and not a tagged hash
 
-The commitment is frozen as plain `SHA256(K_i)`. The claim leaf checks the preimage with a single `OP_SHA256` (see [HTLC template](#p2tr-htlc-template)), and a Lightning payment hash is likewise `SHA256(preimage)`, so the same `payment_hash` locks an on-chain HTLC or an LN payment with no extra opcode. `K_i` is already a domain-separated tagged hash (or 32 random bytes), so a second tag would add no separation, and would cost a second hash in every claim script and break the shared Lightning payment hash.
+The commitment is frozen as plain `SHA256(S)`. The claim leaf checks the preimage with a single `OP_SHA256` (see [HTLC template](#p2tr-htlc-template)), and a Lightning payment hash is likewise `SHA256(preimage)`, so the same `payment_hash` locks an on-chain HTLC or an LN payment with no extra opcode. `S` is 32 random bytes, so a tag would add no separation, and would cost a second hash in every claim script and break the shared Lightning payment hash.
 
 ### Unsealed commitments
 
@@ -104,7 +102,7 @@ Unsealed content (free, or sold without secrecy) uses one of two commitments ins
   `content` is the file bytes. Bit *i* of `present` is set when the *i*-th of the seven fields is written in its slot (`0x7f` when all are); a value that does not fit its slot (a non-integer `revision`, say) is left out of the mask, its slot is written empty, and it goes into `extra` as a key of a JSON object (`extra` is the empty string when there is none). The seller gossips this same frame signed, which sets only the author and signature. A buyer rebuilds the envelope from the decoded fields (for a conforming seller's frame that is the received bytes with author and signature zeroed) and MUST NOT hash a signed frame. The preimage is public to anyone with the document, so this path proves delivery of a known item, not secrecy.
 - **Per-blob (unsealed, multi-blob).** `payment_hash = SHA256("Fabric/DocumentBlob" ‖ document_id ‖ 0x00 ‖ decimal(blob_index) ‖ 0x00 ‖ hex(chunk_id))`, with `document_id` and the strings in UTF-8. Note this is a prefix-tagged SHA256, not a BIP-340 tagged hash.
 
-A buyer selects the commitment from the offer: `sealed` (encryption scheme `aes-256-gcm-convergent` for convergent keys or `aes-256-gcm-content` for random keys), else per-blob when the item lists blobs with hashes, else envelope. Any other scheme MUST be refused.
+A buyer selects the path from the offer: a sealed listing (`exchange: 1`) is bought through a negotiated exchange; an unsealed item uses per-blob commitments when it lists blobs with hashes, else the envelope. The scheme `aes-256-gcm-convergent` is retired and MUST be refused.
 
 ### Chunking
 
@@ -146,13 +144,13 @@ The buyer builds the script from its own refund key and the advertised `payment_
 
 ### Pay after verify (informative)
 
-Convergent chunks also allow a seller to extend **credit**: it reveals `K_i` before payment, the buyer checks that `K_i` opens ciphertext matching the committed chunk id (and that `K_i` is the convergent key of the plaintext), and only then pays over a pre-existing two-party payment channel by a plain balance transfer naming the request. A wrong key is never paid. The seller bounds its risk with a per-channel credit limit. Small per-chunk prices are then possible, since no HTLC output (and its dust floor) is created per chunk. Private documents are not sold on credit: their key is the only thing being sold.
+A seller MAY extend **credit** on an exchange (`credit` rail): it reveals `S` before payment, the buyer checks that every chunk opens, and only then pays over a pre-existing two-party payment channel by a plain balance transfer naming the exchange. Chunks that do not open are never paid. The seller bounds its risk with a per-channel credit limit. Small prices are then possible, since no HTLC output (and its dust floor) is created.
 
 ## Rationale
 
 - Separating **discovery** (inventory) from **delivery** (`file_send`) allows consent and payment gates without encrypting a whole DHT.
-- Sealing makes payment buy the **key**, not the bytes: ciphertext can be cached, relayed, and seeded freely, and the HTLC claim is the delivery receipt.
-- Binding each chunk's payment hash into the document tree lets a buyer check every offer against the document id before paying anyone.
+- Sealing makes payment buy the **key**, not the bytes, and the HTLC claim is the delivery receipt.
+- Negotiating each sale privately, under a fresh secret, keeps every published value independent of the content, so listings reveal nothing a guess could be checked against.
 - Consent-by-default matches operator-run nodes; auto-fulfill remains available for unattended mirrors.
 - **No version fields.** Every identifier names a construction, not a revision: the hash tags, the scheme strings, and the tree prefixes. A node never has to trust a peer's claim about which rules apply, so there is nothing to downgrade. A different construction gets a different name, and nodes that don't know it refuse it.
 
@@ -162,7 +160,7 @@ This proposal adds no consensus or relay rules; it uses only standard P2TR outpu
 
 ## Multi-peer blobs and ranking (informative)
 
-A buyer assembles an **offer book** from many inventory responses for the same document id and ranks sellers by price, latency, peer score, and how many chunks each holds. Each chunk may be bought from a different seller and is verified against the document tree on arrival. A buyer that holds a whole convergent document may advertise it in turn (seed after download), so the set of sellers for popular content grows with its buyers. Each seeder is paid per chunk delivered.
+A buyer assembles an **offer book** from many inventory responses for the same document id and ranks sellers by price, latency, and peer score. It buys the chunks it still needs from the best seller through exchanges of at most 128 chunks, and moves to the next seller when one refuses or fails.
 
 ## Private paid relay (informative)
 
@@ -170,7 +168,7 @@ A `document_request` may carry a budget `maxSats`. A relay forwarding it re-sign
 
 ## Reference implementation
 
-- Sealing and key reveal: `@fabric/core` `types/document.js`.
+- Sealing: `@fabric/core` `types/document.js`. Negotiated exchange: `types/documentExchange.js` (Peer transport: `Peer#openDocumentExchange`; buyer agent: `services/market.js`).
 - Chunking, document tree, inclusion proofs: `Document` statics in `types/document.js`; buyer reassembly: `types/documentBlobTransferBook.js`.
 - Commitment selection: `functions/documentPaymentHash.js`; envelope: `functions/publishedDocumentEnvelope.js`.
 - HTLC: `types/htlc.js`. Offer book and private relay: `types/documentBook.js`, `types/peer.js`.
@@ -193,7 +191,7 @@ Type decided: Standards Track (Applications layer).
 
 Full vectors: [`tests/vectors/bip-fabric-file-exchange.json`](../tests/vectors/bip-fabric-file-exchange.json), checked by `tests/functions.bip39.js` (the file exchange suite) both against the library and against the formulas above recomputed from SHA-256 alone. Selected values:
 
-**Convergent seal, plaintext `"hello fabric"`, public scope:** see `convergent[1]`. Empty plaintext:
+**Chunk seal** (AES-256-GCM under a fixed key and IV), `chunk[0..3]`. Empty plaintext:
 
 ```
 K            3c409b5692fa7546cb8f13e580912df474fe63835c06c778a458c2b2fb90b77b

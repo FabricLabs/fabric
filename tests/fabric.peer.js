@@ -1196,84 +1196,6 @@ describe('@fabric/core/types/peer', function () {
         assert.strictEqual(frames.length, 0);
         assert.ok(warnings.some((w) => /Cannot send document doc-huge/.test(w)));
       });
-      it('sealed priced doc: ciphertext without key; open only after settlement authorize', function () {
-        const seller = new Peer({
-          listen: false,
-          peersDb: null,
-          sealPricedDocuments: true,
-          // Exercise settlement → DOCUMENT_REQUEST auto-fulfill path (off by default).
-          autoFulfillDocumentRequests: true
-        });
-        const buyer = new Peer({ listen: false, peersDb: null });
-        const secret = 'sealed-secret-' + 'Z'.repeat(3000);
-        seller._publishDocument('doc-seal', secret, 250);
-        const meta = seller._getDocumentSealedMeta('doc-seal');
-        assert.ok(meta && meta.paymentHashHex);
-
-        let opened = null;
-        let cipher = null;
-        buyer.on('documentCiphertextReceived', (ev) => { cipher = ev; });
-        buyer.on('documentReceived', (ev) => { opened = ev; });
-
-        seller.connections['buyer:2'] = {
-          _writeFabric: (buf) => buyer._handleFabricMessage(buf, { name: 'seller:2' }, null)
-        };
-
-        // Unpaid request path: ciphertext only.
-        assert.ok(seller._sendP2pFileSendToPeer('doc-seal', 'buyer:2', { revealKey: false }));
-        assert.ok(cipher && cipher.verified);
-        assert.strictEqual(opened, null);
-        assert.ok(!buyer._state.content.documents['doc-seal']);
-
-        // Explicit revealKey (seller-side after settlement) unlocks.
-        assert.ok(seller._sendP2pFileSendToPeer('doc-seal', 'buyer:2', { revealKey: true }));
-        assert.ok(opened && opened.opened && opened.verified);
-        assert.strictEqual(opened.buffer.toString('utf8'), secret);
-
-        // A refused write (closed stream, legacy frame cap) is not a send, and no key follows it.
-        let revealed = 0;
-        seller.on('documentContentKeyRevealed', () => { revealed += 1; });
-        seller.connections['buyer:legacy'] = { _writeFabric: () => false };
-        assert.strictEqual(seller._sendP2pFileSendToPeer('doc-seal', 'buyer:legacy', { revealKey: true }), false);
-        assert.strictEqual(revealed, 0);
-
-        // DocumentRequest echoing public paymentHash alone must not unlock.
-        const buyer2 = new Peer({ listen: false, peersDb: null });
-        let opened2 = null;
-        buyer2.on('documentReceived', (ev) => { opened2 = ev; });
-        seller.connections['buyer:3'] = {
-          _writeFabric: (buf) => buyer2._handleFabricMessage(buf, { name: 'seller:3' }, null)
-        };
-        const echoReq = Message.fromLegacyBody('DocumentRequest', {
-          document: 'doc-seal',
-          contentHashHex: meta.paymentHashHex
-        });
-        echoReq.signWithKey(buyer2.key);
-        seller._handleFabricMessage(echoReq.toBuffer(), { name: 'buyer:3' }, null);
-        assert.strictEqual(opened2, null);
-
-        // After authorizeDocumentKeyReveal, matching request unlocks via auto-fulfill.
-        const buyer3 = new Peer({ listen: false, peersDb: null });
-        let opened3 = null;
-        buyer3.on('documentReceived', (ev) => { opened3 = ev; });
-        seller.connections['buyer:4'] = {
-          _writeFabric: (buf) => buyer3._handleFabricMessage(buf, { name: 'seller:4' }, null)
-        };
-        const auth = seller.authorizeDocumentKeyReveal({
-          documentId: 'doc-seal',
-          contentHashHex: meta.paymentHashHex,
-          settlementId: 'test-settlement'
-        });
-        assert.ok(auth.ok, auth.error);
-        const okReq = Message.fromLegacyBody('DocumentRequest', {
-          document: 'doc-seal',
-          contentHashHex: meta.paymentHashHex
-        });
-        okReq.signWithKey(buyer3.key);
-        seller._handleFabricMessage(okReq.toBuffer(), { name: 'buyer:4' }, null);
-        assert.ok(opened3 && opened3.opened);
-        assert.strictEqual(opened3.buffer.toString('utf8'), secret);
-      });
       it('junk DocumentContentKeyReveal cannot burn sealed open slot', function () {
         const {
           prepareSealedSale,
@@ -1477,37 +1399,6 @@ describe('@fabric/core/types/peer', function () {
           settlementId: 's1'
         });
         assert.strictEqual(ok.ok, true);
-      });
-      it('forceReveal is ignored unless allowForceDocumentKeyReveal is set', function () {
-        const peer = new Peer({
-          listen: false,
-          peersDb: null,
-          autoFulfillDocumentRequests: false,
-          allowForceDocumentKeyReveal: false,
-          sealPricedDocuments: true
-        });
-        peer._publishDocument('doc-force', 'secret-force', 50);
-        const meta = peer._getDocumentSealedMeta('doc-force');
-        assert.ok(meta && meta.paymentHashHex);
-        const pending = peer._queuePendingDocumentRequest('doc-force', { name: 'buyer:f' }, {
-          document: 'doc-force',
-          contentHashHex: meta.paymentHashHex
-        });
-        peer.connections['buyer:f'] = { _writeFabric: () => {} };
-        assert.strictEqual(
-          peer._mayRevealDocumentContentKey('doc-force', meta.paymentHashHex, {
-            contentHashHex: meta.paymentHashHex
-          }, { forceReveal: true }),
-          false
-        );
-        peer.settings.allowForceDocumentKeyReveal = true;
-        assert.strictEqual(
-          peer._mayRevealDocumentContentKey('doc-force', meta.paymentHashHex, {
-            contentHashHex: meta.paymentHashHex
-          }, { forceReveal: true }),
-          true
-        );
-        assert.ok(pending.key);
       });
     });
 

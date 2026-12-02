@@ -113,7 +113,47 @@ describe('@fabric/core/types/peer negotiated blob exchange', function () {
     const funded = once(seller, 'documentExchangeFunded');
     assert.ok(buyer.payDocumentExchange(opened.exchangeId, { creditRef: 'transfer-1' }).ok);
     const ev = await funded;
-    assert.strictEqual(ev.complete, true);
+    // The buyer's notice alone does not complete it: the ledger must agree.
+    assert.strictEqual(ev.complete, false);
+    assert.ok(seller.confirmDocumentExchangeCredit(opened.exchangeId).ok);
+    assert.strictEqual(seller.listDocumentExchanges().find((e) => e.exchangeId === opened.exchangeId).status, 'complete');
+  });
+
+  it('credit rail: a settled-credit hook completes the exchange on the funded notice', async function () {
+    const settled = [];
+    const { buyer, seller } = pair({ seller: { sealedBlobCredit: () => true, sealedBlobCreditSettled: (r) => { settled.push(r.ref); return true; } } });
+    const { blobs } = publish(seller, { terms: { creditRateSats: 50 } });
+    const complete = once(buyer, 'documentExchangeComplete');
+    const opened = buyer.openDocumentExchange('seller', { documentId: 'doc', blobs, maxSats: 50 * blobs.length, rail: 'credit' });
+    await complete;
+    const funded = once(seller, 'documentExchangeFunded');
+    buyer.payDocumentExchange(opened.exchangeId, { creditRef: opened.exchangeId });
+    assert.strictEqual((await funded).complete, true);
+    assert.deepStrictEqual(settled, [opened.exchangeId]);
+  });
+
+  it('a credit-only listing is not free, and over-limit credit opens reserve nothing', async function () {
+    const decisions = [];
+    const { buyer, seller } = pair({ seller: { sealedBlobCredit: (r) => { decisions.push(r); return true; } } });
+    const { blobs } = publish(seller, { terms: { rateSats: 0, creditRateSats: 50 } });
+    for (const [params, pattern] of [
+      [{ documentId: 'doc', blobs, maxSats: 0, rail: 'free' }, /not free/],
+      [{ documentId: 'doc', blobs, maxSats: 1e6, rail: 'htlc' }, /credit only/],
+      [{ documentId: 'doc', blobs, maxSats: 1, rail: 'credit' }, /maxSats/]
+    ]) {
+      const refused = once(seller, 'documentExchangeRefused');
+      assert.ok(buyer.openDocumentExchange('seller', params).ok);
+      assert.match((await refused).reason, pattern);
+    }
+    assert.strictEqual(decisions.length, 0, 'the credit hook never ran for a refused open');
+  });
+
+  it('an open the connection refuses to send is not reported as open', function () {
+    const { buyer } = pair();
+    buyer.connections.seller._writeFabric = () => false;
+    const out = buyer.openDocumentExchange('seller', { documentId: 'doc', blobs: [0], maxSats: 1e6, rail: 'htlc' });
+    assert.strictEqual(out.ok, false);
+    assert.strictEqual(buyer.listDocumentExchanges().length, 0);
   });
 
   it('free rail: a free document goes out with its secret', async function () {
@@ -158,6 +198,25 @@ describe('@fabric/core/types/peer negotiated blob exchange', function () {
     seller._handleFabricMessage(Message.fromLegacyBody('DOCUMENT_EXCHANGE', stranger).signWithKey(buyer.key).toBuffer(), { name: 'buyer' }, null);
     await new Promise((resolve) => setImmediate(resolve));
     assert.strictEqual(quoted, 0);
+  });
+
+  it('a buyer that restarts after funding still opens with the secret (export / import)', async function () {
+    const { buyer, seller } = pair();
+    const { plain, blobs } = publish(seller);
+    const delivered = once(buyer, 'documentExchangeDelivered');
+    const opened = buyer.openDocumentExchange('seller', { documentId: 'doc', blobs, maxSats: 1e6, rail: 'htlc' });
+    const ready = await delivered;
+    buyer.fundDocumentExchange(opened.exchangeId, { txid: 'aa'.repeat(32) });
+    const snapshot = JSON.parse(JSON.stringify(buyer.exportDocumentExchanges()));
+    assert.strictEqual(snapshot.exchanges.length, 1);
+    // A new process with the same key: restore, then learn the secret from the claim.
+    const restarted = new Peer({ listen: false, networking: false, peersDb: null, upnp: false, peers: [], key: { private: buyer.key.private.toString('hex') } });
+    restarted.on('warning', () => {});
+    assert.strictEqual(restarted.importDocumentExchanges(snapshot), 1);
+    const secret = seller.documentExchangePreimage(ready.paymentHashHex, { amountSats: ready.priceSats });
+    const out = restarted.openDocumentExchangeWithSecret(ready.paymentHashHex, secret);
+    assert.ok(out.ok, out.error);
+    assert.ok(Buffer.concat(out.blobs.map((b) => b.plaintext)).equals(plain));
   });
 
   it('caps open exchanges per peer', function () {

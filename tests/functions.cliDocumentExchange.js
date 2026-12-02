@@ -107,9 +107,12 @@ describe('functions/cliDocumentExchange (headless CLI surface)', function () {
     peer.connections.b = { _writeFabric: (buf) => { written.push(buf); return true; } };
     peer._respondInventoryFromLocalDocuments({ object: { offerBtc: true } }, { name: 'b' });
     const item = Message.tryParseLegacyBody(Message.fromBuffer(written[0])).value.items[0];
-    const blobs = item.blobs || (item.documentBlobIndex && item.documentBlobIndex.blobs);
-    assert.strictEqual(blobs.length, 2);
-    assert.ok(blobs.every((b) => Number(b.rateSats) >= HTLC_MINIMUM_SATS), JSON.stringify(blobs.map((b) => b.rateSats)));
+    // The listing names the blob count and one per-blob rate, never hashes.
+    assert.strictEqual(item.blobTotal, 2);
+    assert.strictEqual(item.exchange, 1);
+    assert.ok(Number(item.rateSats) >= HTLC_MINIMUM_SATS, String(item.rateSats));
+    assert.strictEqual(item.blobs, undefined);
+    assert.strictEqual(item.documentBlobIndex, undefined);
   });
 
   it('inventory skips a document too large to advertise and serves the rest', function () {
