@@ -9,8 +9,7 @@ const {
   paymentHashHexFromKey,
   isWellFormedKeyReveal,
   BLOB_QUOTE_TYPE,
-  SCHEME,
-  CONVERGENT_SCHEME
+  SCHEME
 } = require('../types/document');
 const DocumentBook = require('../types/documentBook');
 const Message = require('../types/message');
@@ -816,87 +815,60 @@ describe('types/document (sealed blob tree)', function () {
     });
   });
 
-  describe('convergent sealing', function () {
-    it('two independent seals of the same bytes give the same root, blob hashes, payment hashes, and IVs', function () {
+  describe('random blob keys (no convergence)', function () {
+    it('two seals of the same bytes share no root, blob hash, payment hash, or IV', function () {
       const plain = crypto.randomBytes(5000);
       const a = Document.seal(plain, { chunkBytes: 2048, documentId: 'mine' });
       const b = Document.seal(plain, { chunkBytes: 2048 });
-      assert.strictEqual(a.convergence, 'public');
-      assert.strictEqual(a.convergent, true);
-      assert.strictEqual(a.merkleRootHex, b.merkleRootHex);
-      assert.deepStrictEqual(a.blobs, b.blobs);
-      assert.ok(a.blobs.every((x) => x.scheme === CONVERGENT_SCHEME));
-      assert.strictEqual(a.documentId, 'mine', 'a custom id is a label');
-      assert.strictEqual(b.documentId, b.merkleRootHex);
-      assert.strictEqual(a.record().convergence, 'public');
-      assert.strictEqual(a.inventoryItem().convergence, 'public');
-    });
-
-    it('a shared segment is one chunk across different files', function () {
-      const shared = crypto.randomBytes(2032);
-      const a = Document.seal(Buffer.concat([shared, crypto.randomBytes(900)]), { chunkBytes: 2048 });
-      const b = Document.seal(Buffer.concat([shared, crypto.randomBytes(700)]), { chunkBytes: 2048 });
       assert.notStrictEqual(a.merkleRootHex, b.merkleRootHex);
-      assert.strictEqual(a.blob(0).blobHashHex, b.blob(0).blobHashHex);
-      assert.strictEqual(a.blob(0).paymentHashHex, b.blob(0).paymentHashHex);
-      assert.notStrictEqual(a.blob(1).blobHashHex, b.blob(1).blobHashHex);
+      for (const x of a.blobs) {
+        const y = b.blob(x.index);
+        assert.notStrictEqual(x.blobHashHex, y.blobHashHex);
+        assert.notStrictEqual(x.paymentHashHex, y.paymentHashHex);
+        assert.notStrictEqual(x.iv, y.iv);
+      }
+      assert.ok(a.blobs.every((x) => x.scheme === SCHEME));
+      assert.strictEqual(a.documentId, 'mine');
+      assert.ok(!('convergence' in a.record()));
+      assert.ok(!('convergence' in a.inventoryItem()));
     });
 
-    it('a convergence secret scopes the keys; only its holders check the derivation', function () {
-      const plain = crypto.randomBytes(3000);
-      const open = Document.seal(plain, { chunkBytes: 2048 });
-      const scoped = Document.seal(plain, { chunkBytes: 2048, convergenceSecret: 'goon' });
-      const again = Document.seal(plain, { chunkBytes: 2048, convergenceSecret: 'goon' });
-      assert.strictEqual(scoped.convergence, 'scoped');
-      assert.notStrictEqual(scoped.merkleRootHex, open.merkleRootHex);
-      assert.strictEqual(scoped.merkleRootHex, again.merkleRootHex);
-      assert.ok(!JSON.stringify(scoped.record()).includes('goon'), 'the secret never leaves');
-
-      const outsider = Document.fromRecord(scoped.record());
-      const insider = Document.fromRecord(scoped.record()).setConvergenceSecret('goon');
-      const wrong = Document.fromRecord(scoped.record()).setConvergenceSecret('other');
-      for (const b of scoped.blobs) {
-        const ct = scoped.bytesFor(b.index);
-        const key = scoped.keyFor(b.index);
-        assert.strictEqual(outsider.openBlob(b.index, key, ct).ok, true);
-        assert.strictEqual(insider.openBlob(b.index, key, ct).ok, true);
-        const bad = wrong.openBlob(b.index, key, ct);
-        assert.strictEqual(bad.ok, false);
-        assert.strictEqual(bad.error, 'key is not derived from the blob content');
+    it('a public payment hash does not let anyone test a guess of the plaintext', function () {
+      const pin = String(crypto.randomInt(10000)).padStart(4, '0');
+      const doc = Document.seal(Buffer.from(`Vault access code: ${pin}`));
+      const leaf = doc.blob(0);
+      // The old convergent key was a hash of the plaintext; now nothing public derives from it.
+      for (let i = 0; i < 10000; i++) {
+        const guess = Buffer.from(`Vault access code: ${String(i).padStart(4, '0')}`);
+        const derived = crypto.createHash('sha256').update(guess).digest('hex');
+        assert.notStrictEqual(derived, leaf.paymentHashHex);
+        assert.notStrictEqual(derived, leaf.blobHashHex);
       }
     });
 
-    it('private mode keeps random keys and the old scheme still opens', function () {
+    it('refuses the removed convergent options', function () {
+      assert.throws(() => Document.seal(Buffer.from('x'), { convergent: true }), /convergent sealing was removed/);
+      assert.throws(() => Document.seal(Buffer.from('x'), { convergenceSecret: 'goon' }), /convergent sealing was removed/);
+      assert.strictEqual(Document.convergentKey, undefined);
+      assert.strictEqual(Document.CONVERGENT_SCHEME, undefined);
+      assert.deepStrictEqual(Document.SEALED_SCHEMES, [SCHEME]);
+    });
+
+    it('a buyer opens every blob with its key, and only with its key', function () {
       const plain = crypto.randomBytes(3000);
-      const a = Document.seal(plain, { chunkBytes: 2048, private: true });
-      const b = Document.seal(plain, { chunkBytes: 2048, private: true });
-      assert.strictEqual(a.convergence, null);
-      assert.notStrictEqual(a.merkleRootHex, b.merkleRootHex);
-      assert.ok(a.blobs.every((x) => x.scheme === SCHEME));
-      assert.ok(!('convergence' in a.inventoryItem()));
+      const a = Document.seal(plain, { chunkBytes: 2048 });
       const buyer = Document.fromRecord(a.record());
+      const other = Document.seal(plain, { chunkBytes: 2048 });
+      assert.strictEqual(buyer.openBlob(0, other.keyFor(0), a.bytesFor(0)).ok, false);
       for (const x of a.blobs) {
         assert.strictEqual(buyer.openBlob(x.index, a.keyFor(x.index), a.bytesFor(x.index)).ok, true);
       }
       assert.ok(buyer.content().equals(plain));
     });
 
-    it('a convergent leaf opened with a key not derived from its content is refused', function () {
-      const forged = Document.seal(crypto.randomBytes(3000), { chunkBytes: 2048, private: true });
-      const record = forged.record();
-      // The scheme is not a tree leaf, so relabelling keeps the root.
-      for (const b of record.blobs) b.scheme = CONVERGENT_SCHEME;
-      const buyer = Document.fromRecord(record);
-      assert.strictEqual(buyer.convergence, 'public');
-      assert.strictEqual(buyer.merkleRootHex, forged.merkleRootHex);
-      const out = buyer.openBlob(0, forged.keyFor(0), forged.bytesFor(0));
-      assert.strictEqual(out.ok, false);
-      assert.strictEqual(out.error, 'key is not derived from the blob content');
-    });
-
-    it('repeated content is committed by the count-bound root', function () {
+    it('repeated content seals to distinct chunks under a count-bound root', function () {
       const doc = Document.seal(Buffer.alloc(2032 * 4, 3), { chunkBytes: 2048 });
-      assert.strictEqual(new Set(doc.blobs.map((b) => b.blobHashHex)).size, 1);
+      assert.strictEqual(new Set(doc.blobs.map((b) => b.blobHashHex)).size, 4);
       const buyer = Document.fromRecord(doc.record());
       for (const b of doc.blobs) assert.ok(buyer.acceptBytes(b.index, doc.bytesFor(b.index)));
     });

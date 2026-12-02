@@ -26,12 +26,13 @@ const {
   PEER_SCORE_LOGICAL_REGISTER_DUPLICATE_WINDOW_MS,
   PEER_MAX_RELAY_NEST_DEPTH,
   PEER_BAN_TTL_MS,
+  PEER_MAX_INBOUND_CONNECTIONS,
+  PEER_MAX_INBOUND_PER_IP,
   PEER_RELAY_CREDIT_COST,
   PEER_SCORE_RELAY_NEST_EXCEEDED_PENALTY,
   CHAT_MAX_RELAYS_PER_ORIGIN_PER_MINUTE,
   PEER_MAX_PENDING_SEALED_DELIVERIES,
   PEER_MAX_PENDING_SEALED_BYTES,
-  PEER_MAX_HELD_CHUNK_BYTES,
   PEER_PENDING_SEALED_TTL_MS,
   PEER_MAX_SEALED_BLOB_PARTS,
   PEER_MAX_SEALED_BLOB_ALTERNATES,
@@ -422,6 +423,62 @@ function canonicalPeerAddress (host, port) {
 
 // Dependencies
 const net = require('net');
+
+/**
+ * Host part of a connection name (`host:port`, `[v6]:port`, or a bare
+ * inbound `v6:port` from `remoteAddress`), without brackets.
+ * @param {string} originName
+ * @returns {string}
+ * @private
+ */
+function connectionHost (originName) {
+  const s = String(originName || '').trim();
+  if (!s) return '';
+  if (s.startsWith('[')) {
+    const end = s.indexOf(']');
+    return end > 0 ? s.slice(1, end) : '';
+  }
+  const i = s.lastIndexOf(':');
+  if (i <= 0) return s;
+  const host = s.slice(0, i);
+  return /^\d+$/.test(s.slice(i + 1)) ? host : s;
+}
+
+/**
+ * IP an inbound peer is held to: the IPv4 address (IPv4-mapped IPv6 is
+ * unwrapped), or the /64 of an IPv6 address. `null` for hostnames.
+ * @param {string} host
+ * @returns {string|null}
+ * @private
+ */
+function peerIpKey (host) {
+  let h = String(host || '').trim().toLowerCase();
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
+  if (mapped) h = mapped[1];
+  const kind = net.isIP(h);
+  if (kind === 4) return h;
+  if (kind !== 6) return null;
+  const [head, tail = ''] = h.split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  const fill = h.includes('::') ? Array(Math.max(0, 8 - left.length - right.length)).fill('0') : [];
+  const groups = left.concat(fill, right).map((g) => (g || '0').replace(/^0+(?=.)/, ''));
+  return `${groups.slice(0, 4).join(':')}::/64`;
+}
+
+/**
+ * Loopback peers share one address legitimately (local meshes, tests), so
+ * they are never banned or capped by IP.
+ * @param {string} host
+ * @returns {boolean}
+ * @private
+ */
+function isLoopbackHost (host) {
+  let h = String(host || '').trim().toLowerCase();
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
+  if (mapped) h = mapped[1];
+  return h === 'localhost' || h === '::1' || /^127\./.test(h);
+}
 const crypto = require('crypto');
 const { Level } = require('level');
 const stream = require('stream');
@@ -599,8 +656,6 @@ const {
   openWithClaimPreimage,
   requestMatchesPaymentHash,
   requestUnlocksContentKey,
-  CONVERGENT_SCHEME,
-  isConvergentKey
 } = Document;
 
 // Strict JSON
@@ -800,6 +855,12 @@ class Peer extends Service {
         peers: {
           max: 0,
           shuffle: 8
+        },
+        // Inbound admission: total sockets the server accepts, and concurrent
+        // sockets per IP (an IPv6 /64). Loopback is exempt from `perIp`.
+        inbound: {
+          max: PEER_MAX_INBOUND_CONNECTIONS,
+          perIp: PEER_MAX_INBOUND_PER_IP
         }
       },
       interface: '0.0.0.0',
@@ -875,7 +936,6 @@ class Peer extends Service {
       },
       maxPendingSealedDeliveries: PEER_MAX_PENDING_SEALED_DELIVERIES,
       maxPendingSealedBytes: PEER_MAX_PENDING_SEALED_BYTES,
-      maxHeldChunkBytes: PEER_MAX_HELD_CHUNK_BYTES,
       pendingSealedTtlMs: PEER_PENDING_SEALED_TTL_MS,
       maxDocumentRelayRoutes: PEER_MAX_DOCUMENT_RELAY_ROUTES,
       state: Object.assign({
@@ -945,6 +1005,7 @@ class Peer extends Service {
     // Create a server only when listening is requested
     if (this.settings.listen) {
       this.server = net.createServer(this._NOISESocketHandler.bind(this));
+      this.server.maxConnections = this._inboundLimits().max;
     } else {
       // Minimal stub when neither listening nor networking is enabled
       this.server = {
@@ -1033,20 +1094,6 @@ class Peer extends Service {
     this._sealedBlobQuotes = new Map();
     /** Buyer: quotes received, paymentHashHex → `{ quote, origin, frameHex, received }`. */
     this._receivedBlobQuotes = new Map();
-    /**
-     * Opened convergent chunks, `"blobHashHex|paymentHashHex"` →
-     * `{ keyHex, iv, scheme, convergence, ciphertext }`. A chunk another
-     * document shares is opened from here instead of bought again. Bounded by
-     * `maxHeldChunkBytes`, oldest first.
-     */
-    this._heldChunks = new Map();
-    this._heldChunkBytes = 0;
-    /**
-     * Leaf records of convergent trees received here (`documentId` → hash-only
-     * Document record, newest last, at most 256), so {@link Peer#seedDocument}
-     * can sell the same tree again from the held chunks.
-     */
-    this._seedRecords = new Map();
     this._pendingDocumentRequestSeq = 0;
     /** Private reverse routes for rewritten DocumentRequests (never gossiped). */
     this._documentRelayRoutes = Object.create(null);
@@ -1327,6 +1374,51 @@ class Peer extends Service {
    * @param {string} originName
    * @param {string} reason
    */
+  /**
+   * Inbound limits from `constraints.inbound`.
+   * @returns {{ max: number, perIp: number }}
+   * @private
+   */
+  _inboundLimits () {
+    const c = (this.settings.constraints && this.settings.constraints.inbound) || {};
+    const max = Number(c.max);
+    const perIp = Number(c.perIp);
+    return {
+      max: Number.isInteger(max) && max > 0 ? max : PEER_MAX_INBOUND_CONNECTIONS,
+      perIp: Number.isInteger(perIp) && perIp > 0 ? perIp : PEER_MAX_INBOUND_PER_IP
+    };
+  }
+
+  /**
+   * Count an inbound socket against its IP, refusing it past `perIp`
+   * concurrent sockets (loopback exempt). The count drops when it closes.
+   * @param {Object} socket
+   * @returns {boolean}
+   * @private
+   */
+  _admitInbound (socket) {
+    const host = socket && socket.remoteAddress;
+    if (!host || isLoopbackHost(host)) return true;
+    const key = peerIpKey(host);
+    if (!key) return true;
+    if (!this._inboundByIp) this._inboundByIp = new Map();
+    const count = this._inboundByIp.get(key) || 0;
+    if (count >= this._inboundLimits().perIp) {
+      this.emit('warning', `[FABRIC:PEER] Refusing inbound from ${key}: ${count} connections already open`);
+      return false;
+    }
+    this._inboundByIp.set(key, count + 1);
+    let released = false;
+    socket.once('close', () => {
+      if (released) return;
+      released = true;
+      const n = (this._inboundByIp.get(key) || 1) - 1;
+      if (n > 0) this._inboundByIp.set(key, n);
+      else this._inboundByIp.delete(key);
+    });
+    return true;
+  }
+
   _banPeer (originName, reason) {
     if (!originName) return;
     const ps = this.settings.peerScore || {};
@@ -1335,6 +1427,11 @@ class Peer extends Service {
     const until = Date.now() + banMs;
     const entry = { until, reason: String(reason || 'misbehavior') };
     this._peerBans.set(`addr:${originName}`, entry);
+    // The source port of an inbound peer is ephemeral: hold the IP (or /64)
+    // so a new connection from a new port is still refused. Loopback is exempt.
+    const host = connectionHost(originName);
+    const ipKey = isLoopbackHost(host) ? null : peerIpKey(host);
+    if (ipKey) this._peerBans.set(`ip:${ipKey}`, entry);
     const peerId = (this._addressToId && this._addressToId[originName]) || null;
     const reg = (this._state.peers && (this._state.peers[peerId] || this._state.peers[originName])) || null;
     const pk = normalizePeerPubkeyHex(
@@ -1360,6 +1457,11 @@ class Peer extends Service {
       if (!v || !(v.until > now)) this._peerBans.delete(k);
     }
     if (originName && this._peerBans.has(`addr:${originName}`)) return true;
+    if (originName) {
+      const host = connectionHost(originName);
+      const ipKey = isLoopbackHost(host) ? null : peerIpKey(host);
+      if (ipKey && this._peerBans.has(`ip:${ipKey}`)) return true;
+    }
     const pk = normalizePeerPubkeyHex(pubkeyHex);
     if (pk && this._peerBans.has(`pk:${pk}`)) return true;
     if (originName) {
@@ -5020,6 +5122,10 @@ class Peer extends Service {
       if (typeof socket.destroy === 'function') socket.destroy();
       return;
     }
+    if (!this._admitInbound(socket)) {
+      if (typeof socket.destroy === 'function') socket.destroy();
+      return;
+    }
 
     socket._destroyFabric = () => {
       this._destroyFabric(socket, target);
@@ -5446,14 +5552,12 @@ class Peer extends Service {
    * `HTLC_MINIMUM_SATS`, since each blob settles with its own HTLC.
    * @param {number} [opts.creditRateSats] Per-blob price on the credit rail:
    * the key is revealed first and the buyer pays afterwards with a channel
-   * transfer, so any positive price works (no HTLC minimum). Convergent
-   * documents only — random-key documents never reveal before payment.
-   * Each credit request goes through `settings.sealedBlobCredit`.
+   * transfer, so any positive price works (no HTLC minimum). The seller
+   * extends that trust: each credit request goes through
+   * `settings.sealedBlobCredit`, bounded by `creditLimitSats`.
    * @param {number} [opts.creditLimitSats] Most a buyer may owe this seller
    * at once (passed to `settings.sealedBlobCredit` as `limitSats`).
    * @param {string} [opts.documentId] Catalog id (default: the Document's).
-   * A convergent document is always published under its tree root, so every
-   * seller's offers line up; a different id is kept only as a local `label`.
    * @returns {{ ok: boolean, documentId: (string|undefined), label: (string|null|undefined), error: (string|undefined) }}
    */
   publishSealedDocument (doc, opts = {}) {
@@ -5465,12 +5569,9 @@ class Peer extends Service {
       return { ok: false, error: `rateSats ${rateSats} is below the ${HTLC_MINIMUM_SATS}-sat HTLC minimum (use 0 for free, or larger blobs)` };
     }
     const creditRateSats = Math.max(0, Math.floor(Number(opts.creditRateSats) || 0));
-    if (creditRateSats > 0 && !doc.convergent) {
-      return { ok: false, error: 'creditRateSats needs a convergent document (private documents are paid before the key is revealed)' };
-    }
     const creditLimitSats = opts.creditLimitSats != null ? Math.max(0, Math.floor(Number(opts.creditLimitSats) || 0)) : null;
     const named = String(opts.documentId || doc.documentId || doc.merkleRootHex || '').trim();
-    const documentId = doc.convergent ? String(doc.merkleRootHex || '') : named;
+    const documentId = named;
     const label = named && named !== documentId ? named : null;
     if (!documentId) return { ok: false, error: 'documentId required' };
     if (!isWireDocumentId(documentId)) return { ok: false, error: 'documentId too long for the wire' };
@@ -5515,7 +5616,7 @@ class Peer extends Service {
   }
 
   /**
-   * Seller: reveal a convergent blob key on credit (pay after verify). The
+   * Seller: reveal a blob key on credit (pay after verify). The
    * request must name the blob's payment hash, set `credit: true`, and carry
    * a `creditRef` the buyer will name in its channel transfer. The host's
    * `settings.sealedBlobCredit({ buyer, buyerPubkey, documentId, blobIndex,
@@ -6260,7 +6361,6 @@ class Peer extends Service {
             paymentHashHex: first.paymentHashHex,
             iv: first.iv,
             scheme: first.scheme,
-            convergence: first.convergence || null,
             verified: !!first.verified,
             origin: first.origin,
             frame: first.frame
@@ -6300,7 +6400,6 @@ class Peer extends Service {
             paymentHashHex,
             iv: String(obj.iv),
             scheme: obj.scheme || null,
-            convergence: Peer._frameConvergence(obj),
             origin: originName ? String(originName) : null,
             frame: altFrame
           });
@@ -6355,7 +6454,6 @@ class Peer extends Service {
       paymentHashHex,
       iv: String(obj.iv),
       scheme: obj.scheme || null,
-      convergence: Peer._frameConvergence(obj),
       verified,
       origin: originName ? String(originName) : null,
       frame: frame64
@@ -6624,263 +6722,6 @@ class Peer extends Service {
   }
 
   /**
-   * `convergence` claimed by a frame: 'public' | 'scoped' | null
-   * @private
-   */
-  static _frameConvergence (obj) {
-    const c = obj && obj.convergence;
-    return c === 'public' || c === 'scoped' ? c : null;
-  }
-
-  /**
-   * Whether an opened key is the one the plaintext derives. Unauthenticated
-   * frame fields only choose whether to check, so this reports rather than
-   * refuses: GCM under the paid key and the Merkle root already bind the bytes.
-   * @param {Object} candidate held part (scheme, iv, convergence)
-   * @param {Buffer} plaintext
-   * @param {string|null} keyHex
-   * @returns {boolean|null} null when it cannot be checked
-   * @private
-   */
-  _convergentDerivation (candidate, plaintext, keyHex) {
-    if (!candidate || candidate.scheme !== CONVERGENT_SCHEME || !keyHex) return null;
-    const scoped = candidate.convergence === 'scoped';
-    const secret = this.settings.convergenceSecret;
-    if (scoped && (secret == null || secret === '')) return null;
-    return isConvergentKey(plaintext, keyHex, { iv: candidate.iv, secret: scoped ? secret : null });
-  }
-
-  /**
-   * Keep an opened convergent chunk (ciphertext + key) so another document
-   * sharing it opens without buying it again. Oldest go first past
-   * `maxHeldChunkBytes` (0 keeps none).
-   * @param {Object} chunk `{ blobHashHex, paymentHashHex, keyHex, iv, scheme, convergence, ciphertext }`
-   * @private
-   */
-  _rememberHeldChunk (chunk) {
-    const setting = Number(this.settings.maxHeldChunkBytes);
-    const budget = Number.isFinite(setting) && setting >= 0 ? setting : PEER_MAX_HELD_CHUNK_BYTES;
-    const size = chunk.ciphertext ? chunk.ciphertext.length : 0;
-    if (!budget || !size || size > budget) return;
-    const key = `${chunk.blobHashHex}|${chunk.paymentHashHex}`;
-    const prior = this._heldChunks.get(key);
-    if (prior) {
-      this._heldChunks.delete(key);
-      this._heldChunkBytes -= prior.ciphertext.length;
-    }
-    while (this._heldChunks.size && this._heldChunkBytes + size > budget) {
-      const [oldest, value] = this._heldChunks.entries().next().value;
-      this._heldChunks.delete(oldest);
-      this._heldChunkBytes -= value.ciphertext.length;
-    }
-    this._heldChunks.set(key, {
-      keyHex: chunk.keyHex,
-      iv: String(chunk.iv),
-      scheme: chunk.scheme || null,
-      convergence: chunk.convergence || null,
-      ciphertext: chunk.ciphertext
-    });
-    this._heldChunkBytes += size;
-  }
-
-  /**
-   * A chunk this Peer can open without buying it: one opened before (any
-   * document), or one of a sealed document it sells. Chunk identity is the
-   * blob hash plus the payment hash (`SHA256(K_i)`), so a match is the same
-   * ciphertext under the same key.
-   * @param {string} blobHashHex
-   * @param {string} paymentHashHex
-   * @returns {{ keyHex: string, iv: string, scheme: (string|null), convergence: (string|null), ciphertext: Buffer }|null}
-   */
-  /**
-   * Keep the leaf record of a convergent tree just received in full, so it
-   * can be seeded. Random-key trees are not kept: their chunks are not held.
-   * @private
-   * @returns {boolean} kept
-   */
-  _rememberSeedRecord (documentId, row, leaves, plain, size) {
-    const parts = leaves.map((l) => row.parts.get(l.index));
-    if (!parts.length || !parts.every((p) => p && p.scheme === CONVERGENT_SCHEME)) return false;
-    const record = {
-      type: 'Document',
-      documentId,
-      merkleRootHex: row.merkleRootHex,
-      blobTotal: row.total,
-      chunkBytes: parts.reduce((max, p) => Math.max(max, p.ciphertext.length), 0),
-      sealed: true,
-      convergence: parts.some((p) => p.convergence === 'scoped') ? 'scoped' : 'public',
-      size,
-      blobs: parts.map((p, i) => ({
-        index: i,
-        total: row.total,
-        blobHashHex: p.blobHashHex,
-        paymentHashHex: p.paymentHashHex,
-        size: p.ciphertext.length,
-        plaintextSize: plain[i].length,
-        iv: p.iv,
-        scheme: p.scheme
-      }))
-    };
-    this._seedRecords.delete(documentId);
-    this._seedRecords.set(documentId, record);
-    while (this._seedRecords.size > 256) this._seedRecords.delete(this._seedRecords.keys().next().value);
-    return true;
-  }
-
-  /**
-   * @param {string} documentId
-   * @returns {boolean} a convergent tree received here that {@link Peer#seedDocument} may sell
-   */
-  seedableDocument (documentId) {
-    return this._seedRecords.has(String(documentId || '').trim());
-  }
-
-  /**
-   * Seed after download: sell a convergent tree this Peer received, as the
-   * same tree (same root, chunks, and keys), rebuilt from the held chunks —
-   * nothing is resealed. Fails when a chunk was evicted from the held store
-   * (`maxHeldChunkBytes`); reseal the plaintext then, which gives the same
-   * tree for public convergence. Seller terms as {@link Peer#publishSealedDocument}.
-   * @param {string} documentId
-   * @param {Object} [opts] `{ rateSats, creditRateSats, creditLimitSats, convergenceSecret }`
-   * @returns {{ ok: boolean, documentId: (string|undefined), error: (string|undefined) }}
-   */
-  seedDocument (documentId, opts = {}) {
-    const id = String(documentId || '').trim();
-    const record = this._seedRecords.get(id);
-    if (!record) return { ok: false, error: 'no convergent document received under that id' };
-    const doc = Document.fromRecord(record);
-    if (opts.convergenceSecret != null) doc.setConvergenceSecret(opts.convergenceSecret);
-    for (const b of record.blobs) {
-      const held = this.heldChunk(b.blobHashHex, b.paymentHashHex);
-      if (!held) return { ok: false, error: `blob ${b.index} is no longer held (raise maxHeldChunkBytes, or reseal the plaintext)` };
-      if (!doc.acceptBytes(b.index, held.ciphertext) || !doc.setKey(b.index, held.keyHex)) {
-        return { ok: false, error: `held blob ${b.index} does not match the tree` };
-      }
-    }
-    const out = this.publishSealedDocument(doc, Object.assign({}, opts, { documentId: id }));
-    if (out.ok) this.emit('documentSeeded', { documentId: out.documentId, merkleRootHex: doc.merkleRootHex, blobTotal: doc.blobTotal });
-    return out;
-  }
-
-  heldChunk (blobHashHex, paymentHashHex) {
-    const bh = String(blobHashHex || '').toLowerCase();
-    const ph = String(paymentHashHex || '').toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(bh) || !/^[0-9a-f]{64}$/.test(ph)) return null;
-    const key = `${bh}|${ph}`;
-    const own = this._heldChunks.get(key);
-    if (own) {
-      this._heldChunks.delete(key);
-      this._heldChunks.set(key, own);
-      return Object.assign({}, own);
-    }
-    const hit = this._sealedBlobByPaymentHash.get(ph);
-    const doc = hit ? this._getSealedBlobDocument(hit.documentId) : null;
-    const leaf = doc ? doc.blob(hit.blobIndex) : null;
-    if (!leaf || leaf.blobHashHex !== bh) return null;
-    const keyHex = doc.keyFor(hit.blobIndex);
-    const ciphertext = doc.bytesFor(hit.blobIndex);
-    if (!keyHex || !ciphertext) return null;
-    return { keyHex, iv: leaf.iv, scheme: leaf.scheme || null, convergence: doc.convergence || null, ciphertext };
-  }
-
-  /**
-   * Fill one blob of a sealed tree from a held chunk (see {@link Peer#heldChunk})
-   * and open it, as a paid key reveal would. The offer's leaf names the chunk;
-   * the IV must match, an inclusion proof is checked when given, and the whole tree is
-   * still checked against its root once every blob is open.
-   * @param {Object} opts
-   * @param {string} opts.documentId
-   * @param {string} opts.merkleRootHex
-   * @param {number} opts.blobTotal
-   * @param {number} opts.blobIndex
-   * @param {string} opts.blobHashHex
-   * @param {string} opts.paymentHashHex
-   * @param {string} [opts.iv] advertised IV
-   * @param {string[]} [opts.proof] inclusion proof
-   * @returns {Object} same shape as the key-reveal handler
-   */
-  adoptHeldChunk (opts = {}) {
-    const documentId = String(opts.documentId || '').trim();
-    const root = String(opts.merkleRootHex || '').toLowerCase();
-    const blobIndex = Number(opts.blobIndex);
-    const blobTotal = Number(opts.blobTotal);
-    const blobHashHex = String(opts.blobHashHex || '').toLowerCase();
-    const paymentHashHex = String(opts.paymentHashHex || '').toLowerCase();
-    const fail = (error) => ({ ok: false, error, documentId, blobIndex });
-    if (!documentId || !isWireDocumentId(documentId)) return fail('documentId required');
-    if (!/^[0-9a-f]{64}$/.test(root)) return fail('merkleRootHex required');
-    const maxParts = Math.max(1, Number(this.settings.maxSealedBlobParts) || PEER_MAX_SEALED_BLOB_PARTS);
-    if (!Number.isInteger(blobTotal) || blobTotal < 1 || blobTotal > maxParts || !Number.isInteger(blobIndex) || blobIndex < 0 || blobIndex >= blobTotal) {
-      return fail('blobTotal/blobIndex out of range');
-    }
-    const held = this.heldChunk(blobHashHex, paymentHashHex);
-    if (!held) return fail('chunk not held');
-    if (opts.iv && !Document.sameIv(opts.iv, held.iv)) return fail('held chunk iv differs from the offer');
-    let verified = false;
-    if (Array.isArray(opts.proof)) {
-      verified = Document.verifyInclusion({ merkleRootHex: root, blobTotal, blobIndex, blobHashHex, paymentHashHex, iv: held.iv, proof: opts.proof });
-      if (!verified) return fail('held chunk is not committed by the document root (inclusion proof)');
-    }
-    const rowKey = `${documentId}|${root}`;
-    let row = this.pendingSealedBlobs[rowKey];
-    if (row && row.total !== blobTotal) return fail('blobTotal disagrees with the tree being assembled');
-    if (row && row.opened.has(blobIndex)) {
-      const part = row.parts.get(blobIndex);
-      if (part && part.blobHashHex === blobHashHex) return { ok: true, already: true, documentId, blobIndex, opened: row.opened.size, total: row.total };
-      return fail('a different blob is already open at that index');
-    }
-    if (!row) {
-      row = {
-        documentId,
-        total: blobTotal,
-        merkleRootHex: root,
-        parts: new Map(),
-        opened: new Map(),
-        origin: null,
-        originName: null,
-        pinned: true,
-        bytes: 0,
-        originBytes: new Map(),
-        created: Date.now(),
-        updated: Date.now()
-      };
-      this.pendingSealedBlobs[rowKey] = row;
-    } else if (!row.pinned) {
-      row.pinned = true;
-      this._resizeSealedRow(row);
-    }
-    const reserved = this._reserveSealedBytes(row, rowKey, null, held.ciphertext.length);
-    if (!reserved.ok) {
-      if (!row.parts.size && !row.opened.size) this._dropSealedRow(rowKey);
-      return fail(reserved.error);
-    }
-    row.parts.set(blobIndex, {
-      ciphertext: held.ciphertext,
-      blobHashHex,
-      paymentHashHex,
-      iv: held.iv,
-      scheme: held.scheme,
-      convergence: held.convergence,
-      verified,
-      origin: null,
-      frame: null
-    });
-    row.updated = Date.now();
-    const room = this._settleSealedRow(row, rowKey);
-    if (!room.ok) return fail(room.error);
-    return this._handleSealedBlobKeyReveal({
-      documentId,
-      blobIndex,
-      keyHex: held.keyHex,
-      paymentHashHex,
-      merkleRootHex: root,
-      iv: held.iv,
-      held: true
-    }, null);
-  }
-
-  /**
    * Which held sealed blob a payment hash belongs to. Lets the buyer map a
    * channel `ChannelHtlcFulfill` preimage back onto the blob it unlocks.
    * @param {string} paymentHashHex
@@ -7052,18 +6893,6 @@ class Peer extends Service {
     row.updated = Date.now();
     this._resizeSealedRow(row);
     const keyHex = reveal.keyHex ? String(reveal.keyHex).toLowerCase() : null;
-    const derived = this._convergentDerivation(chosen, opened.plaintext, keyHex);
-    if (chosen.scheme === CONVERGENT_SCHEME && keyHex) {
-      this._rememberHeldChunk({
-        blobHashHex: part.blobHashHex,
-        paymentHashHex: chosen.paymentHashHex,
-        keyHex,
-        iv: chosen.iv,
-        scheme: chosen.scheme,
-        convergence: chosen.convergence || null,
-        ciphertext: part.ciphertext
-      });
-    }
     this.emit('documentBlobOpened', {
       documentId,
       blobIndex,
@@ -7076,10 +6905,6 @@ class Peer extends Service {
       preimageHex: reveal.preimageHex ? String(reveal.preimageHex).toLowerCase() : keyHex,
       paymentHashHex: chosen.paymentHashHex || null,
       blobHashHex: part.blobHashHex,
-      // true / false when the key could be checked against the content
-      // (convergent scheme, and the scope secret when scoped); null otherwise.
-      derived,
-      held: reveal.held === true,
       origin: origin || row.origin
     });
     if (row.opened.size < row.total) {
@@ -7108,7 +6933,6 @@ class Peer extends Service {
     this._dropSealedRow(`${documentId}|${row.merkleRootHex}`);
     const buffer = Buffer.concat(plain);
     this._storeReceivedDocument(documentId, buffer);
-    const seedable = this._rememberSeedRecord(documentId, row, leaves, plain, buffer.length);
     const ev = {
       documentId,
       buffer,
@@ -7117,7 +6941,6 @@ class Peer extends Service {
       sealed: true,
       perBlob: true,
       opened: true,
-      seedable,
       origin: origin || row.origin
     };
     this.emit('documentReceived', ev);
@@ -9178,6 +9001,7 @@ class Peer extends Service {
           this.server.close(() => {
             if (this.settings.listen) {
               this.server = net.createServer(this._NOISESocketHandler.bind(this));
+              this.server.maxConnections = this._inboundLimits().max;
               this._peerServerRuntimeErrorBound = false;
             }
             rejectListen(error);

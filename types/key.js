@@ -406,7 +406,9 @@ const SIGNING_TAGS = Object.freeze({
   // (a Passport sign-in, a delegation grant, a group contract).
   PASSPORT_COSIGNER: 'Fabric/PassportCosigner',
   ORACLE_ATTESTATION: 'Fabric/OracleAttestation',
-  FEDERATION_INVITE: 'Fabric/FederationInvite'
+  FEDERATION_INVITE: 'Fabric/FederationInvite',
+  // Signed capability tokens (`Token#toSignedString`, Hub admin tokens).
+  TOKEN: 'Fabric/Token'
 });
 const { payments } = require('bitcoinjs-lib');
 

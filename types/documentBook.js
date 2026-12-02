@@ -839,9 +839,8 @@ class DocumentBook extends Book {
         rootVerified,
         mime: it.mime || null,
         sealed,
-        // Sealed only: the convergence scope, and a pay-after-verify price
-        // (channel balance transfer once the chunk opened) next to the HTLC ask.
-        convergence: sealed && (it.convergence === 'public' || it.convergence === 'scoped') ? it.convergence : null,
+        // Sealed only: a pay-after-verify price (channel balance transfer once
+        // the chunk opened) next to the HTLC ask.
         creditRateSats: sealed && Number.isSafeInteger(Number(it.creditRateSats)) && Number(it.creditRateSats) > 0 ? Number(it.creditRateSats) : null,
         paymentModes: Array.isArray(it.paymentModes) ? it.paymentModes.filter((m) => m === 'htlc' || m === 'credit') : null,
         peerScore,
@@ -1519,8 +1518,8 @@ static readAsk (message, opts = {}) {
       byIndex.set(o.blobIndex, o.contentHashHex);
     }
     const distinct = new Set(byIndex.values());
-    // One convergent chunk repeated at every index is one key for one
-    // ciphertext, not a document-level seal.
+    // One chunk repeated at every index is one key for one ciphertext, not a
+    // document-level seal.
     if (byIndex.size > 1 && blobHashes.size === 1) return false;
     return distinct.size <= 1;
   }

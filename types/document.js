@@ -34,13 +34,12 @@
  * full leaf list will not fit in one AMP body, the advertised index carries
  * only the root (`leavesInline: false`).
  *
- * **Convergent by default.** `seal` derives each `K_i` (and its IV) from the
- * blob's plaintext, so the same bytes seal to the same blob hash, payment
- * hash, and root for every seller: a chunk two files (or two sellers) share is
- * one chunk, bought once and served by anyone holding it. Opening checks that
- * the key really is the content-derived one. `{ private: true }` keeps random
- * per-blob keys (no de-duplication, no confirmation-of-file exposure);
- * `convergenceSecret` scopes de-duplication to those who hold the secret.
+ * **Random keys only.** `seal` gives every blob a random `K_i` and IV, so no
+ * hash of a sealed document says anything about its plaintext: nobody can
+ * test a guess against a blob hash, payment hash, or root. (Content-derived,
+ * "convergent" keys were removed: they let anyone confirm or brute-force the
+ * contents of a sealed document from its public hashes.) A sale re-keys the
+ * requested blobs per buyer (`types/documentExchange`).
  */
 
 const crypto = require('crypto');
@@ -250,7 +249,6 @@ class Document extends State {
     /** @private */
     this._plaintexts = new Map();
     /** @private */
-    this._convergenceSecret = null;
     /** @private */
     this._meta = {
       merkleRootHex: null,
@@ -258,7 +256,6 @@ class Document extends State {
       blobTotal: 0,
       chunkBytes: DEFAULT_BLOB_CHUNK_BYTES,
       sealed: false,
-      convergence: null,
       size: null,
       documentId: null,
       publisher: null,
@@ -280,15 +277,12 @@ class Document extends State {
   // ---------------------------------------------------------------------
 
   /**
-   * Seal plaintext as a blob tree with one key per blob. Keys are derived
-   * from each blob's content (convergent) unless `private` is set.
+   * Seal plaintext as a blob tree with a random key and IV per blob.
    * @param {Buffer|string} plaintext
    * @param {Object} [opts]
    * @param {number} [opts.chunkBytes] Ciphertext blob size (default AMP-sized, leaving room for the inclusion proof); plaintext chunks are 16 bytes smaller.
    * @param {string} [opts.documentId] Catalog label (defaults to the Tree root). Offers from different sellers meet on the root, whatever label each uses.
    * @param {string} [opts.publisher] Publisher public key (hex).
-   * @param {boolean} [opts.private] random per-blob keys (no cross-seller de-duplication)
-   * @param {Buffer|string} [opts.convergenceSecret] scope convergent keys to holders of this secret
    * @returns {Document}
    */
   static seal (plaintext, opts = {}) {
@@ -297,16 +291,14 @@ class Document extends State {
     const chunkBytes = Math.min(normalizeChunkBytes(opts.chunkBytes || SEALED_BLOB_CHUNK_BYTES), SEALED_BLOB_CHUNK_BYTES);
     const plainChunk = Math.max(1, chunkBytes - GCM_TAG_BYTES);
     const total = Math.max(1, Math.ceil(plain.length / plainChunk));
-    const convergent = opts.private !== true;
-    const secret = convergent && opts.convergenceSecret != null && opts.convergenceSecret !== ''
-      ? opts.convergenceSecret
-      : null;
+    if (opts.convergent != null || (opts.convergenceSecret != null && opts.convergenceSecret !== '')) {
+      throw new Error('convergent sealing was removed: blob keys are always random');
+    }
     const doc = new Document({ blobs: [] });
-    doc._convergenceSecret = secret;
     const blobs = [];
     for (let i = 0; i < total; i++) {
       const slice = plain.subarray(i * plainChunk, Math.min(plain.length, (i + 1) * plainChunk));
-      const sealed = sealPlaintext(slice, { convergent, secret });
+      const sealed = sealPlaintext(slice);
       const blobHashHex = sha256Hex(sealed.ciphertext);
       blobs.push({
         index: i,
@@ -324,7 +316,6 @@ class Document extends State {
     }
     doc._setBlobs(blobs, {
       sealed: true,
-      convergence: convergent ? (secret ? 'scoped' : 'public') : null,
       chunkBytes,
       size: plain.length,
       documentId: opts.documentId || null,
@@ -912,8 +903,6 @@ class Document extends State {
     }));
     this._setBlobs(blobs, {
       sealed: record.sealed === true || blobs.some((b) => !!b.paymentHashHex && !!b.iv),
-      convergence: record.convergence === 'scoped' ? 'scoped'
-        : (record.convergence === 'public' || blobs.some((b) => b.scheme === CONVERGENT_SCHEME) ? 'public' : null),
       chunkBytes: record.chunkBytes != null ? Number(record.chunkBytes) : DEFAULT_BLOB_CHUNK_BYTES,
       size: record.size != null ? Number(record.size) : null,
       documentId: record.documentId || null,
@@ -944,7 +933,6 @@ class Document extends State {
     this._meta.blobTotal = this._blobs.length;
     this._meta.chunkBytes = meta.chunkBytes || this._meta.chunkBytes;
     this._meta.sealed = !!meta.sealed;
-    this._meta.convergence = meta.sealed && meta.convergence ? meta.convergence : null;
     this._meta.size = meta.size != null ? meta.size : null;
     this._meta.documentId = meta.documentId || this._meta.merkleRootHex;
     this._meta.publisher = meta.publisher || null;
@@ -961,14 +949,6 @@ class Document extends State {
   get blobTotal () { return this._meta.blobTotal; }
   get chunkBytes () { return this._meta.chunkBytes; }
   get sealed () { return this._meta.sealed; }
-  /**
-   * `'public'` (content-derived keys anyone can check), `'scoped'` (derived
-   * under a convergence secret), or `null` (private random keys / unsealed).
-   * @type {string|null}
-   */
-  get convergence () { return this._meta.convergence; }
-  /** True when blob keys are derived from content (cross-seller de-duplication). */
-  get convergent () { return !!this._meta.convergence; }
   /**
    * Plaintext byte length of the whole document. Named `contentSize` (not
    * `size`) because `State` already defines an own `size` property.
@@ -1000,7 +980,6 @@ class Document extends State {
       blobTotal: this._meta.blobTotal,
       chunkBytes: this._meta.chunkBytes,
       sealed: this._meta.sealed,
-      convergence: this._meta.convergence,
       size: this._meta.size,
       publisher: this._meta.publisher,
       signature: this._meta.signature,
@@ -1061,30 +1040,6 @@ class Document extends State {
     if (!leaf || !leaf.paymentHashHex || !HEX64.test(key)) return false;
     if (paymentHashHexFromKey(key) !== leaf.paymentHashHex) return false;
     this._keys.set(leaf.index, key);
-    return true;
-  }
-
-  /**
-   * Hold the convergence secret of a `'scoped'` document so opened blobs can
-   * be checked against their content-derived keys. Never part of `record()`.
-   * @param {Buffer|string|null} secret
-   * @returns {Document}
-   */
-  setConvergenceSecret (secret) {
-    this._convergenceSecret = secret == null || secret === '' ? null : secret;
-    return this;
-  }
-
-  /**
-   * True when a convergent blob's key can be checked against its plaintext
-   * here (public convergence, or scoped with the secret held).
-   * @param {Object} leaf
-   * @returns {boolean}
-   * @private
-   */
-  _checksConvergence (leaf) {
-    if (!leaf || leaf.scheme !== CONVERGENT_SCHEME) return false;
-    if (this._meta.convergence === 'scoped') return this._convergenceSecret != null;
     return true;
   }
 
@@ -1163,10 +1118,6 @@ class Document extends State {
     if (sha256Hex(ct) !== leaf.blobHashHex) return { ok: false, error: 'blob hash mismatch' };
     try {
       const plaintext = openCiphertext(ct, key, leaf.iv);
-      if (this._checksConvergence(leaf) &&
-          !isConvergentKey(plaintext, key, { iv: leaf.iv, secret: this._convergenceSecret })) {
-        return { ok: false, error: 'key is not derived from the blob content' };
-      }
       this._keys.set(i, key);
       this._ciphertexts.set(i, Buffer.from(ct));
       this._plaintexts.set(i, plaintext);
@@ -1240,7 +1191,6 @@ class Document extends State {
         return out;
       })
     };
-    if (this._meta.convergence) item.convergence = this._meta.convergence;
     if (creditRateSats != null && this._meta.sealed) {
       item.creditRateSats = creditRateSats;
       item.paymentModes = ['htlc', 'credit'];
@@ -1280,7 +1230,6 @@ class Document extends State {
         obj.paymentHashHex = b.paymentHashHex;
         obj.iv = b.iv;
         obj.scheme = b.scheme;
-        if (this._meta.convergence) obj.convergence = this._meta.convergence;
       }
       obj.proof = this.proofFor(b.index) || [];
       out.push(obj);
@@ -2388,81 +2337,17 @@ const SCHEME = 'aes-256-gcm-content';
 const BUYER_SEAL_SCHEME = 'aes-256-gcm-ecdh-buyer';
 const BUYER_SEAL_LABEL = 'Fabric/DocumentBuyerKey/v1';
 const DISCOVERY_SEAL_LABEL = 'Fabric/DocumentDiscovery/v1';
-const CONVERGENT_SCHEME = 'aes-256-gcm-convergent';
-const CONVERGENT_KEY_TAG = 'Fabric/DocumentConvergentKey';
-const CONVERGENT_IV_TAG = 'Fabric/DocumentConvergentIv';
-const SEALED_SCHEMES = Object.freeze([SCHEME, CONVERGENT_SCHEME]);
+const SEALED_SCHEMES = Object.freeze([SCHEME]);
 
 /**
- * Normalize a convergence secret to 32 bytes (`SHA256` of whatever was given).
- * @param {Buffer|string|null|undefined} secret
- * @returns {Buffer|null}
- * @private
- */
-function _convergenceSecret (secret) {
-  if (secret == null || secret === '') return null;
-  const buf = Buffer.isBuffer(secret) ? secret : Buffer.from(String(secret), 'utf8');
-  if (!buf.length) return null;
-  return crypto.createHash('sha256').update(buf).digest();
-}
-
-/**
- * Content-derived key for one chunk. A leading mode byte keeps the public
- * and secret-scoped namespaces disjoint.
- * @param {Buffer|string} plaintext
- * @param {Buffer|string} [secret] convergence secret (community scope)
- * @returns {Buffer} 32-byte key
- */
-function convergentKey (plaintext, secret) {
-  const plain = Buffer.isBuffer(plaintext) ? plaintext : Buffer.from(plaintext == null ? '' : plaintext);
-  const scope = _convergenceSecret(secret);
-  const head = scope ? Buffer.concat([Buffer.from([1]), scope]) : Buffer.from([0]);
-  return taggedHash(CONVERGENT_KEY_TAG, Buffer.concat([head, plain]));
-}
-
-/**
- * IV for a convergent key (a key is only ever used for one plaintext).
- * @param {Buffer|string} key32
- * @returns {Buffer} 12-byte IV
- */
-function convergentIv (key32) {
-  const key = Buffer.isBuffer(key32) ? key32 : Buffer.from(String(key32), 'hex');
-  if (key.length !== 32) throw new Error('content key must be 32 bytes');
-  return taggedHash(CONVERGENT_IV_TAG, key).subarray(0, 12);
-}
-
-/**
- * True when `keyHex` (and `iv`, when given) are the convergent derivation of
- * `plaintext` — the chunk is the canonical one for its content.
+ * Seal one plaintext under a fresh random key and IV.
  * @param {Buffer} plaintext
- * @param {Buffer|string} keyHex
- * @param {Object} [opts]
- * @param {Buffer|string} [opts.iv] base64 or Buffer
- * @param {Buffer|string} [opts.secret]
- * @returns {boolean}
- */
-function isConvergentKey (plaintext, keyHex, opts = {}) {
-  const key = Buffer.isBuffer(keyHex) ? keyHex : Buffer.from(String(keyHex || ''), 'hex');
-  if (key.length !== 32) return false;
-  const derived = convergentKey(plaintext, opts.secret);
-  if (!crypto.timingSafeEqual(derived, key)) return false;
-  if (opts.iv == null) return true;
-  const iv = Buffer.isBuffer(opts.iv) ? opts.iv : Buffer.from(String(opts.iv), 'base64');
-  return iv.length === 12 && iv.equals(convergentIv(key));
-}
-
-/**
- * @param {Buffer} plaintext
- * @param {Object} [opts]
- * @param {boolean} [opts.convergent] derive key and IV from the content
- * @param {Buffer|string} [opts.secret] convergence secret (with `convergent`)
  * @returns {{ key: Buffer, iv: Buffer, ciphertext: Buffer, contentSha256: string, encryption: object }}
  */
-function sealPlaintext (plaintext, opts = {}) {
+function sealPlaintext (plaintext) {
   const buf = Buffer.isBuffer(plaintext) ? plaintext : Buffer.from(plaintext);
-  const convergent = opts.convergent === true;
-  const key = convergent ? convergentKey(buf, opts.secret) : crypto.randomBytes(32);
-  const iv = convergent ? convergentIv(key) : crypto.randomBytes(12);
+  const key = crypto.randomBytes(32);
+  const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const enc = Buffer.concat([cipher.update(buf), cipher.final()]);
   const tag = cipher.getAuthTag();
@@ -2474,7 +2359,7 @@ function sealPlaintext (plaintext, opts = {}) {
     ciphertext,
     contentSha256,
     encryption: {
-      scheme: convergent ? CONVERGENT_SCHEME : SCHEME,
+      scheme: SCHEME,
       iv: iv.toString('base64'),
       contentSha256
     }
@@ -3298,11 +3183,7 @@ Document.createBlobBatch = createBlobBatch;
 Document.isWellFormedBlobBatch = isWellFormedBlobBatch;
 Document.openBlobBatch = openBlobBatch;
 Document.SCHEME = SCHEME;
-Document.CONVERGENT_SCHEME = CONVERGENT_SCHEME;
 Document.SEALED_SCHEMES = SEALED_SCHEMES;
-Document.convergentKey = convergentKey;
-Document.convergentIv = convergentIv;
-Document.isConvergentKey = isConvergentKey;
 Document.wrapBlobKey = wrapBlobKey;
 Document.unwrapBlobKey = unwrapBlobKey;
 Document.BUYER_SEAL_SCHEME = BUYER_SEAL_SCHEME;

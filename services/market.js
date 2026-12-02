@@ -204,7 +204,6 @@ class Market extends Service {
    * @param {boolean} [settings.verifyBeforePay=true] Pay a sealed blob only once its ciphertext is held and committed by the root.
    * @param {boolean} [settings.quotes=false] Ask sellers for a per-buyer `DocumentBlobQuote`. The HTLC still pays the committed content hash. A quote hash is `SHA256(s)` and the wrap cannot be checked until `s` is revealed, so paying it lets the seller claim without delivering the key.
    * @param {boolean} [settings.credit=true] Take a seller's credit offer (`creditRateSats`) when a channel with it can pay: the key comes first, and the blob is paid with a channel transfer only once it opens. A blob that does not open is never paid.
-   * @param {Object|boolean} [settings.seed] Seed after download: sell every received convergent document again as the same tree, on these `Peer#publishSealedDocument` terms (`{ rateSats, creditRateSats, creditLimitSats }`; `true` = free).
    * @param {number} [settings.fundingSafetyMs=3600000] A funding whose outcome is unknown is released only after the address is reported unfunded this long after the last pay attempt.
    * @param {number} [settings.minHtlcLockBlocks=24] Refuse L1 HTLCs whose refund locktime is closer than this to the tip (or past).
    * @param {number} [settings.maxHtlcLockBlocks=4032] Refuse L1 HTLCs that lock funds longer than this (0 = no cap).
@@ -978,7 +977,6 @@ class Market extends Service {
     for (const [i, o] of plan.entries()) {
       const hash = contentHashHexFromObject(o);
       if (this._blobCovered(id, blobTotal > 1 || o.blobIndex != null ? i : undefined, hash, o.blobHashHex)) continue;
-      if (this._holds(id, i, o, hash)) continue;
       costSats += this._priceOf(o);
     }
     return { ok: true, plan, costSats, blobTotal, merkleRootHex: roots.size ? [...roots][0] : (want.merkleRootHex || null) };
@@ -1000,9 +998,8 @@ class Market extends Service {
 
   /**
    * True when a blob is already bought or a live purchase is working on it
-   * (from any seller). The same chunk (blob hash and payment hash) in flight
-   * at another index or under another document covers it too: once that
-   * opens, this blob is taken from the Peer's held chunks.
+   * (from any seller), or the same chunk (blob hash and payment hash) is
+   * already being bought at another index.
    * @private
    */
   _blobCovered (documentId, blobIndex, contentHashHex, blobHashHex = null) {
@@ -1017,24 +1014,8 @@ class Market extends Service {
         if (hash && s.contentHashHex && s.contentHashHex !== hash) return false;
         return s.status === 'complete' || s.status === 'claimed' || BLOCKING_STATUSES.includes(s.status);
       }
-      return !!(blob && hash && !s.held && s.blobHashHex === blob && s.contentHashHex === hash && BLOCKING_STATUSES.includes(s.status));
+      return !!(blob && hash && s.blobHashHex === blob && s.contentHashHex === hash && BLOCKING_STATUSES.includes(s.status));
     });
-  }
-
-  /**
-   * The Peer already holds this sealed chunk (opened before, or one it
-   * sells), so it opens without buying. A held open that failed for this blob
-   * is not tried again: the blob is bought instead.
-   * @private
-   */
-  _holds (documentId, blobIndex, offer, contentHashHex) {
-    const peer = this.peer;
-    if (!peer || typeof peer.heldChunk !== 'function' || typeof peer.adoptHeldChunk !== 'function') return false;
-    if (!offer || offer.sealed !== true || !offer.blobHashHex || !contentHashHex || !offer.merkleRootHex) return false;
-    const failed = Object.values(this._state.content.sessions).some((s) => s.held && s.status === 'failed' &&
-      s.documentId === documentId && Number(s.blobIndex) === Number(blobIndex));
-    if (failed) return false;
-    try { return !!peer.heldChunk(offer.blobHashHex, contentHashHex); } catch (_) { return false; }
   }
 
   // ---------------------------------------------------------------------
@@ -1104,8 +1085,8 @@ class Market extends Service {
       }
     }
     for (const want of Object.values(this._state.content.wants)) {
-      // Blobs left to a shared chunk in flight elsewhere: once nothing here
-      // is working, plan again (they open from the held chunks or are bought).
+      // Blobs left to a chunk in flight elsewhere: once nothing here is
+      // working, plan again.
       if (want.status === 'buying' && !this._wantLive(want.documentId)) want.status = 'wanted';
       if (want.status !== 'wanted') continue;
       this._refreshInventory(want);
@@ -1253,13 +1234,11 @@ class Market extends Service {
   openSession (want, offer, blobIndex, blobTotal) {
     const contentHashHex = contentHashHexFromObject(offer);
     const indexed = blobTotal > 1 || offer.blobIndex != null;
-    // A held chunk is opened locally: nothing to pay, nobody to pay.
-    const held = indexed && this._holds(want.documentId, blobIndex, offer, contentHashHex);
     const rate = Math.max(0, Math.floor(Number(offer.rateSats) || 0));
     // Credit (pay after the blob opens) needs a payment hash to ask for and a blob to open.
-    const credit = !held && indexed && contentHashHex ? this._creditFor(offer) : null;
+    const credit = indexed && contentHashHex ? this._creditFor(offer) : null;
     const onCredit = !!credit && (rate === 0 || credit.rateSats <= rate);
-    const amountSats = held ? 0 : (onCredit ? credit.rateSats : rate);
+    const amountSats = onCredit ? credit.rateSats : rate;
     if (!onCredit && amountSats > 0 && offer.sealed !== true) {
       want.lastError = 'paid unsealed offer: the seller could claim the payment without delivering';
       return null;
@@ -1275,7 +1254,7 @@ class Market extends Service {
     if (this._blobCovered(want.documentId, indexed ? blobIndex : undefined, contentHashHex, offer.blobHashHex)) return null;
     const sellerId = String(offer.sellerId || offer.sellerAddress || '');
     const probe = { documentId: want.documentId, blobIndex: indexed ? blobIndex : undefined, contentHashHex, sellerId };
-    if (!held && this._dedupeOwner(sellerDedupeKey(probe))) {
+    if (this._dedupeOwner(sellerDedupeKey(probe))) {
       want.lastError = `already paid ${sellerId} for this blob`;
       return null;
     }
@@ -1312,7 +1291,6 @@ class Market extends Service {
     session.iv = offer.iv || null;
     session.sealed = offer.sealed === true;
     session.rootVerified = offer.rootVerified === true;
-    if (held) session.held = true;
     if (channel) {
       session.rail = 'channel';
       session.channelId = channel.channelId;
@@ -1540,7 +1518,6 @@ class Market extends Service {
    * @private
    */
   async _settle (session) {
-    if (session.held) return this._openHeld(session);
     if (session.rail === 'credit') return this._requestCredit(session);
     if (session.status === 'open' && this._needsPrepay(session)) return this._requestPrepay(session);
     return this._fund(session);
@@ -1610,43 +1587,6 @@ class Market extends Service {
     session.lastError = null;
     this.emit('creditTransferred', { session, body });
     return true;
-  }
-
-  /**
-   * Open a held chunk into this tree (`Peer#adoptHeldChunk`): no payment and
-   * no seller. If the chunk is gone or does not fit, the session fails and
-   * the next plan buys the blob.
-   * @private
-   */
-  _openHeld (session) {
-    const peer = this.peer;
-    session.status = 'delivery_pending';
-    session.confirmedAt = this._now();
-    this._expect(session);
-    let res = null;
-    const outer = this._opening;
-    this._opening = session.settlementId;
-    try {
-      res = peer.adoptHeldChunk({
-        documentId: session.documentId,
-        merkleRootHex: session.merkleRootHex,
-        blobTotal: session.blobTotal,
-        blobIndex: session.blobIndex,
-        blobHashHex: session.blobHashHex,
-        paymentHashHex: session.contentHashHex,
-        iv: session.iv || undefined
-      });
-    } catch (e) {
-      res = { ok: false, error: errorMessage(e) };
-    } finally {
-      this._opening = outer;
-    }
-    if (res && res.ok) {
-      if (session.status === 'delivery_pending') this._complete(session, {});
-      this.commit();
-      return session;
-    }
-    return this._fail(session, `held chunk did not open: ${(res && res.error) || 'unknown'}`, { penalize: false });
   }
 
   /** @private */
@@ -2103,8 +2043,7 @@ class Market extends Service {
     session.status = status;
     session.completedAt = this._now();
     if (status === 'complete') {
-      // A held chunk opened locally: no seller delivered it.
-      if (!session.held) {
+      {
         const latencyMs = session.confirmedAt ? this._now() - session.confirmedAt : null;
         this.book.recordDelivery(session.sellerId, {
           ok: true,
@@ -2329,21 +2268,7 @@ class Market extends Service {
       want.status = 'complete';
       setRecord(this._state.content.completed, ev.documentId, { at: this._now(), merkleRootHex: ev.merkleRootHex || want.merkleRootHex || null });
     }
-    this._seed(ev);
     this.commit();
-  }
-
-  /**
-   * Seed after download (`settings.seed`): sell a received convergent tree
-   * again as the same tree, so later buyers of the same chunks may buy them here.
-   * @private
-   */
-  _seed (ev) {
-    const terms = this.settings.seed;
-    if (!terms || !ev.seedable || !this.peer || typeof this.peer.seedDocument !== 'function') return;
-    const out = this.peer.seedDocument(ev.documentId, terms === true ? {} : terms);
-    if (out.ok) this.emit('seeded', { documentId: out.documentId });
-    else this.emit('warning', `[MARKET] seeding ${ev.documentId} failed: ${out.error}`);
   }
 
   /**

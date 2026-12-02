@@ -459,6 +459,10 @@ const PEER_SCORE_LOGICAL_REGISTER_DUPLICATE_WINDOW_MS = 60000;
 const PEER_MAX_RELAY_NEST_DEPTH = 2;
 /** Default TTL for hard-misbehavior bans (pubkey + connection address). */
 const PEER_BAN_TTL_MS = 15 * 60 * 1000;
+/** Inbound sockets a Peer server accepts at once (`constraints.inbound.max`). */
+const PEER_MAX_INBOUND_CONNECTIONS = 256;
+/** Concurrent inbound sockets per IP / IPv6 /64 (`constraints.inbound.perIp`); loopback is exempt. */
+const PEER_MAX_INBOUND_PER_IP = 8;
 /** Inbound credit cost for {@link P2P_RELAY} mesh flood envelopes. */
 const PEER_RELAY_CREDIT_COST = 8;
 const PEER_SCORE_RELAY_NEST_EXCEEDED_PENALTY = 60;
@@ -528,8 +532,6 @@ const PEER_MAX_SEALED_BLOB_ALTERNATES = 4;
  * is a quarter of this.
  */
 const PEER_MAX_PENDING_SEALED_BYTES = 256 * 1024 * 1024;
-/** Byte budget for opened convergent chunks a Peer keeps so a chunk another document shares is not bought again. */
-const PEER_MAX_HELD_CHUNK_BYTES = 64 * 1024 * 1024;
 /** Pending sealed rows that never complete are dropped this long after their first frame. */
 const PEER_PENDING_SEALED_TTL_MS = 60 * 60 * 1000;
 /** Max private DocumentRequest reverse-route entries. */
@@ -848,13 +850,14 @@ module.exports = {
   PEER_SCORE_LOGICAL_REGISTER_DUPLICATE_WINDOW_MS,
   PEER_MAX_RELAY_NEST_DEPTH,
   PEER_BAN_TTL_MS,
+  PEER_MAX_INBOUND_CONNECTIONS,
+  PEER_MAX_INBOUND_PER_IP,
   PEER_RELAY_CREDIT_COST,
   PEER_SCORE_RELAY_NEST_EXCEEDED_PENALTY,
   PEER_SCORE_OVERSIZE_FRAME_PENALTY,
   CHAT_MAX_RELAYS_PER_ORIGIN_PER_MINUTE,
   PEER_MAX_PENDING_SEALED_DELIVERIES,
   PEER_MAX_PENDING_SEALED_BYTES,
-  PEER_MAX_HELD_CHUNK_BYTES,
   PEER_PENDING_SEALED_TTL_MS,
   BITCOIN_DUST_SATS,
   HTLC_CLAIM_VBYTES,

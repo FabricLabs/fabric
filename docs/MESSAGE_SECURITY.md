@@ -50,6 +50,7 @@ follows them cannot be made to sign something a site chose for it.
 | `Fabric/PassportCosigner` | `fabric-cosigner:1\n<scope>\n<identity>\n<cosigner>` — a cosigner key vouching for its identity within one scope (a Passport sign-in, a delegation grant, a group contract) |
 | `Fabric/OracleAttestation` | Oracle attestations (peering capability, price quotes) |
 | `Fabric/FederationInvite` | Signed federation contract invites |
+| `Fabric/Token` | Signed capability tokens (`Token#toSignedString` payload JSON; `fabric-token-capability:1:<cap>` for `Token#sign`) — Hub admin tokens |
 
 Add a tag there for every new purpose; do not reuse one whose strings could be
 confused with yours.

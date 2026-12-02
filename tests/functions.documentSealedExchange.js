@@ -23,35 +23,21 @@ const {
   sealKeyForBuyer,
   openKeyForBuyer,
   privateChunkPayment,
-  convergentKey,
-  convergentIv,
-  isConvergentKey,
-  CONVERGENT_SCHEME
+  SCHEME
 } = require('../types/document');
 
 describe('functions/documentSealedExchange', function () {
-  it('convergent sealing is deterministic per content and scope', function () {
+  it('sealing always uses a fresh random key and IV', function () {
     const plain = Buffer.from('the same chunk', 'utf8');
-    const a = sealPlaintext(plain, { convergent: true });
-    const b = sealPlaintext(plain, { convergent: true });
-    assert.strictEqual(a.encryption.scheme, CONVERGENT_SCHEME);
-    assert.ok(a.key.equals(b.key));
-    assert.ok(a.ciphertext.equals(b.ciphertext));
-    assert.ok(a.key.equals(convergentKey(plain)));
-    assert.ok(a.iv.equals(convergentIv(a.key)));
+    const a = sealPlaintext(plain);
+    const b = sealPlaintext(plain);
+    assert.strictEqual(a.encryption.scheme, SCHEME);
+    assert.ok(!a.key.equals(b.key));
+    assert.ok(!a.iv.equals(b.iv));
+    assert.ok(!a.ciphertext.equals(b.ciphertext));
     assert.ok(openCiphertext(a.ciphertext, a.key, a.iv).equals(plain));
-    assert.ok(isConvergentKey(plain, a.key, { iv: a.iv }));
-    assert.ok(!isConvergentKey(Buffer.from('another chunk'), a.key));
-
-    const scoped = sealPlaintext(plain, { convergent: true, secret: 'community' });
-    assert.ok(!scoped.key.equals(a.key));
-    assert.ok(isConvergentKey(plain, scoped.key, { secret: 'community' }));
-    assert.ok(!isConvergentKey(plain, scoped.key));
-    assert.ok(!isConvergentKey(plain, scoped.key, { secret: 'other' }));
-
-    const random = sealPlaintext(plain);
-    assert.ok(!random.key.equals(sealPlaintext(plain).key));
     assert.ok(isSealedDocument({ encryption: a.encryption }));
+    assert.ok(!isSealedDocument({ encryption: { scheme: 'aes-256-gcm-convergent' } }));
   });
 
   it('prepareSealedSale + openSealedDelivery round-trip', function () {

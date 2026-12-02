@@ -719,33 +719,28 @@ describe('BIP: content-addressed file exchange (test vectors)', function () {
     return crypto.createHash('sha256').update(buf).digest();
   }
 
-  function taggedHash (tag, msg) {
-    const t = sha256(Buffer.from(tag, 'utf8'));
-    return sha256(Buffer.concat([t, t, msg]));
-  }
-
-  describe('convergent sealing', function () {
-    for (const v of VECTORS.convergent) {
-      it(`matches the spec for ${v.plaintextHex.length / 2}-byte plaintext${v.secret ? ' (scoped)' : ''}`, function () {
+  describe('chunk sealing', function () {
+    for (const v of VECTORS.chunk) {
+      it(`AES-256-GCM chunk of ${v.plaintextHex.length / 2} bytes matches the spec`, function () {
         const plain = Buffer.from(v.plaintextHex, 'hex');
-        const head = v.secret
-          ? Buffer.concat([Buffer.from([1]), sha256(Buffer.from(v.secret, 'utf8'))])
-          : Buffer.from([0]);
-        const key = taggedHash('Fabric/DocumentConvergentKey', Buffer.concat([head, plain]));
-        const iv = taggedHash('Fabric/DocumentConvergentIv', key).subarray(0, 12);
-        assert.strictEqual(key.toString('hex'), v.keyHex);
-        assert.strictEqual(iv.toString('hex'), v.ivHex);
-        assert.strictEqual(sha256(key).toString('hex'), v.paymentHashHex);
-        assert.strictEqual(sha256(Buffer.from(v.ciphertextHex, 'hex')).toString('hex'), v.chunkIdHex);
-
-        const sealed = sealPlaintext(plain, { convergent: true, secret: v.secret || undefined });
-        assert.strictEqual(sealed.key.toString('hex'), v.keyHex);
-        assert.strictEqual(sealed.ciphertext.toString('hex'), v.ciphertextHex);
-        assert.strictEqual(sealed.contentSha256, v.chunkIdHex);
-        assert.strictEqual(paymentHashHexFromKey(sealed.key), v.paymentHashHex);
-        assert.ok(openCiphertext(sealed.ciphertext, key, iv).equals(plain));
+        const key = Buffer.from(v.keyHex, 'hex');
+        const iv = Buffer.from(v.ivHex, 'hex');
+        const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+        const ct = Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
+        assert.strictEqual(ct.toString('hex'), v.ciphertextHex);
+        assert.strictEqual(sha256(ct).toString('hex'), v.chunkIdHex);
+        assert.strictEqual(paymentHashHexFromKey(key), v.paymentHashHex);
+        assert.ok(openCiphertext(ct, key, iv).equals(plain));
       });
     }
+
+    it('sealing draws a fresh key and IV (keys are never derived from content)', function () {
+      const plain = Buffer.from(VECTORS.chunk[0].plaintextHex, 'hex');
+      const a = sealPlaintext(plain);
+      const b = sealPlaintext(plain);
+      assert.notStrictEqual(a.key.toString('hex'), b.key.toString('hex'));
+      assert.notStrictEqual(a.contentSha256, b.contentSha256);
+    });
   });
 
   describe('document tree', function () {
