@@ -6159,6 +6159,27 @@ class Peer extends Service {
   }
 
   /**
+   * Seller: stop listing a sealed document (published with
+   * {@link Peer#publishSealedDocument}) and drop its keys and ciphertext.
+   * Exchanges already open for it keep their own copy and finish.
+   * @param {string} documentId
+   * @returns {boolean} true when it was listed
+   */
+  withdrawSealedDocument (documentId) {
+    const id = String(documentId || '').trim();
+    const content = this._state.content;
+    const listed = !!(content.documentSealedBlobs && content.documentSealedBlobs[id]);
+    this._forgetSealedBlobDocument(id);
+    if (!listed) return false;
+    delete content.documentSealedBlobs[id];
+    if (content.documentRates) delete content.documentRates[id];
+    if (content.documentCreditRates) delete content.documentCreditRates[id];
+    this.commit();
+    this.emit('documentSealedBlobsWithdrawn', { documentId: id });
+    return true;
+  }
+
+  /**
    * Seller: drop the private keys / ciphertext of a document.
    * @param {string} documentId
    * @private

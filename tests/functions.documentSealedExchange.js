@@ -9,9 +9,6 @@ const { signerFromPriv32 } = require('../types/htlc');
 const {
   paymentHashHexFromKey,
   isSealedDocument,
-  contentKeyStorePath,
-  readContentKey,
-  writeContentKey,
   sealPlaintext,
   openCiphertext,
   sealKeyForBuyer,
@@ -48,57 +45,11 @@ describe('functions/documentSealedExchange', function () {
     assert.ok(!isSealedDocument({ encryption: { scheme: 'aes-256-gcm-convergent' } }));
   });
 
-  it('openWithClaimPreimage opens using HTLC claim preimage', function () {
-    const {
-      openWithClaimPreimage
-    } = require('../types/document');
-    const plain = Buffer.from('claim-open', 'utf8');
-    const sale = prepareSealedSale(plain);
-    const opened = openWithClaimPreimage({
-      ciphertext: sale.ciphertext,
-      preimageHex: sale.keyHex,
-      paymentHashHex: sale.paymentHashHex,
-      iv: sale.encryption.iv,
-      plaintextSha256: sale.plaintextSha256
-    });
-    assert.strictEqual(opened.ok, true);
-    assert.ok(opened.plaintext.equals(plain));
-    const bad = openWithClaimPreimage({
-      ciphertext: sale.ciphertext,
-      preimageHex: '22'.repeat(32),
-      paymentHashHex: sale.paymentHashHex,
-      iv: sale.encryption.iv
-    });
-    assert.strictEqual(bad.ok, false);
-  });
-
-  it('content-key store helpers round-trip JSON / hex / missing fs', async function () {
+  it('isSealedDocument reads the encryption scheme', function () {
     const sale = prepareSealedSale(Buffer.from('k'));
     assert.ok(isSealedDocument({ encryption: sale.encryption }));
     assert.ok(!isSealedDocument(null));
     assert.ok(!isSealedDocument({}));
-    assert.strictEqual(contentKeyStorePath('doc1'), 'documents/doc1.content-key');
-    assert.strictEqual(readContentKey(null, 'doc1'), null);
-
-    const mem = new Map();
-    const fs = {
-      readFile (p) { return mem.has(p) ? mem.get(p) : null; },
-      async publish (p, data) {
-        mem.set(p, typeof data === 'string' ? data : JSON.stringify(data));
-      }
-    };
-    await writeContentKey(fs, 'doc1', sale.key);
-    const fromJson = readContentKey(fs, 'doc1');
-    assert.ok(fromJson.equals(sale.key));
-
-    mem.set(contentKeyStorePath('doc-hex'), sale.keyHex);
-    assert.ok(readContentKey(fs, 'doc-hex').equals(sale.key));
-
-    mem.set(contentKeyStorePath('doc-buf'), Buffer.from(sale.keyHex, 'utf8'));
-    assert.ok(readContentKey(fs, 'doc-buf').equals(sale.key));
-
-    mem.set(contentKeyStorePath('doc-bad'), '{"keyHex":"zz"}');
-    assert.strictEqual(readContentKey(fs, 'doc-bad'), null);
   });
 });
 

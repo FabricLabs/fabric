@@ -2230,7 +2230,7 @@ const KEYED_LAYOUTS = Object.freeze({
       { path: 'routeId', field: 'routeId', kind: 'string' }
     ]
   },
-  // `{ type: 'DocumentBlobBatch', object: batch }` (`createBlobBatch`); `blobs` holds the key wraps.
+  // `{ type: 'DocumentBlobBatch', object: batch }` (retired static-hash sale; peers ignore it); `blobs` held the key wraps.
   DOCUMENT_BLOB_BATCH: {
     envelope: true,
     keys: [
