@@ -115,7 +115,8 @@ const TRANSITIONS = Object.freeze({
 
 function hexOf (name, value, bytes) {
   const s = String(value == null ? '' : value).trim().toLowerCase();
-  if (!new RegExp(`^[0-9a-f]{${bytes * 2}}$`).test(s)) throw new Error(`${name} must be ${bytes} bytes of hex`);
+  // A literal pattern plus a length check (no RegExp built from a value).
+  if (s.length !== bytes * 2 || !/^[0-9a-f]+$/.test(s)) throw new Error(`${name} must be ${bytes} bytes of hex`);
   return s;
 }
 

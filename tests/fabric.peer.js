@@ -3713,6 +3713,25 @@ describe('@fabric/core Peer wire limits', function () {
       assert.strictEqual(peer._state.content.documents['d'.repeat(MAX_DOCUMENT_ID_LENGTH)], 'body');
     });
 
+    it('never keeps a priced document\'s plaintext in the public catalog, before or after withdrawal', function () {
+      const peer = offlinePeer();
+      assert.strictEqual(peer._publishDocument('paid', 'secret', 1000), true);
+      const content = peer._state.content;
+      assert.ok(content.documentSealedBlobs.paid, 'listed for exchange');
+      assert.ok(!Object.prototype.hasOwnProperty.call(content.documents, 'paid'), 'no plaintext copy');
+      // A state from an older build that kept the plaintext beside the listing.
+      content.documents.paid = 'secret';
+      assert.strictEqual(peer.withdrawSealedDocument('paid'), true);
+      assert.ok(!Object.prototype.hasOwnProperty.call(content.documents, 'paid'), 'withdrawal drops the plaintext');
+      assert.ok(!content.documentSealedBlobs.paid);
+      assert.ok(!content.documentRates || !content.documentRates.paid);
+      assert.strictEqual(JSON.stringify(content).includes('secret'), false);
+      const writes = [];
+      peer.connections['127.0.0.1:21'] = { _writeFabric (buf) { writes.push(buf); return true; } };
+      assert.strictEqual(peer._sendP2pFileSendToPeer('paid', '127.0.0.1:21'), false, 'nothing left to deliver');
+      assert.strictEqual(writes.length, 0);
+    });
+
     it('ignores DOCUMENT_REQUEST for an over-long id', function () {
       const peer = offlinePeer({ autoFulfillDocumentRequests: true });
       peer._state.content.documents = { [longId]: 'x' };

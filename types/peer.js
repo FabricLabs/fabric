@@ -6305,6 +6305,9 @@ class Peer extends Service {
     this._forgetSealedBlobDocument(id);
     if (!listed) return false;
     delete content.documentSealedBlobs[id];
+    // A priced publish from an older build kept its plaintext here; without
+    // the listing it would be served as a free document.
+    if (content.documents && Object.prototype.hasOwnProperty.call(content.documents, id)) delete content.documents[id];
     if (content.documentRates) delete content.documentRates[id];
     if (content.documentCreditRates) delete content.documentCreditRates[id];
     this.commit();
@@ -6929,6 +6932,10 @@ class Peer extends Service {
     // negotiated exchanges. Nothing derived from the content is published:
     // the listing names the id, size, blob count, and price.
     if (rateSats > 0) {
+      // The plaintext is never kept in the public catalog: inventory,
+      // announcements and file delivery read `documents`, and a withdrawal
+      // would otherwise leave it there unpriced.
+      delete this._state.content.documents[documentId];
       const doc = Document.seal(Buffer.from(body, 'utf8'));
       const perBlob = Math.max(HTLC_MINIMUM_SATS, Math.ceil(rateSats / Math.max(1, doc.blobTotal)));
       this.commit();

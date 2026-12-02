@@ -972,8 +972,9 @@ class Key extends EventEmitter {
       if (parts[0] === KEY_ENCRYPT_PREFIX) {
         if (parts.length !== 4) return null;
         const [, ivHex, tagHex, ctHex] = parts;
-        if (!new RegExp(`^[0-9a-fA-F]{${KEY_ENCRYPT_IV_BYTES * 2}}$`).test(ivHex)) return null;
-        if (!new RegExp(`^[0-9a-fA-F]{${KEY_ENCRYPT_TAG_BYTES * 2}}$`).test(tagHex)) return null;
+        const isHexOf = (value, bytes) => typeof value === 'string' && value.length === bytes * 2 && /^[0-9a-fA-F]+$/.test(value);
+        if (!isHexOf(ivHex, KEY_ENCRYPT_IV_BYTES)) return null;
+        if (!isHexOf(tagHex, KEY_ENCRYPT_TAG_BYTES)) return null;
         if (!/^(?:[0-9a-fA-F]{2})*$/.test(ctHex)) return null;
         const decipher = crypto.createDecipheriv('aes-256-gcm', this._encryptionKey(), Buffer.from(ivHex, 'hex'), { authTagLength: KEY_ENCRYPT_TAG_BYTES });
         decipher.setAAD(Buffer.from(KEY_ENCRYPT_LABEL, 'utf8'));
@@ -2341,9 +2342,19 @@ function loadIdentityFromWalletFile (opts = {}) {
   const os = require('os');
   const path = require('path');
   const Environment = require('./environment');
-  const home = opts.home || process.env.HOME || os.homedir();
-  const store = opts.store || path.join(home, '.fabric');
-  const walletPath = opts.walletPath || path.join(store, 'wallet.json');
+  // Each location must be an absolute path: no relative segments resolved
+  // against the working directory, and no NUL bytes.
+  const absolute = (value) => {
+    const text = String(value == null ? '' : value);
+    if (!text || text.includes('\0') || !path.isAbsolute(text)) return null;
+    return path.normalize(text);
+  };
+  const home = absolute(opts.home || process.env.HOME || os.homedir());
+  if (!home) return null;
+  const store = opts.store ? absolute(opts.store) : `${home.replace(/[\\/]+$/, '')}${path.sep}.fabric`;
+  if (!store) return null;
+  const walletPath = opts.walletPath ? absolute(opts.walletPath) : `${store.replace(/[\\/]+$/, '')}${path.sep}wallet.json`;
+  if (!walletPath) return null;
   const environment = new Environment({
     home,
     path: walletPath,
