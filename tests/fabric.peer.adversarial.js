@@ -167,7 +167,7 @@ describe('@fabric/core Peer adversarial hardening', function () {
     for (let i = 0; i < 3; i++) {
       peer._handleGenericMessage({
         type: 'P2P_PEER_ANNOUNCE',
-        object: { host: `10.0.0.${i + 1}`, port: 7777 + i }
+        object: { host: `198.51.100.${i + 1}`, port: 7777 + i }
       }, { name: `o${i}` });
     }
     assert.strictEqual(peer.candidates.length, 2);

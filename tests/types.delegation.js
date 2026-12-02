@@ -230,6 +230,40 @@ describe('@fabric/core/types/delegation', function () {
     assert.ok(frames.every((f) => /^[0-9a-f]{64}$/.test(f.hash) && f.hex));
   });
 
+  it('prunes decided requests once they could no longer be replayed', async function () {
+    let now = Date.now();
+    const clock = () => now;
+    const passport = new Delegation({ key: PASSPORT.identity.key, now: clock });
+    const hub = new Delegation({ key: HUB.identity.key, now: clock });
+    const grant = await hub.grant({ grantee: PASSPORT.identity.pubkey, scopes: ['message'] });
+    await passport.receive(grant.uri);
+    const req = await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', 'old']) });
+    await hub.receive(req.uri);
+    await hub.decline(req.hash, 'no');
+    // Inside its window the decided request is still remembered: a replay is a duplicate.
+    assert.strictEqual((await hub.receive(req.uri)).duplicate, true);
+    now += 60 * 60 * 1000;
+    const next = await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', 'new']) });
+    assert.strictEqual((await hub.receive(next.uri)).ok, true);
+    assert.strictEqual(await hub.inboxItem(req.hash), null, 'expired decided request pruned');
+    // And the old frame is refused as expired, not accepted again.
+    assert.match((await hub.receive(req.uri)).error, /expired/);
+  });
+
+  it('caps pending requests per grant', async function () {
+    const passport = new Delegation({ key: PASSPORT.identity.key });
+    const hub = new Delegation({ key: HUB.identity.key, maxPendingPerGrant: 3 });
+    const grant = await hub.grant({ grantee: PASSPORT.identity.pubkey, scopes: ['message'] });
+    await passport.receive(grant.uri);
+    const out = [];
+    for (let i = 0; i < 5; i++) {
+      const r = await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', `m${i}`]) });
+      out.push(await hub.receive(r.uri));
+    }
+    assert.deepStrictEqual(out.map((r) => r.ok), [true, true, true, false, false]);
+    assert.match(out[3].error, /under this grant/);
+  });
+
   it('serializes concurrent writes', async function () {
     const passport = new Delegation({ key: PASSPORT.identity.key });
     const hub = new Delegation({ key: HUB.identity.key });

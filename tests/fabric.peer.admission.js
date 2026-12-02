@@ -91,4 +91,78 @@ describe('@fabric/core/types/peer inbound admission', function () {
       for (let i = 0; i < 10; i++) assert.strictEqual(peer._admitInbound(fakeSocket('127.0.0.1')), true);
     });
   });
+
+  describe('dial targets learned from the network', function () {
+    const queued = (peer, host, origin) => {
+      const before = peer.candidates.length;
+      peer._enqueuePeeringCandidate(host, 7777, { origin, learned: true });
+      return peer.candidates.length > before;
+    };
+
+    it('a public peer cannot point this node at internal addresses', function () {
+      const peer = offlinePeer();
+      const from = '203.0.113.5:7777';
+      assert.strictEqual(queued(peer, '8.8.8.8', from), true);
+      for (const host of ['127.0.0.1', '::1', 'localhost', '10.0.0.5', '172.16.1.1', '192.168.1.1', '100.64.0.1', 'fd00::1', '169.254.169.254', 'fe80::1', '0.0.0.0', '::', '224.0.0.1', '255.255.255.255']) {
+        assert.strictEqual(queued(peer, host, from), false, host);
+      }
+    });
+
+    it('a LAN or local peer may offer addresses on its own kind of network', function () {
+      const peer = offlinePeer();
+      assert.strictEqual(queued(peer, '127.0.0.2', '127.0.0.1:9000'), true);
+      assert.strictEqual(queued(peer, '192.168.1.9', '192.168.1.2:7777'), true);
+      assert.strictEqual(queued(peer, '10.1.2.3', '[::ffff:127.0.0.1]:9000'), true);
+      assert.strictEqual(queued(peer, '127.0.0.3', '192.168.1.2:7777'), false, 'a LAN peer cannot reach this host\'s loopback');
+      assert.strictEqual(queued(peer, '169.254.169.254', '10.0.0.2:7777'), false, 'link-local stays off without allowPrivate');
+    });
+
+    it('peering.allowPrivate lifts the private and link-local rules, never the unroutable one', function () {
+      const peer = offlinePeer({ peering: { allowPrivate: true } });
+      assert.strictEqual(queued(peer, '169.254.169.254', '203.0.113.5:1'), true);
+      assert.strictEqual(queued(peer, '127.0.0.1', '203.0.113.5:1'), true);
+      assert.strictEqual(queued(peer, '0.0.0.0', '203.0.113.5:1'), false);
+    });
+
+    it('resolves a hostname before dialing and refuses one that points inside', async function () {
+      const dns = require('dns');
+      const original = dns.lookup;
+      const dialed = [];
+      const peer = offlinePeer();
+      peer._connect = (addr) => dialed.push(addr);
+      try {
+        dns.lookup = (host, opts, cb) => cb(null, host === 'inside.example' ? [{ address: '10.0.0.9', family: 4 }] : [{ address: '93.184.216.34', family: 4 }]);
+        peer._dialPeeringCandidate('inside.example:7777', 'inside.example', { origin: '203.0.113.5:7777' });
+        peer._dialPeeringCandidate('outside.example:7777', 'outside.example', { origin: '203.0.113.5:7777' });
+        peer._dialPeeringCandidate('198.51.100.1:7777', '198.51.100.1', { origin: '203.0.113.5:7777' });
+        await new Promise((resolve) => setImmediate(resolve));
+      } finally {
+        dns.lookup = original;
+      }
+      assert.deepStrictEqual(dialed.sort(), ['198.51.100.1:7777', 'outside.example:7777']);
+    });
+
+    it('a local caller may queue any address; only network-learned candidates are filtered', function () {
+      const peer = offlinePeer();
+      peer._enqueuePeeringCandidate('127.0.0.1', 7777);
+      peer._enqueuePeeringCandidate('10.0.0.5', 7777, { origin: '203.0.113.5:7777' });
+      assert.deepStrictEqual(peer.candidates.map((c) => c.host), ['127.0.0.1', '10.0.0.5']);
+      assert.strictEqual(queued(peer, '10.0.0.6', '203.0.113.5:7777'), false);
+    });
+  });
+
+  describe('outbound slots', function () {
+    it('dials no candidates once the peer table is full', function () {
+      const peer = offlinePeer({ constraints: { peers: { max: 1 } } });
+      const dialed = [];
+      peer._connect = (addr) => dialed.push(addr);
+      peer.connections['203.0.113.1:7777'] = {};
+      peer.candidates.push({ host: '198.51.100.2', port: 7777 });
+      peer._fillPeerSlots();
+      assert.deepStrictEqual(dialed, []);
+      delete peer.connections['203.0.113.1:7777'];
+      peer._fillPeerSlots();
+      assert.deepStrictEqual(dialed, ['198.51.100.2:7777']);
+    });
+  });
 });

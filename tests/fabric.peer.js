@@ -1540,11 +1540,11 @@ describe('@fabric/core/types/peer', function () {
         });
         peer._handleGenericMessage({
           type: 98,
-          host: '10.4.5.6',
+          host: '198.51.100.56',
           port: 7777,
           transport: 'fabric'
         }, { name: '9.9.9.9:2' });
-        assert.ok(peer.candidates.some((c) => c.host === '10.4.5.6' && Number(c.port) === 7777));
+        assert.ok(peer.candidates.some((c) => c.host === '198.51.100.56' && Number(c.port) === 7777));
       });
       it('derived-key debug summary uses Key.pubkey not settings.public', function () {
         const peer = new Peer({ listen: false, peersDb: null });

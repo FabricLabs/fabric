@@ -76,6 +76,8 @@ const {
   DOCUMENT_KEY_REVEAL_TYPE,
   DOCUMENT_BLOB_QUOTE_TYPE,
   DOCUMENT_BLOB_BATCH_TYPE,
+  DOCUMENT_EXCHANGE_TYPE,
+  DOCUMENT_EXCHANGE_BLOB_TYPE,
   JSON_CALL_TYPE,
   PATCH_MESSAGE_TYPE,
   CONTRACT_PROPOSAL_TYPE,
@@ -341,6 +343,8 @@ const WIRE_TYPE_DECODE_ORDER = Object.freeze([
   [DOCUMENT_KEY_REVEAL_TYPE, 'DOCUMENT_KEY_REVEAL'],
   [DOCUMENT_BLOB_QUOTE_TYPE, 'DOCUMENT_BLOB_QUOTE'],
   [DOCUMENT_BLOB_BATCH_TYPE, 'DOCUMENT_BLOB_BATCH'],
+  [DOCUMENT_EXCHANGE_TYPE, 'DOCUMENT_EXCHANGE'],
+  [DOCUMENT_EXCHANGE_BLOB_TYPE, 'DOCUMENT_EXCHANGE_BLOB'],
   [BLOCK_CANDIDATE, 'BLOCK_CANDIDATE'],
   [P2P_PING, 'P2P_PING'],
   [P2P_PONG, 'P2P_PONG'],
@@ -506,6 +510,8 @@ const LEGACY_MESSAGE_TYPE_ALIASES = Object.freeze({
   DocumentContentKeyReveal: DOCUMENT_KEY_REVEAL_TYPE,
   DocumentBlobQuote: DOCUMENT_BLOB_QUOTE_TYPE,
   DocumentBlobBatch: DOCUMENT_BLOB_BATCH_TYPE,
+  DocumentExchange: DOCUMENT_EXCHANGE_TYPE,
+  DocumentExchangeBlob: DOCUMENT_EXCHANGE_BLOB_TYPE,
   DocumentPublish: DOCUMENT_PUBLISH_TYPE,
   SidechainStatePatch: SIDECHAIN_STATE_PATCH_TYPE,
   BlockCandidate: BLOCK_CANDIDATE,
@@ -2238,6 +2244,25 @@ const KEYED_LAYOUTS = Object.freeze({
       { path: 'blobs', field: 'blobs', kind: 'json' },
       { path: 'routeId', field: 'routeId', kind: 'string' }
     ]
+  },
+  // A signed `types/documentExchange` body (open, terms, funded, reveal,
+  // abort); every other field rides in `extra`, so the signature checks the
+  // same object the sender signed.
+  DOCUMENT_EXCHANGE: {
+    envelope: false,
+    keys: [
+      { path: 'type', field: 'type', kind: 'string' },
+      { path: 'exchangeId', field: 'exchangeId', kind: 'hex32' }
+    ]
+  },
+  // One per-exchange ciphertext as raw bytes.
+  DOCUMENT_EXCHANGE_BLOB: {
+    envelope: false,
+    keys: [
+      { path: 'exchangeId', field: 'exchangeId', kind: 'hex32' },
+      { path: 'index', field: 'index', kind: 'u32' },
+      { path: 'ciphertext', field: 'ciphertext', kind: 'base64' }
+    ]
   }
 });
 
@@ -2326,6 +2351,8 @@ const SCHEMA_DOCUMENT_BLOB_QUOTE = keyedSchema(KEYED_LAYOUTS.DOCUMENT_BLOB_QUOTE
  * @private
  */
 const SCHEMA_DOCUMENT_BLOB_BATCH = keyedSchema(KEYED_LAYOUTS.DOCUMENT_BLOB_BATCH);
+const SCHEMA_DOCUMENT_EXCHANGE = keyedSchema(KEYED_LAYOUTS.DOCUMENT_EXCHANGE);
+const SCHEMA_DOCUMENT_EXCHANGE_BLOB = keyedSchema(KEYED_LAYOUTS.DOCUMENT_EXCHANGE_BLOB);
 
 /**
  * Parse an inbound AMP body: prefer JSON (legacy), else registered field schema.
@@ -2470,7 +2497,9 @@ function tryParseMessageBody (message) {
     [P2P_FILE_SEND, 'P2P_FILE_SEND', 'FileSend', SCHEMA_P2P_FILE_SEND],
     [DOCUMENT_KEY_REVEAL_TYPE, 'DOCUMENT_KEY_REVEAL', 'DocumentContentKeyReveal', SCHEMA_DOCUMENT_KEY_REVEAL],
     [DOCUMENT_BLOB_QUOTE_TYPE, 'DOCUMENT_BLOB_QUOTE', 'DocumentBlobQuote', SCHEMA_DOCUMENT_BLOB_QUOTE],
-    [DOCUMENT_BLOB_BATCH_TYPE, 'DOCUMENT_BLOB_BATCH', 'DocumentBlobBatch', SCHEMA_DOCUMENT_BLOB_BATCH]
+    [DOCUMENT_BLOB_BATCH_TYPE, 'DOCUMENT_BLOB_BATCH', 'DocumentBlobBatch', SCHEMA_DOCUMENT_BLOB_BATCH],
+    [DOCUMENT_EXCHANGE_TYPE, 'DOCUMENT_EXCHANGE', 'DocumentExchange', SCHEMA_DOCUMENT_EXCHANGE],
+    [DOCUMENT_EXCHANGE_BLOB_TYPE, 'DOCUMENT_EXCHANGE_BLOB', 'DocumentExchangeBlob', SCHEMA_DOCUMENT_EXCHANGE_BLOB]
   ];
   for (const [code, name, alias, schema] of keyed) {
     registerBodySchema(code, schema);
@@ -2545,7 +2574,9 @@ const LEGACY_BODY_TYPES = Object.freeze([
   'P2P_FILE_SEND',
   'DOCUMENT_KEY_REVEAL',
   'DOCUMENT_BLOB_QUOTE',
-  'DOCUMENT_BLOB_BATCH'
+  'DOCUMENT_BLOB_BATCH',
+  'DOCUMENT_EXCHANGE',
+  'DOCUMENT_EXCHANGE_BLOB'
 ]);
 
 /**

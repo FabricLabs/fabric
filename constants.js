@@ -9,6 +9,7 @@
 // Networking and Environment
 const PEER_PORT = 7777;
 const MAX_PEERS = 32;
+
 /**
  * Bitcoin L1 reference bandwidth: one ~1 MiB block every ~10 minutes.
  * Fabric P2P uses this as the node-wide target window, split across {@link MAX_PEERS}.
@@ -22,8 +23,10 @@ const FABRIC_USER_AGENT = 'Fabric Core 0.1.0 (@fabric/core#v0.1.0-RC1)';
 const BITCOIN_NETWORK = 'mainnet';
 const BITCOIN_GENESIS = '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f';
 const BITCOIN_GENESIS_ROOT = '4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b';
+
 /** Purpose level of Fabric identity paths (`m/7777'/…`), apart from BIP44 funds. */
 const FABRIC_IDENTITY_PURPOSE = 7777;
+
 /**
  * Fabric protocol identity coin types (the `F'` level, not Bitcoin funds).
  * - **7777** — Bitcoin **mainnet** identities
@@ -37,6 +40,7 @@ const FABRIC_COIN_TYPE = FABRIC_COIN_TYPE_TESTNET;
 const FABRIC_KEY_DERIVATION_PATH = `m/${FABRIC_IDENTITY_PURPOSE}'/${FABRIC_COIN_TYPE_TESTNET}'/0'/0/0`;
 /** Mainnet Fabric identity path: m/7777'/7777'/0'/0/0 */
 const FABRIC_KEY_DERIVATION_PATH_MAINNET = `m/${FABRIC_IDENTITY_PURPOSE}'/${FABRIC_COIN_TYPE_MAINNET}'/0'/0/0`;
+
 /** BIP44 coin type for Bitcoin funds on mainnet (receive / change). */
 const BITCOIN_COIN_TYPE = 0;
 /** BIP44 coin type for Bitcoin funds on testnet, signet, and regtest. */
@@ -363,6 +367,9 @@ const DOCUMENT_REQUEST_TYPE = 999;
 const DOCUMENT_KEY_REVEAL_TYPE = 1000;
 const DOCUMENT_BLOB_QUOTE_TYPE = 1001;
 const DOCUMENT_BLOB_BATCH_TYPE = 1002;
+/** Negotiated blob exchange (`types/documentExchange`): signed open / terms / funded / reveal / abort, and the per-exchange ciphertext frames. Directed only. */
+const DOCUMENT_EXCHANGE_TYPE = 1003;
+const DOCUMENT_EXCHANGE_BLOB_TYPE = 1004;
 const JSON_CALL_TYPE = 16000;
 const PATCH_MESSAGE_TYPE = 1024;
 /** Contract negotiation: batched Fabric messages + chain Merkle root + JSON Patch (RFC 6902) — see docs/CONTRACT_PROPOSAL.md */
@@ -463,6 +470,10 @@ const PEER_BAN_TTL_MS = 15 * 60 * 1000;
 const PEER_MAX_INBOUND_CONNECTIONS = 256;
 /** Concurrent inbound sockets per IP / IPv6 /64 (`constraints.inbound.perIp`); loopback is exempt. */
 const PEER_MAX_INBOUND_PER_IP = 8;
+/** Open negotiated blob exchanges a Peer keeps at once (`documentExchanges.maxOpen`). */
+const PEER_MAX_DOCUMENT_EXCHANGES = 256;
+/** Open negotiated blob exchanges with one peer (`documentExchanges.maxPerPeer`). */
+const PEER_MAX_DOCUMENT_EXCHANGES_PER_PEER = 16;
 /** Inbound credit cost for {@link P2P_RELAY} mesh flood envelopes. */
 const PEER_RELAY_CREDIT_COST = 8;
 const PEER_SCORE_RELAY_NEST_EXCEEDED_PENALTY = 60;
@@ -620,6 +631,7 @@ const DELEGATION_REVOKE = 0x4247;
 const DELEGATION_REQUEST = 0x4248;
 const DELEGATION_RESULT = 0x4249;
 const DELEGATION_MAILBOX_FETCH = 0x424A;
+
 /**
  * Passport peer sessions (v3): sign in to a peer named by its key, over a
  * connection the signer opened. `PASSPORT_CONNECT` asks for a challenge,
@@ -852,6 +864,8 @@ module.exports = {
   PEER_BAN_TTL_MS,
   PEER_MAX_INBOUND_CONNECTIONS,
   PEER_MAX_INBOUND_PER_IP,
+  PEER_MAX_DOCUMENT_EXCHANGES,
+  PEER_MAX_DOCUMENT_EXCHANGES_PER_PEER,
   PEER_RELAY_CREDIT_COST,
   PEER_SCORE_RELAY_NEST_EXCEEDED_PENALTY,
   PEER_SCORE_OVERSIZE_FRAME_PENALTY,
@@ -945,6 +959,8 @@ module.exports = {
   DOCUMENT_KEY_REVEAL_TYPE,
   DOCUMENT_BLOB_QUOTE_TYPE,
   DOCUMENT_BLOB_BATCH_TYPE,
+  DOCUMENT_EXCHANGE_TYPE,
+  DOCUMENT_EXCHANGE_BLOB_TYPE,
   JSON_CALL_TYPE,
   PATCH_MESSAGE_TYPE,
   CONTRACT_PROPOSAL_TYPE,

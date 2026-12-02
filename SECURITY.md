@@ -31,6 +31,12 @@ Relay uses the same class of controls as gossip, with separate state: logical de
 
 When gossip or peering arrives inside a foreign-signed `P2P_RELAY` (or onion peel), the **outer** envelope is what mesh-floods; the unwrapped inner is local-observe only (no last-hop budget burn, no candidate enqueue, no second inner `relayFrom`) — same trust boundary as peeled chat/alias.
 
+## Dial targets learned from the network
+A host from a `P2P_PEERING_OFFER` or `P2P_PEER_ANNOUNCE` is queued only if this node may dial it: public addresses always; private (RFC 1918, CGNAT, unique-local) and loopback addresses only when the peer that sent the offer itself reached us from that kind of network, so a public peer cannot point the mesh at internal services; link-local addresses (169.254/16 — cloud metadata — and fe80::/10) and unroutable ones (unspecified, multicast, reserved) never. A hostname is resolved at dial time and every address it resolves to must pass the same rule. `peering.allowPrivate: true` lifts the private, loopback, and link-local rules for LAN and regtest playnets. Coverage: [`tests/fabric.peer.admission.js`](tests/fabric.peer.admission.js).
+
+## Watchtower limits
+`services/watchtower.js` refuses blobs over `maxBlobBytes` (64 KiB). Clients admitted only by a current session (not registered with the node) share `maxSessionFilings` (1024) at `maxPerSessionClient` (8) each, so the operator and registered clients always keep the rest of `maxFilings`. Session admission survives export / import.
+
 ## P2P_RELAY mesh flood
 Inbound `P2P_RELAY` unwraps the inner AMP body for local handling, then forwards the **original outer envelope bit-identical** (never hop-re-wraps a new signed `P2P_RELAY`). Nested `P2P_RELAY` unwrap depth is capped (`PEER_MAX_RELAY_NEST_DEPTH` / `settings.peerScore.maxRelayNestDepth`). Prefer `P2P_FORWARD` for directed/onion paths ([docs/P2P_FORWARD.md](docs/P2P_FORWARD.md)).
 

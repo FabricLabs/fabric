@@ -408,7 +408,9 @@ const SIGNING_TAGS = Object.freeze({
   ORACLE_ATTESTATION: 'Fabric/OracleAttestation',
   FEDERATION_INVITE: 'Fabric/FederationInvite',
   // Signed capability tokens (`Token#toSignedString`, Hub admin tokens).
-  TOKEN: 'Fabric/Token'
+  TOKEN: 'Fabric/Token',
+  // Negotiated blob exchanges (`types/documentExchange`): open, terms, funded, reveal, abort.
+  DOCUMENT_EXCHANGE: 'Fabric/DocumentExchange'
 });
 const { payments } = require('bitcoinjs-lib');
 

@@ -121,6 +121,15 @@ const GENERIC_PROTOCOL_BODY_TYPES = Object.freeze([
   'DOCUMENT_BLOB_BATCH',
   'DocumentBlobQuote',
   'DocumentBlobBatch',
+  'DOCUMENT_EXCHANGE',
+  'DOCUMENT_EXCHANGE_BLOB',
+  'DocumentExchange',
+  'DocumentExchangeBlob',
+  'DocumentExchangeOpen',
+  'DocumentExchangeTerms',
+  'DocumentExchangeFunded',
+  'DocumentExchangeReveal',
+  'DocumentExchangeAbort',
   'CONTRACT_PUBLISH',
   'CONTRACT_MESSAGE',
   'P2P_SESSION_OFFER',
@@ -1651,6 +1660,9 @@ const DEFAULT_MAX_FRAMES = 2000;
 /** @private */
 const DEFAULT_MAX_PENDING = 200;
 
+/** Pending requests one grant may hold at once. */
+const DEFAULT_MAX_PENDING_PER_GRANT = 20;
+
 /**
  * Key-value store kept in memory; the default when none is given.
  * @private
@@ -1691,6 +1703,7 @@ class Delegation extends EventEmitter {
    * @param {Function} [settings.now] Clock (ms).
    * @param {number} [settings.maxFrames=2000] Frames kept in the message store.
    * @param {number} [settings.maxPending=200] Pending requests kept.
+   * @param {number} [settings.maxPendingPerGrant=20] Pending requests one grant may hold.
    * @param {Function} [settings.networkOf] `(read) => network` for requests whose frame names none (federation withdrawals).
    */
   constructor (settings = {}) {
@@ -1699,7 +1712,7 @@ class Delegation extends EventEmitter {
     this.key = settings.key;
     this.store = settings.store || memoryStore();
     this.collection = settings.collection || 'delegations';
-    this.settings = Object.assign({ maxFrames: DEFAULT_MAX_FRAMES, maxPending: DEFAULT_MAX_PENDING }, settings);
+    this.settings = Object.assign({ maxFrames: DEFAULT_MAX_FRAMES, maxPending: DEFAULT_MAX_PENDING, maxPendingPerGrant: DEFAULT_MAX_PENDING_PER_GRANT }, settings);
     this._now = typeof settings.now === 'function' ? settings.now : () => Date.now();
     this._state = null;
     this._queue = Promise.resolve();
@@ -2175,17 +2188,40 @@ class Delegation extends EventEmitter {
       const read = delegation.readRequest(input, this._opts());
       if (!read.ok) return read;
       if (read.request.target.slice(2) !== this._x()) return { ok: false, error: 'the request is for another participant' };
+      this._pruneInbox(state);
       if (state.inbox[read.hash]) return { ok: true, type: 'DELEGATION_REQUEST', hash: read.hash, duplicate: true, status: state.inbox[read.hash].status };
       const auth = delegation.authorize(read, this._grants(state, 'given'), { revoked: this._revokedSet(state), networkOf: this.settings.networkOf });
       if (!auth.ok) return auth;
-      const pendingCount = Object.values(state.inbox).filter((i) => i.status === 'pending').length;
-      if (pendingCount >= this.settings.maxPending) return { ok: false, error: 'too many pending requests' };
-      state.inbox[read.hash] = { hex: read.buffer.toString('hex'), status: 'pending', at: this._now(), grant: auth.grant.hash };
+      const pending = Object.values(state.inbox).filter((i) => i.status === 'pending');
+      if (pending.length >= this.settings.maxPending) return { ok: false, error: 'too many pending requests' };
+      if (pending.filter((i) => i.grant === auth.grant.hash).length >= this.settings.maxPendingPerGrant) {
+        return { ok: false, error: 'too many pending requests under this grant' };
+      }
+      const now = this._now();
+      const expiresAt = Number(read.request.expiresAt);
+      // Kept (for replay refusal) until it could no longer be accepted anyway.
+      const until = (Number.isFinite(expiresAt) ? expiresAt : now + DELEGATION_REQUEST_MAX_TTL_MS) + DELEGATION_CLOCK_SKEW_MS;
+      state.inbox[read.hash] = { hex: read.buffer.toString('hex'), status: 'pending', at: now, until, grant: auth.grant.hash };
       this._record(state, read.buffer, 'in');
       const notification = delegation.notificationFor(read, { label: (context && context.label) || this._labelFor(state, read.request.requester) });
       this.emit('request', { hash: read.hash, read, grant: auth.grant, notification });
       return { ok: true, type: 'DELEGATION_REQUEST', hash: read.hash, scope: read.scope, notification };
     });
+  }
+
+  /**
+   * Drop decided requests that could no longer be replayed: past their own
+   * expiry plus clock skew (a replay would be refused as expired). Pending
+   * requests stay until the operator decides them.
+   * @private
+   */
+  _pruneInbox (state) {
+    const now = this._now();
+    for (const [hash, item] of Object.entries(state.inbox)) {
+      if (!item || item.status === 'pending') continue;
+      const until = Number.isFinite(item.until) ? item.until : (Number(item.at) || 0) + DELEGATION_REQUEST_MAX_TTL_MS + 2 * DELEGATION_CLOCK_SKEW_MS;
+      if (until < now) delete state.inbox[hash];
+    }
   }
 
   /** @private */

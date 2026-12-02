@@ -318,6 +318,18 @@ evicted (oldest first) before any pinned row. A row whose <code>total</code>
 contradicts the expectation (planted before the purchase) is replaced.</li>
 </ul>
 </dd>
+<dt><a href="#DocumentExchange">DocumentExchange</a></dt>
+<dd><p>One side of one exchange.</p>
+<p>Buyer: <code>new → opened → terms → delivered → funded → complete</code>, or <code>fraud</code>,
+<code>aborted</code>, <code>expired</code>. On the credit and free rails the secret may arrive
+before payment (<code>terms</code>/<code>delivered → complete</code>); a credit buyer then pays
+and reports it with <a href="#DocumentExchange+markPaid">markPaid</a>.</p>
+<p>Seller: <code>new → quoted → funded → revealed → complete</code>; on the credit and
+free rails <code>quoted → revealed → (funded) → complete</code>.</p>
+<p>Events: <code>state</code> <code>{ from, to }</code>, <code>send</code> (a body for the counterparty),
+<code>deliver</code> <code>{ index, ciphertext }</code> (seller: ciphertext to send),
+<code>complete</code> <code>{ blobs: [{ index, plaintext }] }</code> (buyer), <code>fraud</code> (buyer).</p>
+</dd>
 <dt><a href="#Entity">Entity</a> ⇐ <code>EventEmitter</code></dt>
 <dd><p><strong>Structured document</strong> type: extends <a href="EventEmitter">EventEmitter</a> (not <a href="#Actor">Actor</a>) with
 <code>@type</code> / <code>@data</code> shape, JSON serialization, and <code>id</code> = SHA256(<code>toJSON()</code>).
@@ -765,6 +777,18 @@ live on Store; this name is the datastore path and <code>ledger: true</code>.</p
 <dt><a href="#DISCOVERY_PREFIX">DISCOVERY_PREFIX</a></dt>
 <dd><p>Prefix on a bid or ask <code>document</code> string whose selectors are sealed.</p>
 </dd>
+<dt><a href="#RAILS">RAILS</a></dt>
+<dd><p>How the buyer pays: an L1 HTLC, a channel HTLC, credit (secret first, transfer after), or nothing.</p>
+</dd>
+<dt><a href="#MAX_EXCHANGE_BLOBS">MAX_EXCHANGE_BLOBS</a></dt>
+<dd><p>Most blobs one exchange may cover: its terms (about 130 bytes a blob) fit one frame. A bigger document takes several exchanges.</p>
+</dd>
+<dt><a href="#MAX_EXCHANGE_TTL_MS">MAX_EXCHANGE_TTL_MS</a></dt>
+<dd><p>Longest an exchange may stay open.</p>
+</dd>
+<dt><a href="#TRANSITIONS">TRANSITIONS</a></dt>
+<dd><p>Allowed transitions per role. Terminal states have none.</p>
+</dd>
 <dt><a href="#Hash256">Hash256</a></dt>
 <dd><p>A disk <a href="#Store">Store</a> that records events in arrival order.
 <a href="#Store+acceptEvent">acceptEvent</a> and <a href="#Store+replay">replay</a> are the log.</p>
@@ -797,6 +821,15 @@ Used by inventory HTLC refund spends.</p>
 <dt><a href="#CELL_CAP">CELL_CAP</a></dt>
 <dd><p>Local cell cap. A term whose bound plus its input and output sizes exceeds this is refused.</p>
 </dd>
+<dt><a href="#TOKEN_TAG">TOKEN_TAG</a></dt>
+<dd><p>Signing tag for every signed token: no other Fabric signature verifies as one.</p>
+</dd>
+<dt><a href="#DEFAULT_TOKEN_LIFETIME_SECONDS">DEFAULT_TOKEN_LIFETIME_SECONDS</a></dt>
+<dd><p>Default lifetime of a signed token (90 days); Hub clients refresh within 30.</p>
+</dd>
+<dt><a href="#TOKEN_CLOCK_SKEW_SECONDS">TOKEN_CLOCK_SKEW_SECONDS</a></dt>
+<dd><p>Clock skew allowed for a token&#39;s <code>iat</code>.</p>
+</dd>
 <dt><a href="#BOLT12_OFFER_PREFIX">BOLT12_OFFER_PREFIX</a></dt>
 <dd><p>BOLT12 offer encoding uses HRP <code>lno</code> → strings begin with <code>lno1</code> (bech32m).</p>
 </dd>
@@ -827,6 +860,15 @@ over this service.</p>
 </dd>
 <dt><del><a href="#Text">Text</a></del></dt>
 <dd></dd>
+<dt><a href="#MAX_BLOB_BYTES">MAX_BLOB_BYTES</a></dt>
+<dd><p>Largest encrypted blob accepted (base64 characters). A justice bundle for one commitment is a few KiB.</p>
+</dd>
+<dt><a href="#MAX_SESSION_FILINGS">MAX_SESSION_FILINGS</a></dt>
+<dd><p>Filings all session-only clients (a current Passport session, not registered) may hold together.</p>
+</dd>
+<dt><a href="#MAX_PER_SESSION_CLIENT">MAX_PER_SESSION_CLIENT</a></dt>
+<dd><p>Filings one session-only client may hold.</p>
+</dd>
 </dl>
 
 ## Functions
@@ -1007,19 +1049,9 @@ ingest does not need meta.genesis on every call (first write wins).</p>
 <dd><p>SHA-256 of buffer when Message parse is unavailable (diagnostics only).
 Prefer <a href="messageHashHex">messageHashHex</a> on a parsed Message for queue identity.</p>
 </dd>
-<dt><a href="#convergentKey">convergentKey(plaintext, [secret])</a> ⇒ <code>Buffer</code></dt>
-<dd><p>Content-derived key for one chunk. A leading mode byte keeps the public
-and secret-scoped namespaces disjoint.</p>
+<dt><a href="#sealPlaintext">sealPlaintext(plaintext)</a> ⇒ <code>Object</code></dt>
+<dd><p>Seal one plaintext under a fresh random key and IV.</p>
 </dd>
-<dt><a href="#convergentIv">convergentIv(key32)</a> ⇒ <code>Buffer</code></dt>
-<dd><p>IV for a convergent key (a key is only ever used for one plaintext).</p>
-</dd>
-<dt><a href="#isConvergentKey">isConvergentKey(plaintext, keyHex, [opts])</a> ⇒ <code>boolean</code></dt>
-<dd><p>True when <code>keyHex</code> (and <code>iv</code>, when given) are the convergent derivation of
-<code>plaintext</code> — the chunk is the canonical one for its content.</p>
-</dd>
-<dt><a href="#sealPlaintext">sealPlaintext(plaintext, [opts])</a> ⇒ <code>Object</code></dt>
-<dd></dd>
 <dt><a href="#openCiphertext">openCiphertext(ciphertextWithTag, key32, iv)</a> ⇒ <code>Buffer</code></dt>
 <dd></dd>
 <dt><a href="#paymentHashHexFromKey">paymentHashHexFromKey(key32)</a> ⇒ <code>string</code></dt>
@@ -1114,6 +1146,57 @@ reveal <code>K</code>.</p>
 </dd>
 <dt><del><a href="#sha256Hex">sha256Hex()</a></del></dt>
 <dd></dd>
+<dt><a href="#signingString">signingString(body)</a> ⇒ <code>string</code></dt>
+<dd><p>Canonical signing string: the body without <code>signature</code>.</p>
+</dd>
+<dt><a href="#bodyId">bodyId(body)</a> ⇒ <code>string</code></dt>
+<dd><p>Id of a body: SHA-256 hex of its signing string. Terms name their open by
+it, and funded / reveal bodies name their terms.</p>
+</dd>
+<dt><a href="#blobKey">blobKey(secret, exchangeId, index)</a> ⇒ <code>Buffer</code></dt>
+<dd><p>The key for blob <code>index</code> of one exchange: HKDF-SHA256 over the exchange
+secret, salted with the exchange id.</p>
+</dd>
+<dt><a href="#sealExchange">sealExchange(opts)</a> ⇒ <code>Object</code></dt>
+<dd><p>Seller: re-encrypt plaintext blobs for one exchange under a fresh secret.</p>
+</dd>
+<dt><a href="#openExchangeBlob">openExchangeBlob(opts)</a> ⇒ <code>Buffer</code></dt>
+<dd><p>Open one exchange blob with the revealed secret. Throws when it does not open.</p>
+</dd>
+<dt><a href="#createOpen">createOpen(params, buyerPriv)</a> ⇒ <code>Object</code></dt>
+<dd><p>Buyer: open an exchange.</p>
+</dd>
+<dt><a href="#readOpen">readOpen(body, [options])</a> ⇒ <code>Object</code></dt>
+<dd></dd>
+<dt><a href="#createTerms">createTerms(params, sellerPriv)</a> ⇒ <code>Object</code></dt>
+<dd><p>Seller: terms for an open. <code>sealed</code> is <a href="#sealExchange">sealExchange</a> output for the
+open&#39;s blobs; only hashes, sizes, and IVs go into the terms.</p>
+</dd>
+<dt><a href="#readTerms">readTerms(body, options)</a> ⇒ <code>Object</code></dt>
+<dd><p>Buyer: check terms against the open it sent.</p>
+</dd>
+<dt><a href="#createFunded">createFunded(params, buyerPriv)</a> ⇒ <code>Object</code></dt>
+<dd><p>Buyer: tell the seller how it paid.</p>
+</dd>
+<dt><a href="#readFunded">readFunded(body, options)</a> ⇒ <code>Object</code></dt>
+<dd><p>Seller: read a funded notice. The seller still checks the payment itself.</p>
+</dd>
+<dt><a href="#createReveal">createReveal(params, sellerPriv)</a> ⇒ <code>Object</code></dt>
+<dd><p>Seller: reveal the exchange secret (after payment, or first on the credit and free rails).</p>
+</dd>
+<dt><a href="#readReveal">readReveal(body, options)</a> ⇒ <code>Object</code></dt>
+<dd><p>Buyer: read a reveal. The secret must hash to the terms&#39; payment hash.</p>
+</dd>
+<dt><a href="#createAbort">createAbort(params, priv)</a> ⇒ <code>Object</code></dt>
+<dd><p>Either side: end an exchange early.</p>
+</dd>
+<dt><a href="#readAbort">readAbort(body, options)</a> ⇒ <code>Object</code></dt>
+<dd></dd>
+<dt><a href="#verifyFraud">verifyFraud(evidence)</a> ⇒ <code>Object</code></dt>
+<dd><p>Check a fraud claim: the seller signed terms committing to a blob hash and
+a payment hash, the secret hashes to that payment hash, the ciphertext
+hashes to that blob hash, and yet it does not open. Anyone can run it.</p>
+</dd>
 <dt><a href="#contractMessage">contractMessage(contractId, type, object)</a> ⇒ <code><a href="#Message">Message</a></code></dt>
 <dd><p>A CONTRACT_MESSAGE whose body type names a federation transaction or proposal.</p>
 </dd>
@@ -1558,6 +1641,7 @@ Events: `request` `{ hash, read, notification }`, `result` `{ hash, request, rea
     * [~FEDERATION_REQUEST_TYPES](#module_types/delegation..FEDERATION_REQUEST_TYPES)
     * [~MESSAGE_SCOPE_TYPES](#module_types/delegation..MESSAGE_SCOPE_TYPES)
     * [~GENERIC_PROTOCOL_BODY_TYPES](#module_types/delegation..GENERIC_PROTOCOL_BODY_TYPES)
+    * [~DEFAULT_MAX_PENDING_PER_GRANT](#module_types/delegation..DEFAULT_MAX_PENDING_PER_GRANT)
     * [~frameHash(frame)](#module_types/delegation..frameHash) ⇒ <code>string</code>
     * [~xOnly(pubkey)](#module_types/delegation..xOnly) ⇒ <code>string</code> \| <code>null</code>
     * [~cleanLabel(label, [max])](#module_types/delegation..cleanLabel) ⇒ <code>string</code>
@@ -1637,6 +1721,7 @@ A participant's delegation state on its own key and store.
 | [settings.now] | <code>function</code> |  | Clock (ms). |
 | [settings.maxFrames] | <code>number</code> | <code>2000</code> | Frames kept in the message store. |
 | [settings.maxPending] | <code>number</code> | <code>200</code> | Pending requests kept. |
+| [settings.maxPendingPerGrant] | <code>number</code> | <code>20</code> | Pending requests one grant may hold. |
 | [settings.networkOf] | <code>function</code> |  | `(read) => network` for requests whose frame names none (federation withdrawals). |
 
 <a name="module_types/delegation..Delegation+pubkey"></a>
@@ -1881,6 +1966,7 @@ Every frame this participant sent or received, oldest first, as
 | [settings.now] | <code>function</code> |  | Clock (ms). |
 | [settings.maxFrames] | <code>number</code> | <code>2000</code> | Frames kept in the message store. |
 | [settings.maxPending] | <code>number</code> | <code>200</code> | Pending requests kept. |
+| [settings.maxPendingPerGrant] | <code>number</code> | <code>20</code> | Pending requests one grant may hold. |
 | [settings.networkOf] | <code>function</code> |  | `(read) => network` for requests whose frame names none (federation withdrawals). |
 
 <a name="module_types/delegation..Delegation+pubkey"></a>
@@ -2156,6 +2242,12 @@ Frame types a `message` grant lets the grantee have signed (never protocol frame
 GENERIC_MESSAGE body types Peer (`Peer#_handleGenericMessage`) or a Fabric
 app acts on as protocol. A `message` grant never gets the user's signature
 on one of these, nor on any body named like a registered wire type.
+
+**Kind**: inner constant of [<code>types/delegation</code>](#module_types/delegation)  
+<a name="module_types/delegation..DEFAULT_MAX_PENDING_PER_GRANT"></a>
+
+### types/delegation~DEFAULT\_MAX\_PENDING\_PER\_GRANT
+Pending requests one grant may hold at once.
 
 **Kind**: inner constant of [<code>types/delegation</code>](#module_types/delegation)  
 <a name="module_types/delegation..frameHash"></a>
@@ -12514,8 +12606,6 @@ change here until then.
     * [new Document([doc])](#new_Document_new)
     * _instance_
         * [.hash](#Document+hash)
-        * [.convergence](#Document+convergence) : <code>string</code> \| <code>null</code>
-        * [.convergent](#Document+convergent)
         * [.contentSize](#Document+contentSize) : <code>number</code> \| <code>null</code>
         * [.blobs](#Document+blobs)
         * [.complete](#Document+complete)
@@ -12524,7 +12614,6 @@ change here until then.
         * [.paymentHashFor(index)](#Document+paymentHashFor) ⇒ <code>string</code> \| <code>null</code>
         * [.keyFor(index)](#Document+keyFor) ⇒ <code>string</code> \| <code>null</code>
         * [.setKey(index, keyHex)](#Document+setKey) ⇒ <code>boolean</code>
-        * [.setConvergenceSecret(secret)](#Document+setConvergenceSecret) ⇒ [<code>Document</code>](#Document)
         * [.proofFor(index)](#Document+proofFor) ⇒ <code>Array.&lt;string&gt;</code> \| <code>null</code>
         * [.bytesFor(index)](#Document+bytesFor) ⇒ <code>Buffer</code> \| <code>null</code>
         * [.verify(blob)](#Document+verify) ⇒ <code>boolean</code>
@@ -12574,19 +12663,6 @@ or [fromPlain](#Document.fromPlain) to build one from content.
 
 ### document.hash
 Tree root over blob hashes (hex) — the document's identity.
-
-**Kind**: instance property of [<code>Document</code>](#Document)  
-<a name="Document+convergence"></a>
-
-### document.convergence : <code>string</code> \| <code>null</code>
-`'public'` (content-derived keys anyone can check), `'scoped'` (derived
-under a convergence secret), or `null` (private random keys / unsealed).
-
-**Kind**: instance property of [<code>Document</code>](#Document)  
-<a name="Document+convergent"></a>
-
-### document.convergent
-True when blob keys are derived from content (cross-seller de-duplication).
 
 **Kind**: instance property of [<code>Document</code>](#Document)  
 <a name="Document+contentSize"></a>
@@ -12655,18 +12731,6 @@ Hold `K_i` without opening the blob (seller rehydrating from storage).
 | --- | --- | --- |
 | index | <code>number</code> |  |
 | keyHex | <code>string</code> \| <code>Buffer</code> | must hash to the blob's payment hash |
-
-<a name="Document+setConvergenceSecret"></a>
-
-### document.setConvergenceSecret(secret) ⇒ [<code>Document</code>](#Document)
-Hold the convergence secret of a `'scoped'` document so opened blobs can
-be checked against their content-derived keys. Never part of `record()`.
-
-**Kind**: instance method of [<code>Document</code>](#Document)  
-
-| Param | Type |
-| --- | --- |
-| secret | <code>Buffer</code> \| <code>string</code> \| <code>null</code> | 
 
 <a name="Document+proofFor"></a>
 
@@ -12798,8 +12862,7 @@ UI provides the name of the desired component
 <a name="Document.seal"></a>
 
 ### Document.seal(plaintext, [opts]) ⇒ [<code>Document</code>](#Document)
-Seal plaintext as a blob tree with one key per blob. Keys are derived
-from each blob's content (convergent) unless `private` is set.
+Seal plaintext as a blob tree with a random key and IV per blob.
 
 **Kind**: static method of [<code>Document</code>](#Document)  
 
@@ -12810,8 +12873,6 @@ from each blob's content (convergent) unless `private` is set.
 | [opts.chunkBytes] | <code>number</code> | Ciphertext blob size (default AMP-sized, leaving room for the inclusion proof); plaintext chunks are 16 bytes smaller. |
 | [opts.documentId] | <code>string</code> | Catalog label (defaults to the Tree root). Offers from different sellers meet on the root, whatever label each uses. |
 | [opts.publisher] | <code>string</code> | Publisher public key (hex). |
-| [opts.private] | <code>boolean</code> | random per-blob keys (no cross-seller de-duplication) |
-| [opts.convergenceSecret] | <code>Buffer</code> \| <code>string</code> | scope convergent keys to holders of this secret |
 
 <a name="Document.fromPlain"></a>
 
@@ -13765,6 +13826,237 @@ inclusion proof (or `expected.proof`). Pins from verified offer leaves
 | [expected.paymentHashHex] | <code>string</code> |  |
 | [expected.iv] | <code>string</code> |  |
 | [expected.proof] | <code>Array.&lt;string&gt;</code> |  |
+
+<a name="DocumentExchange"></a>
+
+## DocumentExchange
+One side of one exchange.
+
+Buyer: `new → opened → terms → delivered → funded → complete`, or `fraud`,
+`aborted`, `expired`. On the credit and free rails the secret may arrive
+before payment (`terms`/`delivered → complete`); a credit buyer then pays
+and reports it with [markPaid](#DocumentExchange+markPaid).
+
+Seller: `new → quoted → funded → revealed → complete`; on the credit and
+free rails `quoted → revealed → (funded) → complete`.
+
+Events: `state` `{ from, to }`, `send` (a body for the counterparty),
+`deliver` `{ index, ciphertext }` (seller: ciphertext to send),
+`complete` `{ blobs: [{ index, plaintext }] }` (buyer), `fraud` (buyer).
+
+**Kind**: global class  
+
+* [DocumentExchange](#DocumentExchange)
+    * [new DocumentExchange(settings)](#new_DocumentExchange_new)
+    * _instance_
+        * [.delivered](#DocumentExchange+delivered)
+        * [.start(params)](#DocumentExchange+start) ⇒ <code>Object</code>
+        * [.receiveTerms(body, [options])](#DocumentExchange+receiveTerms) ⇒ <code>Object</code>
+        * [.receiveBlob(blob)](#DocumentExchange+receiveBlob) ⇒ <code>Object</code>
+        * [.markFunded([details])](#DocumentExchange+markFunded) ⇒ <code>Object</code>
+        * [.markPaid(details)](#DocumentExchange+markPaid) ⇒ <code>Object</code>
+        * [.receiveSecret(input)](#DocumentExchange+receiveSecret) ⇒ <code>Object</code>
+        * [.quote(body, offer)](#DocumentExchange+quote) ⇒ <code>Object</code>
+        * [.receiveFunded(body)](#DocumentExchange+receiveFunded) ⇒ <code>Object</code>
+        * [.reveal()](#DocumentExchange+reveal) ⇒ <code>Object</code>
+        * [.preimage()](#DocumentExchange+preimage) ⇒ <code>string</code> \| <code>null</code>
+        * [.abort([reason])](#DocumentExchange+abort) ⇒ <code>Object</code> \| <code>null</code>
+        * [.receiveAbort(body)](#DocumentExchange+receiveAbort) ⇒ <code>Object</code>
+        * [.tick()](#DocumentExchange+tick) ⇒ <code>boolean</code>
+        * [.export()](#DocumentExchange+export) ⇒ <code>Object</code>
+        * [.toJSON()](#DocumentExchange+toJSON)
+    * _static_
+        * [.import(data, settings)](#DocumentExchange.import) ⇒ [<code>DocumentExchange</code>](#DocumentExchange)
+
+<a name="new_DocumentExchange_new"></a>
+
+### new DocumentExchange(settings)
+
+| Param | Type | Description |
+| --- | --- | --- |
+| settings | <code>Object</code> |  |
+| settings.role | <code>&#x27;buyer&#x27;</code> \| <code>&#x27;seller&#x27;</code> |  |
+| settings.key | <code>Buffer</code> \| <code>string</code> \| [<code>Key</code>](#Key) | this side's signing key (32-byte private) |
+| [settings.now] | <code>function</code> |  |
+
+<a name="DocumentExchange+delivered"></a>
+
+### documentExchange.delivered
+Buyer: every committed ciphertext is held.
+
+**Kind**: instance property of [<code>DocumentExchange</code>](#DocumentExchange)  
+<a name="DocumentExchange+start"></a>
+
+### documentExchange.start(params) ⇒ <code>Object</code>
+Buyer: start an exchange.
+
+**Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
+**Returns**: <code>Object</code> - the signed open (also emitted as `send`)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| params | <code>Object</code> | see [createOpen](#createOpen) |
+
+<a name="DocumentExchange+receiveTerms"></a>
+
+### documentExchange.receiveTerms(body, [options]) ⇒ <code>Object</code>
+Buyer: accept terms for the open.
+
+**Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| body | <code>Object</code> |  |
+| [options] | <code>Object</code> | `{ seller }` expected seller key |
+
+<a name="DocumentExchange+receiveBlob"></a>
+
+### documentExchange.receiveBlob(blob) ⇒ <code>Object</code>
+Buyer: keep one delivered ciphertext when the terms commit to it.
+
+**Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| blob | <code>Object</code> | `{ index, ciphertext }` |
+
+<a name="DocumentExchange+markFunded"></a>
+
+### documentExchange.markFunded([details]) ⇒ <code>Object</code>
+Buyer: record the payment and produce the funded notice. Only once every
+ciphertext is held (pay for nothing you have not checked).
+
+**Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
+**Returns**: <code>Object</code> - signed funded body (also emitted as `send`)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| [details] | <code>Object</code> | `{ txid?, vout?, channelId?, htlcId?, creditRef? }` |
+
+<a name="DocumentExchange+markPaid"></a>
+
+### documentExchange.markPaid(details) ⇒ <code>Object</code>
+Buyer on the credit rail: the secret came first and the blobs opened, so
+pay now. Records the transfer and sends the funded notice.
+
+**Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
+**Returns**: <code>Object</code> - signed funded body  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| details | <code>Object</code> | `{ creditRef, channelId? }` |
+
+<a name="DocumentExchange+receiveSecret"></a>
+
+### documentExchange.receiveSecret(input) ⇒ <code>Object</code>
+Buyer: the secret arrived (reveal body, HTLC claim witness, or channel
+fulfil). Opens every held ciphertext, or records fraud.
+
+**Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| input | <code>Object</code> | `{ secretHex }` or `{ reveal }` (a signed reveal body) |
+
+<a name="DocumentExchange+quote"></a>
+
+### documentExchange.quote(body, offer) ⇒ <code>Object</code>
+Seller: answer an open with terms, and emit the ciphertexts to deliver.
+
+**Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| body | <code>Object</code> | the buyer's open |
+| offer | <code>Object</code> |  |
+| offer.plaintextFor | <code>function</code> | blob index → plaintext (null when not held) |
+| offer.priceSats | <code>number</code> | total for the requested blobs (0 on the free rail) |
+| [offer.refundLocktime] | <code>number</code> |  |
+| [offer.expiresAt] | <code>number</code> |  |
+| [offer.secret] | <code>string</code> | fixed secret (tests) |
+
+<a name="DocumentExchange+receiveFunded"></a>
+
+### documentExchange.receiveFunded(body) ⇒ <code>Object</code>
+Seller: the buyer reports payment. The host verifies the payment (L1,
+channel, or credit ledger) before calling [reveal](#DocumentExchange+reveal).
+
+**Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| body | <code>Object</code> | signed funded notice |
+
+<a name="DocumentExchange+reveal"></a>
+
+### documentExchange.reveal() ⇒ <code>Object</code>
+Seller: release the secret to the buyer. After payment on the htlc and
+channel rails; at once on credit (pay after verify) and free.
+
+**Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
+**Returns**: <code>Object</code> - signed reveal (also emitted as `send`)  
+<a name="DocumentExchange+preimage"></a>
+
+### documentExchange.preimage() ⇒ <code>string</code> \| <code>null</code>
+Seller: the HTLC preimage for this exchange (to claim on chain or fulfil
+a channel HTLC, which reveals it to the buyer). Only after funding.
+
+**Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
+<a name="DocumentExchange+abort"></a>
+
+### documentExchange.abort([reason]) ⇒ <code>Object</code> \| <code>null</code>
+End the exchange (sends a signed abort).
+
+**Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
+**Returns**: <code>Object</code> \| <code>null</code> - abort body, or null when already finished  
+
+| Param | Type |
+| --- | --- |
+| [reason] | <code>string</code> | 
+
+<a name="DocumentExchange+receiveAbort"></a>
+
+### documentExchange.receiveAbort(body) ⇒ <code>Object</code>
+The counterparty aborted.
+
+**Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
+
+| Param | Type |
+| --- | --- |
+| body | <code>Object</code> | 
+
+<a name="DocumentExchange+tick"></a>
+
+### documentExchange.tick() ⇒ <code>boolean</code>
+Expire an exchange past its terms (or open) deadline. A funded buyer
+expires too: the host then refunds the HTLC after its locktime.
+
+**Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
+**Returns**: <code>boolean</code> - whether it expired now  
+<a name="DocumentExchange+export"></a>
+
+### documentExchange.export() ⇒ <code>Object</code>
+Persistable state. Includes the seller's secret and the buyer's
+ciphertexts and plaintexts: store it as sensitive.
+
+**Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
+<a name="DocumentExchange+toJSON"></a>
+
+### documentExchange.toJSON()
+Public view: never the secret or the bytes.
+
+**Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
+<a name="DocumentExchange.import"></a>
+
+### DocumentExchange.import(data, settings) ⇒ [<code>DocumentExchange</code>](#DocumentExchange)
+Restore from [export](#DocumentExchange+export).
+
+**Kind**: static method of [<code>DocumentExchange</code>](#DocumentExchange)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| data | <code>Object</code> |  |
+| settings | <code>Object</code> | `{ key, now? }` |
 
 <a name="Entity"></a>
 
@@ -19960,8 +20252,7 @@ names and the opcodes in <code>constants</code>.
     * [._sealedBlobByPaymentHash](#Peer+_sealedBlobByPaymentHash)
     * [._sealedBlobQuotes](#Peer+_sealedBlobQuotes)
     * [._receivedBlobQuotes](#Peer+_receivedBlobQuotes)
-    * [._heldChunks](#Peer+_heldChunks)
-    * [._seedRecords](#Peer+_seedRecords)
+    * [._documentExchanges](#Peer+_documentExchanges)
     * [._documentRelayRoutes](#Peer+_documentRelayRoutes)
     * [._documentBids](#Peer+_documentBids)
     * [._documentBidRoutes](#Peer+_documentBidRoutes)
@@ -19990,7 +20281,6 @@ names and the opcodes in <code>constants</code>.
     * [._logicalRegistrationKey(type, object)](#Peer+_logicalRegistrationKey) ⇒ <code>string</code> \| <code>null</code>
     * [._claimLogicalRegistration(type, object, [signerPubkeyHex])](#Peer+_claimLogicalRegistration) ⇒ <code>Object</code>
     * [._applyPeerMisbehavior(originName, reason, [opts])](#Peer+_applyPeerMisbehavior)
-    * [._banPeer(originName, reason)](#Peer+_banPeer)
     * [._isPeerBanned(originName, [pubkeyHex])](#Peer+_isPeerBanned) ⇒ <code>boolean</code>
     * [._logicalRegisterDuplicateMisbehavior(originName, type, claim, [signerPubkeyHex])](#Peer+_logicalRegisterDuplicateMisbehavior)
     * [._claimLogicalRegistrationOrPunish(type, object, [signerPubkeyHex], [originName])](#Peer+_claimLogicalRegistrationOrPunish) ⇒ <code>Object</code>
@@ -20040,6 +20330,13 @@ names and the opcodes in <code>constants</code>.
     * [._respondInventoryFromLocalDocuments(message, origin)](#Peer+_respondInventoryFromLocalDocuments) ⇒ <code>boolean</code>
     * [.publishSealedDocument(doc, [opts])](#Peer+publishSealedDocument) ⇒ <code>Object</code>
     * [.sealedBlobPreimageForPaymentHash(paymentHashHex, [htlc])](#Peer+sealedBlobPreimageForPaymentHash) ⇒ <code>Object</code> \| <code>null</code>
+    * [.openDocumentExchange(peerAddress, opts)](#Peer+openDocumentExchange) ⇒ <code>Object</code>
+    * [.fundDocumentExchange(exchangeId, [details])](#Peer+fundDocumentExchange) ⇒ <code>Object</code>
+    * [.payDocumentExchange(exchangeId, details)](#Peer+payDocumentExchange) ⇒ <code>Object</code>
+    * [.openDocumentExchangeWithSecret(idOrPaymentHash, secretHex)](#Peer+openDocumentExchangeWithSecret) ⇒ <code>Object</code>
+    * [.revealDocumentExchange(exchangeId)](#Peer+revealDocumentExchange) ⇒ <code>Object</code>
+    * [.documentExchangePreimage(paymentHashHex, [opts])](#Peer+documentExchangePreimage) ⇒ <code>string</code> \| <code>null</code>
+    * [.listDocumentExchanges()](#Peer+listDocumentExchanges) ⇒ <code>Array.&lt;Object&gt;</code>
     * [.quoteSealedBlob(opts)](#Peer+quoteSealedBlob) ⇒ <code>Object</code>
     * [.quoteSealedBatch(opts)](#Peer+quoteSealedBatch) ⇒ <code>Object</code>
     * [.settleSealedBlobQuote(paymentHashHex)](#Peer+settleSealedBlobQuote) ⇒ <code>boolean</code>
@@ -20047,9 +20344,6 @@ names and the opcodes in <code>constants</code>.
     * [.getDocumentBuffer(documentId)](#Peer+getDocumentBuffer) ⇒ <code>Buffer</code> \| <code>null</code>
     * [._sendP2pFileSendToPeer(documentId, peerAddress, [opts])](#Peer+_sendP2pFileSendToPeer) ⇒ <code>boolean</code>
     * [._sendDocumentContentKeyReveal(documentId, peerAddress, [opts])](#Peer+_sendDocumentContentKeyReveal) ⇒ <code>boolean</code>
-    * [.seedableDocument(documentId)](#Peer+seedableDocument) ⇒ <code>boolean</code>
-    * [.seedDocument(documentId, [opts])](#Peer+seedDocument) ⇒ <code>Object</code>
-    * [.adoptHeldChunk(opts)](#Peer+adoptHeldChunk) ⇒ <code>Object</code>
     * [.sealedBlobKeyForPaymentHash(paymentHashHex)](#Peer+sealedBlobKeyForPaymentHash) ⇒ <code>Object</code> \| <code>null</code>
     * [.openSealedBlobWithKey(opts)](#Peer+openSealedBlobWithKey) ⇒ <code>Object</code>
     * [._ingestP2pFileSend(message, origin, [wireMessage])](#Peer+_ingestP2pFileSend) ⇒ <code>Object</code>
@@ -20227,21 +20521,12 @@ Seller per-buyer quotes: paymentHashHex → `{ documentId, blobIndex, secretHex,
 Buyer: quotes received, paymentHashHex → `{ quote, origin, frameHex, received }`.
 
 **Kind**: instance property of [<code>Peer</code>](#Peer)  
-<a name="Peer+_heldChunks"></a>
+<a name="Peer+_documentExchanges"></a>
 
-### peer.\_heldChunks
-Opened convergent chunks, `"blobHashHex|paymentHashHex"` →
-`{ keyHex, iv, scheme, convergence, ciphertext }`. A chunk another
-document shares is opened from here instead of bought again. Bounded by
-`maxHeldChunkBytes`, oldest first.
-
-**Kind**: instance property of [<code>Peer</code>](#Peer)  
-<a name="Peer+_seedRecords"></a>
-
-### peer.\_seedRecords
-Leaf records of convergent trees received here (`documentId` → hash-only
-Document record, newest last, at most 256), so [seedDocument](#Peer+seedDocument)
-can sell the same tree again from the held chunks.
+### peer.\_documentExchanges
+Negotiated blob exchanges (`types/documentExchange`), exchangeId →
+`{ exchange, role, peer, created }`. Private to the two parties; never
+relayed or gossiped. Bounded by `documentExchanges.maxOpen` (and per peer).
 
 **Kind**: instance property of [<code>Peer</code>](#Peer)  
 <a name="Peer+_documentRelayRoutes"></a>
@@ -20447,18 +20732,6 @@ Hard disconnects also install a temporary ban (address + known pubkey).
 | [opts] | <code>Object</code> | 
 | [opts.penalty] | <code>number</code> | 
 | [opts.disconnect] | <code>boolean</code> | 
-
-<a name="Peer+_banPeer"></a>
-
-### peer.\_banPeer(originName, reason)
-Ban a connection address (and mapped pubkey when known) for [Peer#settings.peerScore.banTtlMs](Peer#settings.peerScore.banTtlMs).
-
-**Kind**: instance method of [<code>Peer</code>](#Peer)  
-
-| Param | Type |
-| --- | --- |
-| originName | <code>string</code> | 
-| reason | <code>string</code> | 
 
 <a name="Peer+_isPeerBanned"></a>
 
@@ -20989,9 +21262,9 @@ settle one HTLC per blob plan and receive one key reveal per blob.
 | doc | [<code>Document</code>](#Document) |  | Sealed document that holds its blob keys. |
 | [opts] | <code>Object</code> |  |  |
 | [opts.rateSats] | <code>number</code> | <code>0</code> | Per-blob ask: 0 (free) or at least `HTLC_MINIMUM_SATS`, since each blob settles with its own HTLC. |
-| [opts.creditRateSats] | <code>number</code> |  | Per-blob price on the credit rail: the key is revealed first and the buyer pays afterwards with a channel transfer, so any positive price works (no HTLC minimum). Convergent documents only — random-key documents never reveal before payment. Each credit request goes through `settings.sealedBlobCredit`. |
+| [opts.creditRateSats] | <code>number</code> |  | Per-blob price on the credit rail: the key is revealed first and the buyer pays afterwards with a channel transfer, so any positive price works (no HTLC minimum). The seller extends that trust: each credit request goes through `settings.sealedBlobCredit`, bounded by `creditLimitSats`. |
 | [opts.creditLimitSats] | <code>number</code> |  | Most a buyer may owe this seller at once (passed to `settings.sealedBlobCredit` as `limitSats`). |
-| [opts.documentId] | <code>string</code> |  | Catalog id (default: the Document's). A convergent document is always published under its tree root, so every seller's offers line up; a different id is kept only as a local `label`. |
+| [opts.documentId] | <code>string</code> |  | Catalog id (default: the Document's). |
 
 <a name="Peer+sealedBlobPreimageForPaymentHash"></a>
 
@@ -21026,6 +21299,93 @@ returned preimage until the HTLC settles or fails.
 | paymentHashHex | <code>string</code> |  |  |
 | [htlc] | <code>Object</code> | <code></code> | `{ amountSats, expireAfter?, expireHeight? }` |
 
+<a name="Peer+openDocumentExchange"></a>
+
+### peer.openDocumentExchange(peerAddress, opts) ⇒ <code>Object</code>
+Buyer: open an exchange with a seller for some blobs of a document.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| peerAddress | <code>string</code> |  | connected seller |
+| opts | <code>Object</code> |  |  |
+| opts.documentId | <code>string</code> |  |  |
+| opts.blobs | <code>Array.&lt;number&gt;</code> |  | strictly increasing indices (at most `DocumentExchange.MAX_EXCHANGE_BLOBS`) |
+| opts.maxSats | <code>number</code> |  | most to pay for them |
+| [opts.rail] | <code>string</code> | <code>&quot;&#x27;htlc&#x27;&quot;</code> | `htlc`, `channel`, `credit`, or `free` |
+| [opts.ttlMs] | <code>number</code> |  | how long the open stands (default one hour) |
+
+<a name="Peer+fundDocumentExchange"></a>
+
+### peer.fundDocumentExchange(exchangeId, [details]) ⇒ <code>Object</code>
+Buyer: report payment (HTLC funded to the terms' payment hash, or a
+channel HTLC). Only once every ciphertext is held.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| exchangeId | <code>string</code> |  |
+| [details] | <code>Object</code> | `{ txid?, vout?, channelId?, htlcId? }` |
+
+<a name="Peer+payDocumentExchange"></a>
+
+### peer.payDocumentExchange(exchangeId, details) ⇒ <code>Object</code>
+Buyer on the credit rail: the blobs opened; report the transfer.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| exchangeId | <code>string</code> |  |
+| details | <code>Object</code> | `{ creditRef, channelId? }` |
+
+<a name="Peer+openDocumentExchangeWithSecret"></a>
+
+### peer.openDocumentExchangeWithSecret(idOrPaymentHash, secretHex) ⇒ <code>Object</code>
+Buyer: open with a secret learned from the seller's HTLC claim witness
+or a channel fulfil. Looked up by exchange id or payment hash.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+**Returns**: <code>Object</code> - `{ ok, blobs?, fraud?, error? }`  
+
+| Param | Type |
+| --- | --- |
+| idOrPaymentHash | <code>string</code> | 
+| secretHex | <code>string</code> | 
+
+<a name="Peer+revealDocumentExchange"></a>
+
+### peer.revealDocumentExchange(exchangeId) ⇒ <code>Object</code>
+Seller: the payment checked out; send the secret.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type |
+| --- | --- |
+| exchangeId | <code>string</code> | 
+
+<a name="Peer+documentExchangePreimage"></a>
+
+### peer.documentExchangePreimage(paymentHashHex, [opts]) ⇒ <code>string</code> \| <code>null</code>
+Seller: the HTLC preimage for an exchange, by payment hash — for a
+channel host's `preimageFor`, or to claim the L1 HTLC. Only for a funded
+exchange, and only when the HTLC pays at least the agreed price.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| paymentHashHex | <code>string</code> |  |
+| [opts] | <code>Object</code> | `{ amountSats }` what the HTLC pays |
+
+<a name="Peer+listDocumentExchanges"></a>
+
+### peer.listDocumentExchanges() ⇒ <code>Array.&lt;Object&gt;</code>
+Public view of this Peer's exchanges (no secrets, no bytes).
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
 <a name="Peer+quoteSealedBlob"></a>
 
 ### peer.quoteSealedBlob(opts) ⇒ <code>Object</code>
@@ -21133,55 +21493,6 @@ Reveal the AES content key to a peer (only after payment-hash match).
 | peerAddress | <code>string</code> | 
 | [opts] | <code>Object</code> | 
 | [opts.settlementId] | <code>string</code> | 
-
-<a name="Peer+seedableDocument"></a>
-
-### peer.seedableDocument(documentId) ⇒ <code>boolean</code>
-**Kind**: instance method of [<code>Peer</code>](#Peer)  
-**Returns**: <code>boolean</code> - a convergent tree received here that [seedDocument](#Peer+seedDocument) may sell  
-
-| Param | Type |
-| --- | --- |
-| documentId | <code>string</code> | 
-
-<a name="Peer+seedDocument"></a>
-
-### peer.seedDocument(documentId, [opts]) ⇒ <code>Object</code>
-Seed after download: sell a convergent tree this Peer received, as the
-same tree (same root, chunks, and keys), rebuilt from the held chunks —
-nothing is resealed. Fails when a chunk was evicted from the held store
-(`maxHeldChunkBytes`); reseal the plaintext then, which gives the same
-tree for public convergence. Seller terms as [publishSealedDocument](#Peer+publishSealedDocument).
-
-**Kind**: instance method of [<code>Peer</code>](#Peer)  
-
-| Param | Type | Description |
-| --- | --- | --- |
-| documentId | <code>string</code> |  |
-| [opts] | <code>Object</code> | `{ rateSats, creditRateSats, creditLimitSats, convergenceSecret }` |
-
-<a name="Peer+adoptHeldChunk"></a>
-
-### peer.adoptHeldChunk(opts) ⇒ <code>Object</code>
-Fill one blob of a sealed tree from a held chunk (see [Peer#heldChunk](Peer#heldChunk))
-and open it, as a paid key reveal would. The offer's leaf names the chunk;
-the IV must match, an inclusion proof is checked when given, and the whole tree is
-still checked against its root once every blob is open.
-
-**Kind**: instance method of [<code>Peer</code>](#Peer)  
-**Returns**: <code>Object</code> - same shape as the key-reveal handler  
-
-| Param | Type | Description |
-| --- | --- | --- |
-| opts | <code>Object</code> |  |
-| opts.documentId | <code>string</code> |  |
-| opts.merkleRootHex | <code>string</code> |  |
-| opts.blobTotal | <code>number</code> |  |
-| opts.blobIndex | <code>number</code> |  |
-| opts.blobHashHex | <code>string</code> |  |
-| opts.paymentHashHex | <code>string</code> |  |
-| [opts.iv] | <code>string</code> | advertised IV |
-| [opts.proof] | <code>Array.&lt;string&gt;</code> | inclusion proof |
 
 <a name="Peer+sealedBlobKeyForPaymentHash"></a>
 
@@ -22104,8 +22415,7 @@ Parse an Object into a corresponding Fabric state.
     * [._sealedBlobByPaymentHash](#Peer+_sealedBlobByPaymentHash)
     * [._sealedBlobQuotes](#Peer+_sealedBlobQuotes)
     * [._receivedBlobQuotes](#Peer+_receivedBlobQuotes)
-    * [._heldChunks](#Peer+_heldChunks)
-    * [._seedRecords](#Peer+_seedRecords)
+    * [._documentExchanges](#Peer+_documentExchanges)
     * [._documentRelayRoutes](#Peer+_documentRelayRoutes)
     * [._documentBids](#Peer+_documentBids)
     * [._documentBidRoutes](#Peer+_documentBidRoutes)
@@ -22134,7 +22444,6 @@ Parse an Object into a corresponding Fabric state.
     * [._logicalRegistrationKey(type, object)](#Peer+_logicalRegistrationKey) ⇒ <code>string</code> \| <code>null</code>
     * [._claimLogicalRegistration(type, object, [signerPubkeyHex])](#Peer+_claimLogicalRegistration) ⇒ <code>Object</code>
     * [._applyPeerMisbehavior(originName, reason, [opts])](#Peer+_applyPeerMisbehavior)
-    * [._banPeer(originName, reason)](#Peer+_banPeer)
     * [._isPeerBanned(originName, [pubkeyHex])](#Peer+_isPeerBanned) ⇒ <code>boolean</code>
     * [._logicalRegisterDuplicateMisbehavior(originName, type, claim, [signerPubkeyHex])](#Peer+_logicalRegisterDuplicateMisbehavior)
     * [._claimLogicalRegistrationOrPunish(type, object, [signerPubkeyHex], [originName])](#Peer+_claimLogicalRegistrationOrPunish) ⇒ <code>Object</code>
@@ -22184,6 +22493,13 @@ Parse an Object into a corresponding Fabric state.
     * [._respondInventoryFromLocalDocuments(message, origin)](#Peer+_respondInventoryFromLocalDocuments) ⇒ <code>boolean</code>
     * [.publishSealedDocument(doc, [opts])](#Peer+publishSealedDocument) ⇒ <code>Object</code>
     * [.sealedBlobPreimageForPaymentHash(paymentHashHex, [htlc])](#Peer+sealedBlobPreimageForPaymentHash) ⇒ <code>Object</code> \| <code>null</code>
+    * [.openDocumentExchange(peerAddress, opts)](#Peer+openDocumentExchange) ⇒ <code>Object</code>
+    * [.fundDocumentExchange(exchangeId, [details])](#Peer+fundDocumentExchange) ⇒ <code>Object</code>
+    * [.payDocumentExchange(exchangeId, details)](#Peer+payDocumentExchange) ⇒ <code>Object</code>
+    * [.openDocumentExchangeWithSecret(idOrPaymentHash, secretHex)](#Peer+openDocumentExchangeWithSecret) ⇒ <code>Object</code>
+    * [.revealDocumentExchange(exchangeId)](#Peer+revealDocumentExchange) ⇒ <code>Object</code>
+    * [.documentExchangePreimage(paymentHashHex, [opts])](#Peer+documentExchangePreimage) ⇒ <code>string</code> \| <code>null</code>
+    * [.listDocumentExchanges()](#Peer+listDocumentExchanges) ⇒ <code>Array.&lt;Object&gt;</code>
     * [.quoteSealedBlob(opts)](#Peer+quoteSealedBlob) ⇒ <code>Object</code>
     * [.quoteSealedBatch(opts)](#Peer+quoteSealedBatch) ⇒ <code>Object</code>
     * [.settleSealedBlobQuote(paymentHashHex)](#Peer+settleSealedBlobQuote) ⇒ <code>boolean</code>
@@ -22191,9 +22507,6 @@ Parse an Object into a corresponding Fabric state.
     * [.getDocumentBuffer(documentId)](#Peer+getDocumentBuffer) ⇒ <code>Buffer</code> \| <code>null</code>
     * [._sendP2pFileSendToPeer(documentId, peerAddress, [opts])](#Peer+_sendP2pFileSendToPeer) ⇒ <code>boolean</code>
     * [._sendDocumentContentKeyReveal(documentId, peerAddress, [opts])](#Peer+_sendDocumentContentKeyReveal) ⇒ <code>boolean</code>
-    * [.seedableDocument(documentId)](#Peer+seedableDocument) ⇒ <code>boolean</code>
-    * [.seedDocument(documentId, [opts])](#Peer+seedDocument) ⇒ <code>Object</code>
-    * [.adoptHeldChunk(opts)](#Peer+adoptHeldChunk) ⇒ <code>Object</code>
     * [.sealedBlobKeyForPaymentHash(paymentHashHex)](#Peer+sealedBlobKeyForPaymentHash) ⇒ <code>Object</code> \| <code>null</code>
     * [.openSealedBlobWithKey(opts)](#Peer+openSealedBlobWithKey) ⇒ <code>Object</code>
     * [._ingestP2pFileSend(message, origin, [wireMessage])](#Peer+_ingestP2pFileSend) ⇒ <code>Object</code>
@@ -22371,21 +22684,12 @@ Seller per-buyer quotes: paymentHashHex → `{ documentId, blobIndex, secretHex,
 Buyer: quotes received, paymentHashHex → `{ quote, origin, frameHex, received }`.
 
 **Kind**: instance property of [<code>Peer</code>](#Peer)  
-<a name="Peer+_heldChunks"></a>
+<a name="Peer+_documentExchanges"></a>
 
-### peer.\_heldChunks
-Opened convergent chunks, `"blobHashHex|paymentHashHex"` →
-`{ keyHex, iv, scheme, convergence, ciphertext }`. A chunk another
-document shares is opened from here instead of bought again. Bounded by
-`maxHeldChunkBytes`, oldest first.
-
-**Kind**: instance property of [<code>Peer</code>](#Peer)  
-<a name="Peer+_seedRecords"></a>
-
-### peer.\_seedRecords
-Leaf records of convergent trees received here (`documentId` → hash-only
-Document record, newest last, at most 256), so [seedDocument](#Peer+seedDocument)
-can sell the same tree again from the held chunks.
+### peer.\_documentExchanges
+Negotiated blob exchanges (`types/documentExchange`), exchangeId →
+`{ exchange, role, peer, created }`. Private to the two parties; never
+relayed or gossiped. Bounded by `documentExchanges.maxOpen` (and per peer).
 
 **Kind**: instance property of [<code>Peer</code>](#Peer)  
 <a name="Peer+_documentRelayRoutes"></a>
@@ -22591,18 +22895,6 @@ Hard disconnects also install a temporary ban (address + known pubkey).
 | [opts] | <code>Object</code> | 
 | [opts.penalty] | <code>number</code> | 
 | [opts.disconnect] | <code>boolean</code> | 
-
-<a name="Peer+_banPeer"></a>
-
-### peer.\_banPeer(originName, reason)
-Ban a connection address (and mapped pubkey when known) for [Peer#settings.peerScore.banTtlMs](Peer#settings.peerScore.banTtlMs).
-
-**Kind**: instance method of [<code>Peer</code>](#Peer)  
-
-| Param | Type |
-| --- | --- |
-| originName | <code>string</code> | 
-| reason | <code>string</code> | 
 
 <a name="Peer+_isPeerBanned"></a>
 
@@ -23133,9 +23425,9 @@ settle one HTLC per blob plan and receive one key reveal per blob.
 | doc | [<code>Document</code>](#Document) |  | Sealed document that holds its blob keys. |
 | [opts] | <code>Object</code> |  |  |
 | [opts.rateSats] | <code>number</code> | <code>0</code> | Per-blob ask: 0 (free) or at least `HTLC_MINIMUM_SATS`, since each blob settles with its own HTLC. |
-| [opts.creditRateSats] | <code>number</code> |  | Per-blob price on the credit rail: the key is revealed first and the buyer pays afterwards with a channel transfer, so any positive price works (no HTLC minimum). Convergent documents only — random-key documents never reveal before payment. Each credit request goes through `settings.sealedBlobCredit`. |
+| [opts.creditRateSats] | <code>number</code> |  | Per-blob price on the credit rail: the key is revealed first and the buyer pays afterwards with a channel transfer, so any positive price works (no HTLC minimum). The seller extends that trust: each credit request goes through `settings.sealedBlobCredit`, bounded by `creditLimitSats`. |
 | [opts.creditLimitSats] | <code>number</code> |  | Most a buyer may owe this seller at once (passed to `settings.sealedBlobCredit` as `limitSats`). |
-| [opts.documentId] | <code>string</code> |  | Catalog id (default: the Document's). A convergent document is always published under its tree root, so every seller's offers line up; a different id is kept only as a local `label`. |
+| [opts.documentId] | <code>string</code> |  | Catalog id (default: the Document's). |
 
 <a name="Peer+sealedBlobPreimageForPaymentHash"></a>
 
@@ -23170,6 +23462,93 @@ returned preimage until the HTLC settles or fails.
 | paymentHashHex | <code>string</code> |  |  |
 | [htlc] | <code>Object</code> | <code></code> | `{ amountSats, expireAfter?, expireHeight? }` |
 
+<a name="Peer+openDocumentExchange"></a>
+
+### peer.openDocumentExchange(peerAddress, opts) ⇒ <code>Object</code>
+Buyer: open an exchange with a seller for some blobs of a document.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| peerAddress | <code>string</code> |  | connected seller |
+| opts | <code>Object</code> |  |  |
+| opts.documentId | <code>string</code> |  |  |
+| opts.blobs | <code>Array.&lt;number&gt;</code> |  | strictly increasing indices (at most `DocumentExchange.MAX_EXCHANGE_BLOBS`) |
+| opts.maxSats | <code>number</code> |  | most to pay for them |
+| [opts.rail] | <code>string</code> | <code>&quot;&#x27;htlc&#x27;&quot;</code> | `htlc`, `channel`, `credit`, or `free` |
+| [opts.ttlMs] | <code>number</code> |  | how long the open stands (default one hour) |
+
+<a name="Peer+fundDocumentExchange"></a>
+
+### peer.fundDocumentExchange(exchangeId, [details]) ⇒ <code>Object</code>
+Buyer: report payment (HTLC funded to the terms' payment hash, or a
+channel HTLC). Only once every ciphertext is held.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| exchangeId | <code>string</code> |  |
+| [details] | <code>Object</code> | `{ txid?, vout?, channelId?, htlcId? }` |
+
+<a name="Peer+payDocumentExchange"></a>
+
+### peer.payDocumentExchange(exchangeId, details) ⇒ <code>Object</code>
+Buyer on the credit rail: the blobs opened; report the transfer.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| exchangeId | <code>string</code> |  |
+| details | <code>Object</code> | `{ creditRef, channelId? }` |
+
+<a name="Peer+openDocumentExchangeWithSecret"></a>
+
+### peer.openDocumentExchangeWithSecret(idOrPaymentHash, secretHex) ⇒ <code>Object</code>
+Buyer: open with a secret learned from the seller's HTLC claim witness
+or a channel fulfil. Looked up by exchange id or payment hash.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+**Returns**: <code>Object</code> - `{ ok, blobs?, fraud?, error? }`  
+
+| Param | Type |
+| --- | --- |
+| idOrPaymentHash | <code>string</code> | 
+| secretHex | <code>string</code> | 
+
+<a name="Peer+revealDocumentExchange"></a>
+
+### peer.revealDocumentExchange(exchangeId) ⇒ <code>Object</code>
+Seller: the payment checked out; send the secret.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type |
+| --- | --- |
+| exchangeId | <code>string</code> | 
+
+<a name="Peer+documentExchangePreimage"></a>
+
+### peer.documentExchangePreimage(paymentHashHex, [opts]) ⇒ <code>string</code> \| <code>null</code>
+Seller: the HTLC preimage for an exchange, by payment hash — for a
+channel host's `preimageFor`, or to claim the L1 HTLC. Only for a funded
+exchange, and only when the HTLC pays at least the agreed price.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| paymentHashHex | <code>string</code> |  |
+| [opts] | <code>Object</code> | `{ amountSats }` what the HTLC pays |
+
+<a name="Peer+listDocumentExchanges"></a>
+
+### peer.listDocumentExchanges() ⇒ <code>Array.&lt;Object&gt;</code>
+Public view of this Peer's exchanges (no secrets, no bytes).
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
 <a name="Peer+quoteSealedBlob"></a>
 
 ### peer.quoteSealedBlob(opts) ⇒ <code>Object</code>
@@ -23277,55 +23656,6 @@ Reveal the AES content key to a peer (only after payment-hash match).
 | peerAddress | <code>string</code> | 
 | [opts] | <code>Object</code> | 
 | [opts.settlementId] | <code>string</code> | 
-
-<a name="Peer+seedableDocument"></a>
-
-### peer.seedableDocument(documentId) ⇒ <code>boolean</code>
-**Kind**: instance method of [<code>Peer</code>](#Peer)  
-**Returns**: <code>boolean</code> - a convergent tree received here that [seedDocument](#Peer+seedDocument) may sell  
-
-| Param | Type |
-| --- | --- |
-| documentId | <code>string</code> | 
-
-<a name="Peer+seedDocument"></a>
-
-### peer.seedDocument(documentId, [opts]) ⇒ <code>Object</code>
-Seed after download: sell a convergent tree this Peer received, as the
-same tree (same root, chunks, and keys), rebuilt from the held chunks —
-nothing is resealed. Fails when a chunk was evicted from the held store
-(`maxHeldChunkBytes`); reseal the plaintext then, which gives the same
-tree for public convergence. Seller terms as [publishSealedDocument](#Peer+publishSealedDocument).
-
-**Kind**: instance method of [<code>Peer</code>](#Peer)  
-
-| Param | Type | Description |
-| --- | --- | --- |
-| documentId | <code>string</code> |  |
-| [opts] | <code>Object</code> | `{ rateSats, creditRateSats, creditLimitSats, convergenceSecret }` |
-
-<a name="Peer+adoptHeldChunk"></a>
-
-### peer.adoptHeldChunk(opts) ⇒ <code>Object</code>
-Fill one blob of a sealed tree from a held chunk (see [Peer#heldChunk](Peer#heldChunk))
-and open it, as a paid key reveal would. The offer's leaf names the chunk;
-the IV must match, an inclusion proof is checked when given, and the whole tree is
-still checked against its root once every blob is open.
-
-**Kind**: instance method of [<code>Peer</code>](#Peer)  
-**Returns**: <code>Object</code> - same shape as the key-reveal handler  
-
-| Param | Type | Description |
-| --- | --- | --- |
-| opts | <code>Object</code> |  |
-| opts.documentId | <code>string</code> |  |
-| opts.merkleRootHex | <code>string</code> |  |
-| opts.blobTotal | <code>number</code> |  |
-| opts.blobIndex | <code>number</code> |  |
-| opts.blobHashHex | <code>string</code> |  |
-| opts.paymentHashHex | <code>string</code> |  |
-| [opts.iv] | <code>string</code> | advertised IV |
-| [opts.proof] | <code>Array.&lt;string&gt;</code> | inclusion proof |
 
 <a name="Peer+sealedBlobKeyForPaymentHash"></a>
 
@@ -28576,9 +28906,11 @@ Implements a capability-based security token.
     * _instance_
         * [.toSignedString([options])](#Token+toSignedString) ⇒ <code>string</code>
         * [.toString()](#Token+toString) ⇒ <code>string</code>
+        * [.sign()](#Token+sign)
     * _static_
-        * [.verifySigned(tokenString, verificationKey)](#Token.verifySigned) ⇒ <code>Object</code> \| <code>null</code>
-        * [.fromString(input)](#Token.fromString) ⇒ [<code>Token</code>](#Token)
+        * [.verifySigned(tokenString, verificationKey, [expect])](#Token.verifySigned) ⇒ <code>Object</code> \| <code>null</code>
+        * [.fromString()](#Token.fromString)
+        * [.capabilitySigningString(capability)](#Token.capabilitySigningString) ⇒ <code>string</code>
 
 <a name="new_Token_new"></a>
 
@@ -28594,30 +28926,37 @@ Create a new Fabric Token.
 <a name="Token+toSignedString"></a>
 
 ### token.toSignedString([options]) ⇒ <code>string</code>
-Create a cryptographically signed token string.
-Format: base64url(payload).base64url(signature)
-Payload: { cap, iss, sub, iat, exp }. Signature: Schnorr over payload JSON.
+Create a signed token string: `base64url(payload).base64url(signature)`.
+Payload: `{ cap, iss, sub, iat, exp, jti, aud?, ctx? }`, signed with BIP340
+under its own tag (`Fabric/Token`), so no other Fabric signature by the
+issuer key can stand in for a token.
 
 **Kind**: instance method of [<code>Token</code>](#Token)  
 
 | Param | Type | Default | Description |
 | --- | --- | --- | --- |
 | [options] | <code>Object</code> |  |  |
-| [options.expiresInSeconds] | <code>number</code> | <code>31536000</code> | Token lifetime (default 1 year). |
+| [options.expiresInSeconds] | <code>number</code> | <code>7776000</code> | Token lifetime (default 90 days). |
+| [options.audience] | <code>string</code> |  | Who the token is for (an origin or service id); checked by `verifySigned`'s `audience`. |
+| [options.ctx] | <code>Object</code> \| <code>null</code> |  | Context such as `{ contractId }`; `null` omits `settings.ctx`. |
 
 <a name="Token+toString"></a>
 
 ### token.toString() ⇒ <code>string</code>
-Legacy JWT-shaped string. The MAC is SHA-256 over `header.payload` plus a
-hardcoded secret (`ffff`). **Not authentication** — anyone can mint one.
-Use [toSignedString](#Token+toSignedString) / [verifySigned](#Token.verifySigned) for Hub admin
-and other signed tokens.
+A label for logs. Not a credential: use [toSignedString](#Token+toSignedString).
+
+**Kind**: instance method of [<code>Token</code>](#Token)  
+<a name="Token+sign"></a>
+
+### token.sign()
+Sign the capability name under the token tag (never a raw hash, which
+could double as a sighash or another protocol's signature).
 
 **Kind**: instance method of [<code>Token</code>](#Token)  
 <a name="Token.verifySigned"></a>
 
-### Token.verifySigned(tokenString, verificationKey) ⇒ <code>Object</code> \| <code>null</code>
-Verify a signed token string. Returns parsed payload if valid, null otherwise.
+### Token.verifySigned(tokenString, verificationKey, [expect]) ⇒ <code>Object</code> \| <code>null</code>
+Verify a signed token string. Returns the payload when valid, else `null`.
 
 **Kind**: static method of [<code>Token</code>](#Token)  
 
@@ -28625,18 +28964,34 @@ Verify a signed token string. Returns parsed payload if valid, null otherwise.
 | --- | --- | --- |
 | tokenString | <code>string</code> |  |
 | verificationKey | [<code>Key</code>](#Key) | Key used to verify the signature (must match issuer). |
+| [expect] | <code>Object</code> | Further checks. |
+| [expect.cap] | <code>string</code> \| <code>Array.&lt;string&gt;</code> | Accepted capability (or list). |
+| [expect.audience] | <code>string</code> | Required `aud`; a token for another audience, or none, is refused. |
+| [expect.revokedBefore] | <code>number</code> | Unix seconds: tokens issued before this are revoked. |
+| [expect.isRevoked] | <code>function</code> | Return true to refuse a payload (e.g. by `jti`). |
 
 <a name="Token.fromString"></a>
 
-### Token.fromString(input) ⇒ [<code>Token</code>](#Token)
-Parse a legacy three-segment string from [toString](#Token+toString). Not for
-[toSignedString](#Token+toSignedString) output — use [verifySigned](#Token.verifySigned) instead.
+### Token.fromString()
+The old three-segment form was a SHA-256 "MAC" with a hardcoded secret
+that anyone could mint; it is no longer read. Use [verifySigned](#Token.verifySigned).
+
+**Kind**: static method of [<code>Token</code>](#Token)  
+**Throws**:
+
+- <code>Error</code> always
+
+<a name="Token.capabilitySigningString"></a>
+
+### Token.capabilitySigningString(capability) ⇒ <code>string</code>
+String signed by [sign](#Token+sign); its prefix keeps it apart from signed
+token payloads (JSON objects) under the same tag.
 
 **Kind**: static method of [<code>Token</code>](#Token)  
 
 | Param | Type |
 | --- | --- |
-| input | <code>string</code> | 
+| capability | <code>string</code> | 
 
 <a name="Tree"></a>
 
@@ -30414,7 +30769,6 @@ Default TCP port lightningd listens on when [settings.port](settings.port) is om
 | [settings.verifyBeforePay] | <code>boolean</code> | <code>true</code> | Pay a sealed blob only once its ciphertext is held and committed by the root. |
 | [settings.quotes] | <code>boolean</code> | <code>false</code> | Ask sellers for a per-buyer `DocumentBlobQuote`. The HTLC still pays the committed content hash. A quote hash is `SHA256(s)` and the wrap cannot be checked until `s` is revealed, so paying it lets the seller claim without delivering the key. |
 | [settings.credit] | <code>boolean</code> | <code>true</code> | Take a seller's credit offer (`creditRateSats`) when a channel with it can pay: the key comes first, and the blob is paid with a channel transfer only once it opens. A blob that does not open is never paid. |
-| [settings.seed] | <code>Object</code> \| <code>boolean</code> |  | Seed after download: sell every received convergent document again as the same tree, on these `Peer#publishSealedDocument` terms (`{ rateSats, creditRateSats, creditLimitSats }`; `true` = free). |
 | [settings.fundingSafetyMs] | <code>number</code> | <code>3600000</code> | A funding whose outcome is unknown is released only after the address is reported unfunded this long after the last pay attempt. |
 | [settings.minHtlcLockBlocks] | <code>number</code> | <code>24</code> | Refuse L1 HTLCs whose refund locktime is closer than this to the tip (or past). |
 | [settings.maxHtlcLockBlocks] | <code>number</code> | <code>4032</code> | Refuse L1 HTLCs that lock funds longer than this (0 = no cap). |
@@ -31492,6 +31846,7 @@ Join a list with an Oxford comma ([CLI.oxfordJoin](CLI.oxfordJoin)).
     * [new Watchtower([settings])](#new_Watchtower_new)
     * _instance_
         * [._filings](#Watchtower+_filings) : <code>Map.&lt;string, object&gt;</code>
+        * [._sessionFilings](#Watchtower+_sessionFilings) : <code>Set.&lt;string&gt;</code>
         * [.size](#Watchtower+size) ⇒ <code>number</code>
         * [.isAdmitted(pubkey)](#Watchtower+isAdmitted) ⇒ <code>boolean</code>
         * [.file(appointment, [opts])](#Watchtower+file) ⇒ <code>Object</code>
@@ -31519,11 +31874,22 @@ Local store of encrypted justice filings.
 | [settings.admit] | <code>function</code> | other clients this node has registered |
 | [settings.maxPerClient] | <code>number</code> |  |
 | [settings.maxFilings] | <code>number</code> |  |
+| [settings.maxBlobBytes] | <code>number</code> | largest blob (base64 characters) |
+| [settings.maxSessionFilings] | <code>number</code> | pool shared by session-only clients, inside `maxFilings` |
+| [settings.maxPerSessionClient] | <code>number</code> | filings per session-only client |
 
 <a name="Watchtower+_filings"></a>
 
 ### watchtower.\_filings : <code>Map.&lt;string, object&gt;</code>
 `${client}|${hint}` → signed appointment
+
+**Kind**: instance property of [<code>Watchtower</code>](#Watchtower)  
+<a name="Watchtower+_sessionFilings"></a>
+
+### watchtower.\_sessionFilings : <code>Set.&lt;string&gt;</code>
+Filings admitted only by a current session (not a registered client),
+`${client}|${hint}`. They draw from `maxSessionFilings`, so registered
+clients and the operator always keep the rest of the tower.
 
 **Kind**: instance property of [<code>Watchtower</code>](#Watchtower)  
 <a name="Watchtower+size"></a>
@@ -31623,6 +31989,7 @@ Sign a filing from this node's own channel book, or from a client.
     * [new Watchtower([settings])](#new_Watchtower_new)
     * _instance_
         * [._filings](#Watchtower+_filings) : <code>Map.&lt;string, object&gt;</code>
+        * [._sessionFilings](#Watchtower+_sessionFilings) : <code>Set.&lt;string&gt;</code>
         * [.size](#Watchtower+size) ⇒ <code>number</code>
         * [.isAdmitted(pubkey)](#Watchtower+isAdmitted) ⇒ <code>boolean</code>
         * [.file(appointment, [opts])](#Watchtower+file) ⇒ <code>Object</code>
@@ -31650,11 +32017,22 @@ Local store of encrypted justice filings.
 | [settings.admit] | <code>function</code> | other clients this node has registered |
 | [settings.maxPerClient] | <code>number</code> |  |
 | [settings.maxFilings] | <code>number</code> |  |
+| [settings.maxBlobBytes] | <code>number</code> | largest blob (base64 characters) |
+| [settings.maxSessionFilings] | <code>number</code> | pool shared by session-only clients, inside `maxFilings` |
+| [settings.maxPerSessionClient] | <code>number</code> | filings per session-only client |
 
 <a name="Watchtower+_filings"></a>
 
 ### watchtower.\_filings : <code>Map.&lt;string, object&gt;</code>
 `${client}|${hint}` → signed appointment
+
+**Kind**: instance property of [<code>Watchtower</code>](#Watchtower)  
+<a name="Watchtower+_sessionFilings"></a>
+
+### watchtower.\_sessionFilings : <code>Set.&lt;string&gt;</code>
+Filings admitted only by a current session (not a registered client),
+`${client}|${hint}`. They draw from `maxSessionFilings`, so registered
+clients and the operator always keep the rest of the tower.
 
 **Kind**: instance property of [<code>Watchtower</code>](#Watchtower)  
 <a name="Watchtower+size"></a>
@@ -32483,6 +32861,30 @@ Settings object for a [Store](#Store) with [Codec](#Codec) at-rest encryption
 Prefix on a bid or ask `document` string whose selectors are sealed.
 
 **Kind**: global constant  
+<a name="RAILS"></a>
+
+## RAILS
+How the buyer pays: an L1 HTLC, a channel HTLC, credit (secret first, transfer after), or nothing.
+
+**Kind**: global constant  
+<a name="MAX_EXCHANGE_BLOBS"></a>
+
+## MAX\_EXCHANGE\_BLOBS
+Most blobs one exchange may cover: its terms (about 130 bytes a blob) fit one frame. A bigger document takes several exchanges.
+
+**Kind**: global constant  
+<a name="MAX_EXCHANGE_TTL_MS"></a>
+
+## MAX\_EXCHANGE\_TTL\_MS
+Longest an exchange may stay open.
+
+**Kind**: global constant  
+<a name="TRANSITIONS"></a>
+
+## TRANSITIONS
+Allowed transitions per role. Terminal states have none.
+
+**Kind**: global constant  
 <a name="Hash256"></a>
 
 ## Hash256
@@ -32640,6 +33042,24 @@ Bitcoin mainnet consensus limits (`script/script.h`). The `script` and
 
 ## CELL\_CAP
 Local cell cap. A term whose bound plus its input and output sizes exceeds this is refused.
+
+**Kind**: global constant  
+<a name="TOKEN_TAG"></a>
+
+## TOKEN\_TAG
+Signing tag for every signed token: no other Fabric signature verifies as one.
+
+**Kind**: global constant  
+<a name="DEFAULT_TOKEN_LIFETIME_SECONDS"></a>
+
+## DEFAULT\_TOKEN\_LIFETIME\_SECONDS
+Default lifetime of a signed token (90 days); Hub clients refresh within 30.
+
+**Kind**: global constant  
+<a name="TOKEN_CLOCK_SKEW_SECONDS"></a>
+
+## TOKEN\_CLOCK\_SKEW\_SECONDS
+Clock skew allowed for a token's `iat`.
 
 **Kind**: global constant  
 <a name="BOLT12_OFFER_PREFIX"></a>
@@ -33199,6 +33619,24 @@ Join a list with an Oxford comma ([CLI.oxfordJoin](CLI.oxfordJoin)).
 | --- | --- |
 | list | <code>Array.&lt;string&gt;</code> | 
 
+<a name="MAX_BLOB_BYTES"></a>
+
+## MAX\_BLOB\_BYTES
+Largest encrypted blob accepted (base64 characters). A justice bundle for one commitment is a few KiB.
+
+**Kind**: global constant  
+<a name="MAX_SESSION_FILINGS"></a>
+
+## MAX\_SESSION\_FILINGS
+Filings all session-only clients (a current Passport session, not registered) may hold together.
+
+**Kind**: global constant  
+<a name="MAX_PER_SESSION_CLIENT"></a>
+
+## MAX\_PER\_SESSION\_CLIENT
+Filings one session-only client may hold.
+
+**Kind**: global constant  
 <a name="normalizeValidatorPubkeys"></a>
 
 ## normalizeValidatorPubkeys(list) ⇒ <code>Array.&lt;string&gt;</code>
@@ -33926,59 +34364,16 @@ Prefer [messageHashHex](messageHashHex) on a parsed Message for queue identity.
 | --- | --- |
 | buffer | <code>Buffer</code> | 
 
-<a name="convergentKey"></a>
+<a name="sealPlaintext"></a>
 
-## convergentKey(plaintext, [secret]) ⇒ <code>Buffer</code>
-Content-derived key for one chunk. A leading mode byte keeps the public
-and secret-scoped namespaces disjoint.
-
-**Kind**: global function  
-**Returns**: <code>Buffer</code> - 32-byte key  
-
-| Param | Type | Description |
-| --- | --- | --- |
-| plaintext | <code>Buffer</code> \| <code>string</code> |  |
-| [secret] | <code>Buffer</code> \| <code>string</code> | convergence secret (community scope) |
-
-<a name="convergentIv"></a>
-
-## convergentIv(key32) ⇒ <code>Buffer</code>
-IV for a convergent key (a key is only ever used for one plaintext).
+## sealPlaintext(plaintext) ⇒ <code>Object</code>
+Seal one plaintext under a fresh random key and IV.
 
 **Kind**: global function  
-**Returns**: <code>Buffer</code> - 12-byte IV  
 
 | Param | Type |
 | --- | --- |
-| key32 | <code>Buffer</code> \| <code>string</code> | 
-
-<a name="isConvergentKey"></a>
-
-## isConvergentKey(plaintext, keyHex, [opts]) ⇒ <code>boolean</code>
-True when `keyHex` (and `iv`, when given) are the convergent derivation of
-`plaintext` — the chunk is the canonical one for its content.
-
-**Kind**: global function  
-
-| Param | Type | Description |
-| --- | --- | --- |
-| plaintext | <code>Buffer</code> |  |
-| keyHex | <code>Buffer</code> \| <code>string</code> |  |
-| [opts] | <code>Object</code> |  |
-| [opts.iv] | <code>Buffer</code> \| <code>string</code> | base64 or Buffer |
-| [opts.secret] | <code>Buffer</code> \| <code>string</code> |  |
-
-<a name="sealPlaintext"></a>
-
-## sealPlaintext(plaintext, [opts]) ⇒ <code>Object</code>
-**Kind**: global function  
-
-| Param | Type | Description |
-| --- | --- | --- |
-| plaintext | <code>Buffer</code> |  |
-| [opts] | <code>Object</code> |  |
-| [opts.convergent] | <code>boolean</code> | derive key and IV from the content |
-| [opts.secret] | <code>Buffer</code> \| <code>string</code> | convergence secret (with `convergent`) |
+| plaintext | <code>Buffer</code> | 
 
 <a name="openCiphertext"></a>
 
@@ -34351,6 +34746,216 @@ Apply an on-chain (or Fabric) revealed preimage to open sealed ciphertext.
 ***alias — prefer applyRegistryUpdateFields***
 
 **Kind**: global function  
+<a name="signingString"></a>
+
+## signingString(body) ⇒ <code>string</code>
+Canonical signing string: the body without `signature`.
+
+**Kind**: global function  
+
+| Param | Type |
+| --- | --- |
+| body | <code>Object</code> | 
+
+<a name="bodyId"></a>
+
+## bodyId(body) ⇒ <code>string</code>
+Id of a body: SHA-256 hex of its signing string. Terms name their open by
+it, and funded / reveal bodies name their terms.
+
+**Kind**: global function  
+
+| Param | Type |
+| --- | --- |
+| body | <code>Object</code> | 
+
+<a name="blobKey"></a>
+
+## blobKey(secret, exchangeId, index) ⇒ <code>Buffer</code>
+The key for blob `index` of one exchange: HKDF-SHA256 over the exchange
+secret, salted with the exchange id.
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| secret | <code>string</code> \| <code>Buffer</code> | 32-byte `S` |
+| exchangeId | <code>string</code> | 32-byte hex |
+| index | <code>number</code> |  |
+
+<a name="sealExchange"></a>
+
+## sealExchange(opts) ⇒ <code>Object</code>
+Seller: re-encrypt plaintext blobs for one exchange under a fresh secret.
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> |  |
+| opts.exchangeId | <code>string</code> |  |
+| opts.blobs | <code>Array.&lt;{index: number, plaintext: Buffer}&gt;</code> |  |
+| [opts.secret] | <code>string</code> \| <code>Buffer</code> | fixed `S` (tests); random by default |
+
+<a name="openExchangeBlob"></a>
+
+## openExchangeBlob(opts) ⇒ <code>Buffer</code>
+Open one exchange blob with the revealed secret. Throws when it does not open.
+
+**Kind**: global function  
+**Returns**: <code>Buffer</code> - plaintext  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> | `{ secretHex, exchangeId, index, iv, ciphertext }` |
+
+<a name="createOpen"></a>
+
+## createOpen(params, buyerPriv) ⇒ <code>Object</code>
+Buyer: open an exchange.
+
+**Kind**: global function  
+**Returns**: <code>Object</code> - signed `DocumentExchangeOpen`  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| params | <code>Object</code> |  |
+| params.documentId | <code>string</code> |  |
+| params.blobs | <code>Array.&lt;number&gt;</code> | strictly increasing indices |
+| params.maxSats | <code>number</code> | most the buyer pays for all of them |
+| params.rail | <code>string</code> | one of [RAILS](#RAILS) |
+| [params.exchangeId] | <code>string</code> | random 32 bytes by default |
+| [params.expiresAt] | <code>number</code> | ms; default one hour, at most a day |
+| [params.now] | <code>number</code> |  |
+| buyerPriv | <code>Buffer</code> \| <code>string</code> \| [<code>Key</code>](#Key) |  |
+
+<a name="readOpen"></a>
+
+## readOpen(body, [options]) ⇒ <code>Object</code>
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| body | <code>Object</code> |  |
+| [options] | <code>Object</code> | `{ now }` |
+
+<a name="createTerms"></a>
+
+## createTerms(params, sellerPriv) ⇒ <code>Object</code>
+Seller: terms for an open. `sealed` is [sealExchange](#sealExchange) output for the
+open's blobs; only hashes, sizes, and IVs go into the terms.
+
+**Kind**: global function  
+**Returns**: <code>Object</code> - signed `DocumentExchangeTerms`  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| params | <code>Object</code> |  |
+| params.open | <code>Object</code> | verified open (from [readOpen](#readOpen)) |
+| params.sealed | <code>Object</code> | `{ paymentHashHex, blobs }` |
+| params.priceSats | <code>number</code> | total for every blob |
+| [params.expiresAt] | <code>number</code> | default the open's |
+| [params.refundLocktime] | <code>number</code> | L1 HTLC refund height (htlc rail) |
+| sellerPriv | <code>Buffer</code> \| <code>string</code> \| [<code>Key</code>](#Key) |  |
+
+<a name="readTerms"></a>
+
+## readTerms(body, options) ⇒ <code>Object</code>
+Buyer: check terms against the open it sent.
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| body | <code>Object</code> |  |
+| options | <code>Object</code> | `{ open, seller?, now? }` — `seller` pins the expected x-only key |
+
+<a name="createFunded"></a>
+
+## createFunded(params, buyerPriv) ⇒ <code>Object</code>
+Buyer: tell the seller how it paid.
+
+**Kind**: global function  
+**Returns**: <code>Object</code> - signed `DocumentExchangeFunded`  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| params | <code>Object</code> | `{ terms, txid?, vout?, channelId?, htlcId?, creditRef? }` |
+| buyerPriv | <code>Buffer</code> \| <code>string</code> \| [<code>Key</code>](#Key) |  |
+
+<a name="readFunded"></a>
+
+## readFunded(body, options) ⇒ <code>Object</code>
+Seller: read a funded notice. The seller still checks the payment itself.
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| body | <code>Object</code> |  |
+| options | <code>Object</code> | `{ terms }` |
+
+<a name="createReveal"></a>
+
+## createReveal(params, sellerPriv) ⇒ <code>Object</code>
+Seller: reveal the exchange secret (after payment, or first on the credit and free rails).
+
+**Kind**: global function  
+**Returns**: <code>Object</code> - signed `DocumentExchangeReveal`  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| params | <code>Object</code> | `{ terms, secretHex }` |
+| sellerPriv | <code>Buffer</code> \| <code>string</code> \| [<code>Key</code>](#Key) |  |
+
+<a name="readReveal"></a>
+
+## readReveal(body, options) ⇒ <code>Object</code>
+Buyer: read a reveal. The secret must hash to the terms' payment hash.
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| body | <code>Object</code> |  |
+| options | <code>Object</code> | `{ terms }` |
+
+<a name="createAbort"></a>
+
+## createAbort(params, priv) ⇒ <code>Object</code>
+Either side: end an exchange early.
+
+**Kind**: global function  
+**Returns**: <code>Object</code> - signed `DocumentExchangeAbort`  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| params | <code>Object</code> | `{ exchangeId, reason? }` |
+| priv | <code>Buffer</code> \| <code>string</code> \| [<code>Key</code>](#Key) |  |
+
+<a name="readAbort"></a>
+
+## readAbort(body, options) ⇒ <code>Object</code>
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| body | <code>Object</code> |  |
+| options | <code>Object</code> | `{ exchangeId, from }` — `from` is the counterparty's x-only key |
+
+<a name="verifyFraud"></a>
+
+## verifyFraud(evidence) ⇒ <code>Object</code>
+Check a fraud claim: the seller signed terms committing to a blob hash and
+a payment hash, the secret hashes to that payment hash, the ciphertext
+hashes to that blob hash, and yet it does not open. Anyone can run it.
+
+**Kind**: global function  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| evidence | <code>Object</code> | `{ terms (signed), secretHex, index, ciphertext }` |
+
 <a name="contractMessage"></a>
 
 ## contractMessage(contractId, type, object) ⇒ [<code>Message</code>](#Message)

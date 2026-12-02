@@ -28,6 +28,8 @@ const {
   PEER_BAN_TTL_MS,
   PEER_MAX_INBOUND_CONNECTIONS,
   PEER_MAX_INBOUND_PER_IP,
+  PEER_MAX_DOCUMENT_EXCHANGES,
+  PEER_MAX_DOCUMENT_EXCHANGES_PER_PEER,
   PEER_RELAY_CREDIT_COST,
   PEER_SCORE_RELAY_NEST_EXCEEDED_PENALTY,
   CHAT_MAX_RELAYS_PER_ORIGIN_PER_MINUTE,
@@ -423,6 +425,7 @@ function canonicalPeerAddress (host, port) {
 
 // Dependencies
 const net = require('net');
+const dns = require('dns');
 
 /**
  * Host part of a connection name (`host:port`, `[v6]:port`, or a bare
@@ -478,6 +481,39 @@ function isLoopbackHost (host) {
   const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
   if (mapped) h = mapped[1];
   return h === 'localhost' || h === '::1' || /^127\./.test(h);
+}
+
+/**
+ * Address class of a dial target: `public`, `private` (RFC 1918, CGNAT,
+ * unique-local), `loopback`, `linklocal` (169.254/16 — cloud metadata —
+ * and fe80::/10), `unroutable` (unspecified, multicast, reserved,
+ * broadcast), or `hostname` (needs a lookup first).
+ * @param {string} host
+ * @returns {string}
+ * @private
+ */
+function classifyPeerHost (host) {
+  let h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
+  if (mapped) h = mapped[1];
+  if (h === 'localhost' || h.endsWith('.localhost')) return 'loopback';
+  const kind = net.isIP(h);
+  if (kind === 4) {
+    const [a, b] = h.split('.').map(Number);
+    if (a === 127) return 'loopback';
+    if (a === 0 || a >= 224) return 'unroutable';
+    if (a === 169 && b === 254) return 'linklocal';
+    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127)) return 'private';
+    return 'public';
+  }
+  if (kind === 6) {
+    if (h === '::1') return 'loopback';
+    if (h === '::' || /^ff/.test(h)) return 'unroutable';
+    if (/^fe[89ab]/.test(h)) return 'linklocal';
+    if (/^f[cd]/.test(h)) return 'private';
+    return 'public';
+  }
+  return 'hostname';
 }
 const crypto = require('crypto');
 const { Level } = require('level');
@@ -636,6 +672,7 @@ const {
 } = DocumentBook;
 const DocumentBlobTransferBook = require('./documentBook').DocumentBlobTransferBook;
 const Document = require('./document');
+const DocumentExchange = require('./documentExchange');
 const { prepareLibrary, readLibraryBlob } = require('./directory');
 const {
   KEY_REVEAL_TYPE,
@@ -887,6 +924,11 @@ class Peer extends Service {
       // 'private' (default) does not reveal K for SHA256(K). 'static' is the
       // legacy HTLC preimage. 'perBuyer' fulfills a quote secret only.
       sealedBlobPaymentMode: 'private',
+      // Negotiated blob exchanges: open exchanges at once (all peers, and per peer).
+      documentExchanges: {
+        maxOpen: PEER_MAX_DOCUMENT_EXCHANGES,
+        maxPerPeer: PEER_MAX_DOCUMENT_EXCHANGES_PER_PEER
+      },
       // Attach P2TR HTLC fields on offerBtc inventory responses.
       attachInventoryHtlc: false,
       inventoryHtlcLocktimeHeight: null,
@@ -1094,6 +1136,12 @@ class Peer extends Service {
     this._sealedBlobQuotes = new Map();
     /** Buyer: quotes received, paymentHashHex → `{ quote, origin, frameHex, received }`. */
     this._receivedBlobQuotes = new Map();
+    /**
+     * Negotiated blob exchanges (`types/documentExchange`), exchangeId →
+     * `{ exchange, role, peer, created }`. Private to the two parties; never
+     * relayed or gossiped. Bounded by `documentExchanges.maxOpen` (and per peer).
+     */
+    this._documentExchanges = new Map();
     this._pendingDocumentRequestSeq = 0;
     /** Private reverse routes for rewritten DocumentRequests (never gossiped). */
     this._documentRelayRoutes = Object.create(null);
@@ -1848,6 +1896,13 @@ class Peer extends Service {
       return;
     }
     const key = canonicalPeerAddress(normalizedHost, normalizedPort);
+    // Only candidates learned from the network are filtered; a local caller
+    // (configuration, an operator command) may name any address.
+    const allowed = meta.learned ? this._peeringTargetAllowed(normalizedHost, meta.origin) : { ok: true };
+    if (!allowed.ok) {
+      this.emit('warning', `[FABRIC:PEER] Skipping peering candidate ${key}: ${allowed.reason}`);
+      return;
+    }
     if (this._isSelfDialSuppressed(key)) return;
     // Only suppress from a verified AMP/session pubkey — remote `obj.pubkey` is
     // attacker-controlled and must not poison dial targets for ~10 minutes.
@@ -1875,6 +1930,10 @@ class Peer extends Service {
       : '';
     // Omit empty pubkey — callers historically expect `{ host, port }` when unknown.
     const candidate = { host: normalizedHost, port: normalizedPort };
+    if (!this._candidateOrigins) this._candidateOrigins = new Map();
+    if (meta.learned) this._candidateOrigins.set(key, meta.origin ? String(meta.origin) : null);
+    else this._candidateOrigins.delete(key);
+    while (this._candidateOrigins.size > max) this._candidateOrigins.delete(this._candidateOrigins.keys().next().value);
     if (pubkey) candidate.pubkey = pubkey;
     if (verifiedPubkey) candidate.verifiedPubkey = verifiedPubkey;
     this.candidates.push(candidate);
@@ -3308,12 +3367,63 @@ class Peer extends Service {
   }
 
   /**
+   * May this Peer dial `host`, learned from a peering offer or announce sent
+   * by `originName`? Public addresses always; private and loopback ones only
+   * when the sender itself reached us from that kind of network (so a public
+   * peer cannot point the mesh at internal services); link-local (cloud
+   * metadata) and unroutable addresses never. `peering.allowPrivate: true`
+   * lifts the private, loopback, and link-local rules (LAN, regtest playnet).
+   * @param {string} host
+   * @param {string|null} originName connection the candidate came from
+   * @returns {{ ok: boolean, reason: (string|undefined) }}
+   * @private
+   */
+  _peeringTargetAllowed (host, originName) {
+    const kind = classifyPeerHost(host);
+    if (kind === 'public' || kind === 'hostname') return { ok: true };
+    if (kind === 'unroutable') return { ok: false, reason: 'unroutable address' };
+    if (this.settings.peering && this.settings.peering.allowPrivate === true) return { ok: true };
+    if (kind === 'linklocal') return { ok: false, reason: 'link-local address (peering.allowPrivate to allow)' };
+    const from = originName ? classifyPeerHost(connectionHost(originName)) : null;
+    if (kind === 'loopback' && from === 'loopback') return { ok: true };
+    if (kind === 'private' && (from === 'private' || from === 'loopback')) return { ok: true };
+    return { ok: false, reason: `${kind} address offered by a ${from || 'unknown'} peer (peering.allowPrivate to allow)` };
+  }
+
+  /**
+   * Dial a queued candidate. A hostname is resolved first and every address
+   * it resolves to must pass {@link Peer#_peeringTargetAllowed}, so DNS cannot
+   * turn a public-looking name into an internal target.
+   * @param {string} addr canonical `host:port`
+   * @param {string} host
+   * @param {{ origin: (string|null) }|null} learned set when the candidate came from the network
+   * @private
+   */
+  _dialPeeringCandidate (addr, host, learned) {
+    if (!learned || classifyPeerHost(host) !== 'hostname') return this._connect(addr);
+    dns.lookup(host, { all: true }, (err, addresses) => {
+      if (err || !Array.isArray(addresses) || !addresses.length) {
+        this.emit('warning', `[FABRIC:PEER] Skipping peering candidate ${addr}: ${err ? err.code || err.message : 'no address'}`);
+        return;
+      }
+      for (const a of addresses) {
+        const allowed = this._peeringTargetAllowed(a.address, learned.origin);
+        if (!allowed.ok) {
+          this.emit('warning', `[FABRIC:PEER] Skipping peering candidate ${addr} (resolves to ${a.address}): ${allowed.reason}`);
+          return;
+        }
+      }
+      this._connect(addr);
+    });
+  }
+
+  /**
    * Attempt to fill available connection slots with new peers.
    * @returns {Peer} Instance of the peer.
    */
   _fillPeerSlots () {
-    if (this.connections.length >= this.settings.constraints.peers.max) return;
     const openCount = this.settings.constraints.peers.max - Object.keys(this.connections).length;
+    if (openCount <= 0) return this;
     if (!this._candidateRetryAt) this._candidateRetryAt = new Map();
     const configuredRetry = Number(this.settings.peering && this.settings.peering.candidateRetryMs);
     const retryAfter = (Number.isFinite(configuredRetry) && configuredRetry > 0)
@@ -3360,7 +3470,8 @@ class Peer extends Service {
           continue;
         }
         this._candidateRetryAt.set(addr, now + retryAfter);
-        this._connect(addr);
+        const learned = this._candidateOrigins && this._candidateOrigins.has(addr);
+        this._dialPeeringCandidate(addr, host, learned ? { origin: this._candidateOrigins.get(addr) } : null);
       } catch (exception) {
         this.emit('error', `Unable to fill open peer slot ${i}: ${exception}`);
       }
@@ -3999,6 +4110,23 @@ class Peer extends Service {
         }
 
         break;
+      case 'DOCUMENT_EXCHANGE':
+      case 'DOCUMENT_EXCHANGE_BLOB': {
+        // Point to point only: never from a peeled onion or a relayed envelope.
+        if (peeledForward || (opts && (opts.peeledForward === true || opts.relayedAsIs === true))) {
+          this.emit('warning', `[FABRIC:PEER] Ignoring ${message.type} that was not sent directly`);
+          break;
+        }
+        const prDx = Message.tryParseMessageBody(message);
+        let bodyDx = prDx.ok ? prDx.value : null;
+        if (prDx.ok && prDx.encoding === 'fields') bodyDx = Message.decodeLegacyBody(message.type, prDx.value);
+        if (!bodyDx || typeof bodyDx !== 'object') {
+          this.emit('warning', `[FABRIC:PEER] ${message.type} parse failed`);
+          break;
+        }
+        this._handleDocumentExchangeFrame(message.type, bodyDx, origin, signerPubkeyHex);
+        break;
+      }
       // Sealed document delivery: field frames whose legacy shape is the
       // `{ type, object }` body the generic handlers already dispatch on.
       case 'DOCUMENT_KEY_REVEAL':
@@ -4672,7 +4800,9 @@ class Peer extends Service {
               || '';
             this._enqueuePeeringCandidate(obj.host, obj.port, {
               pubkey: advertised,
-              verifiedPubkey: signerPubkeyHex
+              verifiedPubkey: signerPubkeyHex,
+              origin: origin && origin.name,
+              learned: true
             });
           }
         }
@@ -4751,7 +4881,9 @@ class Peer extends Service {
         if (host != null && port != null) {
           this._enqueuePeeringCandidate(host, port, {
             pubkey: announceObj.pubkey || signerPubkeyHex,
-            verifiedPubkey: signerPubkeyHex
+            verifiedPubkey: signerPubkeyHex,
+            origin: origin && origin.name,
+            learned: true
           });
         }
         break;
@@ -5724,6 +5856,386 @@ class Peer extends Service {
     const rates = this._state.content.documentRates || {};
     const rate = Object.prototype.hasOwnProperty.call(rates, documentId) ? Number(rates[documentId]) : 0;
     return Number.isFinite(rate) && rate > 0 ? Math.floor(rate) : 0;
+  }
+
+  // ---------------------------------------------------------------------
+  // Negotiated blob exchanges (types/documentExchange)
+  // ---------------------------------------------------------------------
+
+  /**
+   * 32-byte private key that signs this Peer's exchange bodies: its Fabric
+   * key, so a body's signer is the author of the AMP frame that carries it.
+   * @private
+   */
+  _exchangeKey () {
+    const priv = this.key && this.key.private;
+    if (!priv) throw new Error('document exchanges need this Peer\'s private key');
+    return Buffer.isBuffer(priv) ? priv : Buffer.from(String(priv), 'hex');
+  }
+
+  /** @private */
+  _exchangeLimits () {
+    const c = this.settings.documentExchanges || {};
+    const maxOpen = Number(c.maxOpen);
+    const maxPerPeer = Number(c.maxPerPeer);
+    return {
+      maxOpen: Number.isInteger(maxOpen) && maxOpen > 0 ? maxOpen : PEER_MAX_DOCUMENT_EXCHANGES,
+      maxPerPeer: Number.isInteger(maxPerPeer) && maxPerPeer > 0 ? maxPerPeer : PEER_MAX_DOCUMENT_EXCHANGES_PER_PEER
+    };
+  }
+
+  /**
+   * Room for another exchange with `peerAddress`? Finished exchanges are
+   * dropped first, and expired ones are expired.
+   * @private
+   */
+  _exchangeRoom (peerAddress) {
+    const finished = ['complete', 'fraud', 'aborted', 'expired'];
+    for (const [id, row] of this._documentExchanges) {
+      row.exchange.tick();
+      if (finished.includes(row.exchange.status) && !row.keep) this._documentExchanges.delete(id);
+    }
+    const { maxOpen, maxPerPeer } = this._exchangeLimits();
+    if (this._documentExchanges.size >= maxOpen) return false;
+    let mine = 0;
+    for (const row of this._documentExchanges.values()) if (row.peer === peerAddress) mine++;
+    return mine < maxPerPeer;
+  }
+
+  /**
+   * Wire one exchange's outbound bodies and ciphertexts to its peer.
+   * @private
+   */
+  _bindExchange (exchange, peerAddress) {
+    exchange.on('send', (body) => this._writeExchangeFrame(peerAddress, 'DOCUMENT_EXCHANGE', body));
+    exchange.on('deliver', (d) => this._writeExchangeFrame(peerAddress, 'DOCUMENT_EXCHANGE_BLOB', {
+      exchangeId: d.exchangeId,
+      index: d.index,
+      ciphertext: Buffer.from(d.ciphertext).toString('base64')
+    }));
+    exchange.on('state', (ev) => {
+      const view = exchange.toJSON();
+      this.emit('documentExchangeState', Object.assign({}, view, ev));
+    });
+  }
+
+  /** @private */
+  _writeExchangeFrame (peerAddress, type, body) {
+    const conn = this.connections[peerAddress];
+    if (!conn || typeof conn._writeFabric !== 'function') {
+      this.emit('warning', `[FABRIC:PEER] ${type} not sent: no connection to ${peerAddress}`);
+      return false;
+    }
+    const msg = Message.fromLegacyBody(type, body).signWithKey(this.key);
+    return conn._writeFabric(msg.toBuffer());
+  }
+
+  /**
+   * Handle one directed exchange frame. The body's own signer must be the
+   * AMP author, and an exchange only talks to the peer it was opened with.
+   * @private
+   */
+  _handleDocumentExchangeFrame (wireType, body, origin, signerPubkeyHex) {
+    const peerAddress = origin && (origin.name != null ? origin.name : origin);
+    const author = Key.pubkeyXOnly(signerPubkeyHex);
+    if (!peerAddress || !author) return;
+    if (wireType === 'DOCUMENT_EXCHANGE_BLOB') {
+      const row = this._documentExchanges.get(String(body.exchangeId || '').toLowerCase());
+      if (!row || row.role !== 'buyer' || row.peer !== peerAddress) return;
+      let ciphertext;
+      try { ciphertext = Buffer.from(String(body.ciphertext || ''), 'base64'); } catch (_) { return; }
+      const out = row.exchange.receiveBlob({ index: body.index, ciphertext });
+      if (!out.ok) {
+        this.emit('documentExchangeRejected', { exchangeId: row.exchange.exchangeId, error: out.error, origin: peerAddress });
+        return;
+      }
+      if (out.delivered && row.exchange.status === 'delivered') this._emitExchangeDelivered(row);
+      if (out.blobs) this._emitExchangeComplete(row);
+      if (out.fraud) this.emit('documentExchangeFraud', { exchangeId: row.exchange.exchangeId, proof: out.fraud, origin: peerAddress });
+      return;
+    }
+    const T = DocumentExchange.TYPES;
+    const exchangeId = String(body.exchangeId || '').toLowerCase();
+    if (body.type === T.OPEN) {
+      if (body.buyer !== author) return this.emit('warning', '[FABRIC:PEER] DocumentExchangeOpen not signed by its sender');
+      if (this._documentExchanges.has(exchangeId)) return;
+      return this._answerDocumentExchange(body, peerAddress);
+    }
+    const row = this._documentExchanges.get(exchangeId);
+    if (!row || row.peer !== peerAddress) return;
+    const ex = row.exchange;
+    if (body.type === T.ABORT) {
+      if (ex.receiveAbort(body).ok) this.emit('documentExchangeAborted', { exchangeId, by: 'counterparty', reason: body.reason || '' });
+      return;
+    }
+    if (row.role === 'buyer') {
+      if (body.type === T.TERMS) {
+        const out = ex.receiveTerms(body, { seller: author });
+        if (!out.ok) {
+          this.emit('documentExchangeRejected', { exchangeId, error: out.error, origin: peerAddress });
+          ex.abort(`terms refused: ${out.error}`);
+          return;
+        }
+        this.emit('documentExchangeTerms', { exchangeId, terms: ex.terms, origin: peerAddress });
+        return;
+      }
+      if (body.type === T.REVEAL) {
+        const out = ex.receiveSecret({ reveal: body });
+        return this._afterExchangeSecret(row, out);
+      }
+      return;
+    }
+    if (row.role === 'seller' && body.type === T.FUNDED) {
+      const out = ex.receiveFunded(body);
+      if (!out.ok) {
+        this.emit('documentExchangeRejected', { exchangeId, error: out.error, origin: peerAddress });
+        return;
+      }
+      // The host checks the payment (L1 HTLC, channel HTLC, credit transfer)
+      // before revealing; see revealDocumentExchange / documentExchangePreimage.
+      this.emit('documentExchangeFunded', { exchangeId, rail: ex.terms.rail, funded: out.funded, terms: ex.terms, origin: peerAddress, complete: ex.status === 'complete' });
+    }
+  }
+
+  /**
+   * Seller: answer an open with terms and per-exchange ciphertexts.
+   * @private
+   */
+  _answerDocumentExchange (body, peerAddress) {
+    const abortRaw = (reason) => {
+      try {
+        const abort = DocumentExchange.createAbort({ exchangeId: body.exchangeId, reason }, this._exchangeKey());
+        this._writeExchangeFrame(peerAddress, 'DOCUMENT_EXCHANGE', abort);
+      } catch (_) {}
+      this.emit('documentExchangeRefused', { exchangeId: body.exchangeId, reason, origin: peerAddress });
+    };
+    if (!this._exchangeRoom(peerAddress)) return abortRaw('too many open exchanges');
+    const read = DocumentExchange.readOpen(body);
+    if (!read.ok) return abortRaw(read.error);
+    const open = read.open;
+    const doc = this._getSealedBlobDocument(open.documentId);
+    if (!doc) return abortRaw('document not held');
+    const rate = this._sealedBlobPriceSats(open.documentId);
+    let priceSats = rate * open.blobs.length;
+    if (open.rail === 'free' && priceSats > 0) return abortRaw('this document is not free');
+    if (open.rail !== 'free' && priceSats === 0) return abortRaw('this document is free: use the free rail');
+    if (open.rail === 'credit') {
+      const credit = this._sealedBlobCreditTerms(open.documentId);
+      const hook = this.settings.sealedBlobCredit;
+      if (!credit || typeof hook !== 'function') return abortRaw('no credit on this document');
+      priceSats = credit.rateSats * open.blobs.length;
+      const row = this.peers && this.peers[peerAddress];
+      const request = { buyer: peerAddress, buyerPubkey: (row && row.publicKey) || null, documentId: open.documentId, blobIndexes: open.blobs.slice(), priceSats, ref: open.exchangeId, limitSats: credit.limitSats };
+      let ok = false;
+      try {
+        const out = hook(request);
+        ok = out === true || !!(out && out.ok === true);
+      } catch (_) {}
+      this.emit('documentBlobCredit', Object.assign({ ok }, request));
+      if (!ok) return abortRaw('credit refused');
+    }
+    if (open.rail === 'htlc' && priceSats < HTLC_MINIMUM_SATS) return abortRaw(`price below the ${HTLC_MINIMUM_SATS}-sat HTLC minimum`);
+    if (priceSats > open.maxSats) return abortRaw('price is above maxSats');
+    const exchange = new DocumentExchange({ role: 'seller', key: this._exchangeKey() });
+    const row = { exchange, role: 'seller', peer: peerAddress, created: Date.now() };
+    this._documentExchanges.set(open.exchangeId, row);
+    this._bindExchange(exchange, peerAddress);
+    const plaintextFor = (index) => {
+      const leaf = doc.blob(index);
+      const ct = doc.bytesFor(index);
+      const key = doc.keyFor(index);
+      if (!leaf || !ct || !key) return null;
+      try { return Document.openCiphertext(ct, key, leaf.iv); } catch (_) { return null; }
+    };
+    const out = exchange.quote(body, { plaintextFor, priceSats, refundLocktime: this.settings.inventoryHtlcLocktimeHeight || undefined });
+    if (!out.ok) {
+      this._documentExchanges.delete(open.exchangeId);
+      return abortRaw(out.error);
+    }
+    if (open.rail === 'credit') exchange.reveal();
+    this.emit('documentExchangeQuoted', { exchangeId: open.exchangeId, documentId: open.documentId, blobs: open.blobs.slice(), rail: open.rail, priceSats, origin: peerAddress });
+  }
+
+  /**
+   * Buyer: open an exchange with a seller for some blobs of a document.
+   * @param {string} peerAddress connected seller
+   * @param {Object} opts
+   * @param {string} opts.documentId
+   * @param {number[]} opts.blobs strictly increasing indices (at most `DocumentExchange.MAX_EXCHANGE_BLOBS`)
+   * @param {number} opts.maxSats most to pay for them
+   * @param {string} [opts.rail='htlc'] `htlc`, `channel`, `credit`, or `free`
+   * @param {number} [opts.ttlMs] how long the open stands (default one hour)
+   * @returns {{ ok: boolean, exchangeId: (string|undefined), error: (string|undefined) }}
+   */
+  openDocumentExchange (peerAddress, opts = {}) {
+    if (!peerAddress || !this.connections[peerAddress]) return { ok: false, error: 'not connected to that peer' };
+    if (!this._exchangeRoom(peerAddress)) return { ok: false, error: 'too many open exchanges' };
+    let exchange;
+    try {
+      exchange = new DocumentExchange({ role: 'buyer', key: this._exchangeKey() });
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+    const row = { exchange, role: 'buyer', peer: peerAddress, created: Date.now() };
+    try {
+      const ttl = Number(opts.ttlMs);
+      const params = {
+        documentId: opts.documentId,
+        blobs: opts.blobs,
+        maxSats: opts.maxSats,
+        rail: opts.rail || 'htlc'
+      };
+      if (ttl > 0) params.expiresAt = Date.now() + Math.min(ttl, DocumentExchange.MAX_EXCHANGE_TTL_MS);
+      // Bind before start so the open goes out on `send`.
+      const id = { value: null };
+      exchange.once('send', (b) => { id.value = b.exchangeId; this._documentExchanges.set(b.exchangeId, row); });
+      this._bindExchange(exchange, peerAddress);
+      exchange.start(params);
+      return { ok: true, exchangeId: id.value };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+
+  /**
+   * Buyer: every committed ciphertext is held; pay to `paymentHashHex`.
+   * @private
+   */
+  _emitExchangeDelivered (row) {
+    const ex = row.exchange;
+    this.emit('documentExchangeDelivered', {
+      exchangeId: ex.exchangeId,
+      documentId: ex.terms.documentId,
+      rail: ex.terms.rail,
+      priceSats: ex.terms.priceSats,
+      paymentHashHex: ex.terms.paymentHashHex,
+      sellerPubkey: ex.terms.seller,
+      refundLocktime: ex.terms.refundLocktime != null ? ex.terms.refundLocktime : null,
+      origin: row.peer
+    });
+  }
+
+  /** @private */
+  _emitExchangeComplete (row) {
+    const ex = row.exchange;
+    const opened = ex.export();
+    const blobs = (ex._state.plaintexts || []).map((b) => ({ index: b.index, plaintext: b.plaintext }));
+    this.emit('documentExchangeComplete', {
+      exchangeId: ex.exchangeId,
+      documentId: ex.terms.documentId,
+      rail: ex.terms.rail,
+      priceSats: ex.terms.priceSats,
+      blobs,
+      paid: opened.paid,
+      origin: row.peer
+    });
+  }
+
+  /** @private */
+  _afterExchangeSecret (row, out) {
+    if (!out) return out;
+    if (out.fraud) {
+      this.emit('documentExchangeFraud', { exchangeId: row.exchange.exchangeId, proof: out.fraud, origin: row.peer });
+    } else if (out.ok && out.blobs) {
+      this._emitExchangeComplete(row);
+    }
+    return out;
+  }
+
+  /**
+   * Buyer: report payment (HTLC funded to the terms' payment hash, or a
+   * channel HTLC). Only once every ciphertext is held.
+   * @param {string} exchangeId
+   * @param {Object} [details] `{ txid?, vout?, channelId?, htlcId? }`
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  fundDocumentExchange (exchangeId, details = {}) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    try {
+      row.exchange.markFunded(details);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+
+  /**
+   * Buyer on the credit rail: the blobs opened; report the transfer.
+   * @param {string} exchangeId
+   * @param {Object} details `{ creditRef, channelId? }`
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  payDocumentExchange (exchangeId, details = {}) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    try {
+      row.exchange.markPaid(Object.assign({ creditRef: exchangeId }, details));
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+
+  /**
+   * Buyer: open with a secret learned from the seller's HTLC claim witness
+   * or a channel fulfil. Looked up by exchange id or payment hash.
+   * @param {string} idOrPaymentHash
+   * @param {string} secretHex
+   * @returns {Object} `{ ok, blobs?, fraud?, error? }`
+   */
+  openDocumentExchangeWithSecret (idOrPaymentHash, secretHex) {
+    const key = String(idOrPaymentHash || '').toLowerCase();
+    let row = this._documentExchanges.get(key);
+    if (!row) {
+      for (const r of this._documentExchanges.values()) {
+        if (r.role === 'buyer' && r.exchange.paymentHashHex === key) { row = r; break; }
+      }
+    }
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    return this._afterExchangeSecret(row, row.exchange.receiveSecret({ secretHex }));
+  }
+
+  /**
+   * Seller: the payment checked out; send the secret.
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  revealDocumentExchange (exchangeId) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'seller') return { ok: false, error: 'unknown exchange' };
+    try {
+      row.exchange.reveal();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+
+  /**
+   * Seller: the HTLC preimage for an exchange, by payment hash — for a
+   * channel host's `preimageFor`, or to claim the L1 HTLC. Only for a funded
+   * exchange, and only when the HTLC pays at least the agreed price.
+   * @param {string} paymentHashHex
+   * @param {Object} [opts] `{ amountSats }` what the HTLC pays
+   * @returns {string|null}
+   */
+  documentExchangePreimage (paymentHashHex, opts = {}) {
+    const ph = String(paymentHashHex || '').toLowerCase();
+    for (const row of this._documentExchanges.values()) {
+      if (row.role !== 'seller' || row.exchange.paymentHashHex !== ph) continue;
+      if (opts.amountSats != null && Number(opts.amountSats) < row.exchange.priceSats) return null;
+      return row.exchange.preimage();
+    }
+    return null;
+  }
+
+  /**
+   * Public view of this Peer's exchanges (no secrets, no bytes).
+   * @returns {Object[]}
+   */
+  listDocumentExchanges () {
+    return [...this._documentExchanges.values()].map((row) => Object.assign({ peer: row.peer }, row.exchange.toJSON()));
   }
 
   /**

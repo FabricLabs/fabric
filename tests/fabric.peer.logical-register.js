@@ -167,7 +167,7 @@ describe('@fabric/core Peer logical first-writer-wins registration', function ()
 
   it('P2P_PEER_ANNOUNCE duplicate does not grow candidates', function () {
     const peer = offlinePeer();
-    const obj = { host: '10.9.8.7', port: 7777, pubkey: 'ab'.repeat(32) };
+    const obj = { host: '198.51.100.87', port: 7777, pubkey: 'ab'.repeat(32) };
     peer._handleGenericMessage({ type: 'P2P_PEER_ANNOUNCE', object: obj }, { name: 'o1' });
     peer._handleGenericMessage({ type: 'P2P_PEER_ANNOUNCE', object: obj }, { name: 'o2' });
     assert.strictEqual(peer.candidates.length, 1);
