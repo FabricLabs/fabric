@@ -84,7 +84,7 @@ Sellers MUST NOT advertise `SHA256(P_i)`, a plaintext digest, or any value deriv
 
 #### Why `SHA256(K)` and not a tagged hash
 
-The commitment is frozen as plain `SHA256(S)`. The claim leaf checks the preimage with a single `OP_SHA256` (see [HTLC template](#p2tr-htlc-template)), and a Lightning payment hash is likewise `SHA256(preimage)`, so the same `payment_hash` locks an on-chain HTLC or an LN payment with no extra opcode. `S` is 32 random bytes, so a tag would add no separation, and would cost a second hash in every claim script and break the shared Lightning payment hash.
+The commitment is frozen as plain `SHA256(S)`. The claim leaf checks a 32-byte preimage with a single `OP_SHA256` (see [HTLC template](#p2tr-htlc-template)), and a Lightning payment hash is likewise `SHA256(preimage)`, so the same `payment_hash` locks an on-chain HTLC or an LN payment with no extra opcode. `S` is 32 random bytes, so a tag would add no separation, and would cost a second hash in every claim script and break the shared Lightning payment hash.
 
 ### Unsealed commitments
 
@@ -131,7 +131,7 @@ Binding `payment_hash_i` and `iv_i` into each leaf means a seller cannot swap th
 One output, script-path only, BIP-341:
 
 - **Internal key:** the NUMS point `50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0` (no key-path spend).
-- **Claim leaf (seller):** `OP_SHA256 <payment_hash> OP_EQUALVERIFY <claim_x> OP_CHECKSIG`
+- **Claim leaf (seller):** `OP_SIZE 32 OP_EQUALVERIFY OP_SHA256 <payment_hash> OP_EQUALVERIFY <claim_x> OP_CHECKSIG` (the size check stops a preimage of another length from claiming)
   Witness: `<sig> <K> <claim_script> <control_block>`.
 - **Refund leaf (buyer):** `<lock> OP_CHECKLOCKTIMEVERIFY OP_DROP <refund_x> OP_CHECKSIG`
   Witness: `<sig> <refund_script> <control_block>`; the spending transaction's `nLockTime ≥ lock` and a non-final `nSequence` (Fabric uses `0xfffffffe`).
@@ -172,7 +172,7 @@ A `document_request` may carry a budget `maxSats`. A relay forwarding it re-sign
 - Chunking, document tree, inclusion proofs: `Document` statics in `types/document.js`; buyer reassembly: `types/documentBlobTransferBook.js`.
 - Commitment selection: `functions/documentPaymentHash.js`; envelope: `functions/publishedDocumentEnvelope.js`.
 - HTLC: `types/htlc.js`. Offer book and private relay: `types/documentBook.js`, `types/peer.js`.
-- Interactive CLI: `/import`, `/publish`, `/inventory`, `/offers`, `/buy`, `/confirm`, `/claimwatch`, `/refund`, `/request`, `/pending`, `/approve`, `/relayfees` (`functions/cliDocumentExchange.js`).
+- Interactive CLI: `/import`, `/publish`, `/inventory`, `/offers`, `/buy`, `/confirm`, `/refund`, `/request`, `/pending`, `/approve`, `/relayfees` (`functions/cliDocumentExchange.js`).
 - Status tracker: [`docs/L1_DOCUMENT_EXCHANGE.md`](L1_DOCUMENT_EXCHANGE.md).
 
 ## Next steps (for Bitcoin ML / BIP process)
@@ -222,12 +222,13 @@ payment_hash 6668ca759f1d744969c3e154305c86c7f23140c32a38ca4611e8b35a854ff451
 **HTLC (regtest),** claim key `1·G`, refund key `2·G`, `payment_hash = SHA256(K)` for `"hello fabric"`, `lock = 500`:
 
 ```
-claim_script  a82091bf81807fca93a4b24343d777bd4526d3dab6b0555e174220f8c610d87c47ee
-              882079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac
+claim_script  82012088a82091bf81807fca93a4b24343d777bd4526d3dab6b0555e174220f8c610
+              d87c47ee882079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8
+              1798ac
 refund_script 02f401b17520c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5ac
-merkle_root   75fce64d1333421523ff27c221cc1abda74ce7bb19d6c28bd3018df1692c49df
-output        51208b1a79941ae8c7f5aed88072a5eb08ad824bd33802a0f1021bfcc8f397c595e2
-address       bcrt1p3vd8n9q6arrlttkcspe2t6cg4kpyh5ecq2s0zqsmlny08979jh3qdp3n02
+merkle_root   3d1281e82fbd17ad94c1cd060bba51b891d89e7f882cc4ba574dc6a553da8561
+output        5120af627f8b97bdf7cf592ee57adb4c4f0d9dd1a3a8d737e14ff1ee5884f53c3e2c
+address       bcrt1p4a38lzuhhhmu7kfwu4adknz0pkwargag6um7znl3aevgfafu8ckquv5uaa
 ```
 
 ## Copyright

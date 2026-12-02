@@ -183,6 +183,60 @@ describe('@fabric/core/types/peer inbound admission', function () {
       assert.ok(!dialed.some((a) => a.startsWith('10.0.0.40')), JSON.stringify(dialed));
     });
 
+    it('a learned hostname is checked again on every later dial, including from the registry after a restart', async function () {
+      const dns = require('dns');
+      const net = require('net');
+      const originalLookup = dns.lookup;
+      const originalCreate = net.createConnection;
+      const opened = [];
+      let answer = '93.184.216.34';
+      const settle = () => new Promise((resolve) => setImmediate(resolve));
+      try {
+        dns.lookup = (host, opts, cb) => cb(null, [{ address: answer, family: 4 }]);
+        net.createConnection = (port, host) => {
+          opened.push(`${host}:${port}`);
+          const socket = new EventEmitter();
+          socket.setTimeout = () => {};
+          socket.unref = () => {};
+          socket.setNoDelay = () => {};
+          socket.setKeepAlive = () => {};
+          socket.write = () => true;
+          socket.end = () => {};
+          socket.destroy = () => { setImmediate(() => socket.emit('close')); };
+          setImmediate(() => socket.destroy());
+          return socket;
+        };
+        const peer = offlinePeer();
+        peer._scheduleReconnect = () => {};
+        peer._dialPeeringCandidate('rebind.example:7777', 'rebind.example', { origin: '203.0.113.5:7777' });
+        await settle();
+        await settle();
+        assert.deepStrictEqual(opened, ['93.184.216.34:7777'], 'first dial uses the checked address');
+        const entry = Object.values(peer._state.peers).find((e) => e.address === 'rebind.example:7777');
+        assert.ok(entry && entry.learned, 'the registry remembers the target was learned');
+
+        // The name now points inside. A reconnect, or a new process loading
+        // the same registry, must not dial it.
+        answer = '169.254.169.254';
+        peer._outboundDialTargets.clear();
+        delete peer.connections['rebind.example:7777'];
+        peer._connect('rebind.example:7777');
+        const restarted = offlinePeer();
+        restarted._state.peers = JSON.parse(JSON.stringify(peer._state.peers));
+        restarted._connect('rebind.example:7777');
+        await settle();
+        assert.deepStrictEqual(opened, ['93.184.216.34:7777'], JSON.stringify(opened));
+
+        // An operator may still choose the target; that clears the mark.
+        answer = '93.184.216.34';
+        restarted._connect('rebind.example:7777', { trusted: true });
+        assert.strictEqual(restarted._learnedTargetOrigin('rebind.example:7777'), null);
+      } finally {
+        dns.lookup = originalLookup;
+        net.createConnection = originalCreate;
+      }
+    });
+
     it('a local caller may queue any address; only network-learned candidates are filtered', function () {
       const peer = offlinePeer();
       peer._enqueuePeeringCandidate('127.0.0.1', 7777);

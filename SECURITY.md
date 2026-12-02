@@ -54,7 +54,6 @@ Exact wire duplicates are already dropped via the FIFO-capped wire-hash cache (`
 - `P2P_PEER_ANNOUNCE` / `P2P_STATE_ANNOUNCE` (Actor id of announce / state)
 - `BitcoinBlock` / `BITCOIN_BLOCK` (tip / hash)
 - `P2P_PEER_ALIAS` (signer + nickname)
-- `DocumentContentKeyReveal` (`documentId` + `SHA256(keyHex)` — only well-formed preimages; claim runs **after** successful open so junk public-hash frames cannot burn the slot)
 
 Cache size: `PEER_MAX_LOGICAL_REGISTER_CACHE` (default 10000), overridable via `settings.logicalRegister.maxCache`. **Not** in this list: chat (intentional repeats), session handshake, inventory request/response (ephemeral), `P2P_FILE_SEND` (blob ingest has its own rules), `CONTRACT_MESSAGE` (mutations — unauthorized ops are hard-punished separately). Gossip / peering offers keep their dedicated payload caches.
 
@@ -142,11 +141,10 @@ dropped by frame-hash dedup. Chat/alias remain raw UTF-8. Coverage: `tests/fabri
 ## Inventory HTLC binding
 Buyers must rebuild the buyer-bound P2TR (`Htlc.validateOffer`) and must not fund a seller-advertised `paymentAddress` that does not match. When an AMP signer is known (`inventoryResponse.signerPubkeyHex` / offer `ampSignerPubkey` / HTLC `sellerPublicKeyHex`), it must match the resolved seller x-only key before funding.
 
-Paid CLI `/confirm` fails closed without Hub confirmation or successful local L1 amount verify. `authorizeDocumentKeyReveal` requires a `settlementId` or `txid`. Private DocumentRequest rewrite is directed (never mesh-broadcast). Sealed multi-blob purchase plans stay on a single seller.
+Paid CLI `/confirm` fails closed without Hub confirmation or successful local L1 amount verify. Sealed documents are sold only through negotiated document exchanges; a sealed `P2P_FILE_SEND`, `DocumentContentKeyReveal`, `DocumentBlobQuote` or `DocumentBlobBatch` is dropped on receipt. Private DocumentRequest rewrite is directed (never mesh-broadcast). Sealed multi-blob purchase plans stay on a single seller.
 
 ## Memory caps (document path)
 - `DocumentBlobTransferBook`: max incomplete transfers (`MAX_PENDING_BLOB_TRANSFERS`, default 64) + TTL eviction
-- Pending sealed ciphertext: `PEER_MAX_PENDING_SEALED_DELIVERIES` (default 32)
 - Private DocumentRequest reverse routes: `PEER_MAX_DOCUMENT_RELAY_ROUTES` (default 256)
 
 ## Operator-facing docs

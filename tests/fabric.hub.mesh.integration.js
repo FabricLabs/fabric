@@ -188,7 +188,7 @@ describe('@fabric/core Hub mesh integration', function () {
     await bob.stop();
   });
 
-  it('announceDocumentsOnPeerConnect replays document gossip to late joiners after session open', async function () {
+  it('announceDocumentsOnPeerConnect replays free documents to late joiners after session open; priced ones are never announced by hash', async function () {
     const port = await getFreePort();
     const hub = new Peer(Object.assign(hubBaseSettings(port), {
       announceDocumentsOnPeerConnect: true
@@ -206,7 +206,8 @@ describe('@fabric/core Hub mesh integration', function () {
     await alice.start();
     await waitForHubConnections(hub, 1);
 
-    hub._publishDocument(docId, body, askSats);
+    hub._publishDocument(docId, body, 0);
+    hub._publishDocument(`${docId}/priced`, `${body} (priced)`, askSats);
     await new Promise((r) => setTimeout(r, 350));
 
     const bob = new Peer(memberBaseSettings(hub, { key: {} }));
@@ -221,10 +222,8 @@ describe('@fabric/core Hub mesh integration', function () {
     const bobCanonical = bobPublishes.filter((e) => e.source === 'canonical');
     const bobPricing = bobPublishes.filter((e) => e.source === 'pricing');
     assert.strictEqual(bobCanonical.length, 1);
-    assert.strictEqual(bobPricing.length, 1);
+    assert.strictEqual(bobPricing.length, 0, 'a priced document is listed for exchange only');
     assert.strictEqual(bobCanonical[0].documentId, docId);
-    assert.strictEqual(bobPricing[0].documentId, docId);
-    assert.strictEqual(bobPricing[0].rateSats, askSats);
 
     await hub.stop();
     await alice.stop();

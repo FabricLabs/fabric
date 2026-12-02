@@ -907,15 +907,15 @@ Channel.buildHtlcOutput = function buildHtlcOutput (opts = {}) {
     if (holder === 'receiver') {
       claimCsv = toSelfDelay;
       timeoutCsv = toSelfDelay + CHANNEL_DEFAULTS.htlcClaimWindowBlocks;
-      leaves.push(buildHashlockLeaf({ id: 'claim', commitmentHex: paymentHashHex, pubkeyHex: receiver, after: { type: 'csv', blocks: claimCsv } }));
+      leaves.push(buildHashlockLeaf({ id: 'claim', commitmentHex: paymentHashHex, pubkeyHex: receiver, preimageBytes: 32, after: { type: 'csv', blocks: claimCsv } }));
     } else {
       timeoutCsv = toSelfDelay;
-      leaves.push(buildHashlockLeaf({ id: 'claim', commitmentHex: paymentHashHex, pubkeyHex: receiver }));
+      leaves.push(buildHashlockLeaf({ id: 'claim', commitmentHex: paymentHashHex, pubkeyHex: receiver, preimageBytes: 32 }));
     }
     leaves.push(timeoutLeaf(timeoutCsv));
     leaves.push(buildSpendLeaf({ id: 'revocation', keys: [revocation], threshold: 1 }));
   } else {
-    leaves.push(buildHashlockLeaf({ id: 'claim', commitmentHex: paymentHashHex, pubkeyHex: receiver }));
+    leaves.push(buildHashlockLeaf({ id: 'claim', commitmentHex: paymentHashHex, pubkeyHex: receiver, preimageBytes: 32 }));
     leaves.push(buildSpendLeaf({ id: 'timeout', keys: [sender], threshold: 1, after: expireAfter }));
   }
   const tree = composeTaprootTree({ network, leaves });

@@ -853,7 +853,7 @@ describe('BIP: content-addressed file exchange (test vectors)', function () {
       it(`${v.network} output from fixed keys`, function () {
         const xClaim = v.claimPubkeyHex.slice(2);
         const xRefund = v.refundPubkeyHex.slice(2);
-        assert.strictEqual(v.claimScriptHex, `a820${v.paymentHashHex}8820${xClaim}ac`);
+        assert.strictEqual(v.claimScriptHex, `82012088a820${v.paymentHashHex}8820${xClaim}ac`, 'OP_SIZE 32 OP_EQUALVERIFY first');
         assert.ok(v.refundScriptHex.endsWith(`b17520${xRefund}ac`));
 
         const htlc = new Htlc({

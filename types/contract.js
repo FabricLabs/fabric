@@ -1720,7 +1720,8 @@ class Contract extends Service {
     const buffer = Buffer.from(json, 'utf8');
 
     const signer = new Key(identity);
-    const signature = signer.sign(buffer);
+    // Its own tag: a contract signature is never a generic `Fabric/Sign` one.
+    const signature = signer.sign(buffer, Key.TAGS.CONTRACT);
 
     return { signature };
   }

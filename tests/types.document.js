@@ -5,16 +5,11 @@ const crypto = require('crypto');
 
 const Document = require('../types/document');
 const Peer = require('../types/peer');
-const {
-  paymentHashHexFromKey,
-  isWellFormedKeyReveal,
-  BLOB_QUOTE_TYPE,
-  SCHEME
-} = require('../types/document');
+const { paymentHashHexFromKey } = require('../types/document');
 const Message = require('../types/message');
 const { HTLC_MINIMUM_SATS } = require('../constants');
 const DocumentBlobTransferBook = require('../types/documentBook').DocumentBlobTransferBook;
-const { HEADER_SIZE, MAX_MESSAGE_SIZE } = require('../constants');
+const { MAX_MESSAGE_SIZE } = require('../constants');
 const Key = require('../types/key');
 const { DOCUMENT_LIST_TYPE, compactDocumentRow, buildDocumentList, chunkDocumentList, documentListFits, foldDocumentList, contractMessageEnvelopeReserve, ampObjectBudget } = require('../types/document');
 const { createCollection, collectionTipId, ingest } = require('../types/block').messages;
@@ -24,18 +19,28 @@ const RATE = HTLC_MINIMUM_SATS;
 
 const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
 
-/** Frames a seller writes for `documentId` (ciphertext only, no key). */
 /**
- * Sealed `P2P_FILE_SEND` frames as an old or hostile sender would write them.
- * Sellers sell sealed documents only through negotiated exchanges now, but a
- * buyer still has to bound and verify any such frames that arrive.
+ * A sealed `P2P_FILE_SEND` as an old or hostile sender would write it.
+ * Sealed documents travel only inside negotiated exchanges now.
  */
-function sealedSends (seller, documentId, opts = {}) {
-  const written = [];
-  seller.connections.buyer = { _writeFabric: (buf) => written.push(buf) };
-  seller._sendSealedBlobsToPeer(seller._getSealedBlobDocument(documentId), documentId, 'buyer', Object.assign({ revealKey: false, settlementId: 's' }, opts));
-  const sends = written.map((buf) => Message.fromBuffer(buf)).filter((m) => m.type === 'P2P_FILE_SEND');
-  return { sends, bodies: sends.map((m) => Message.tryParseLegacyBody(m).value) };
+function hostileSealedFrame (doc, documentId, signer) {
+  const b = doc.blob(0);
+  const body = {
+    name: documentId,
+    body: doc.bytesFor(0).toString('base64'),
+    blobIndex: 0,
+    blobTotal: doc.blobTotal,
+    blobHashHex: b.blobHashHex,
+    merkleRootHex: doc.merkleRootHex,
+    sealed: true,
+    perBlob: true,
+    paymentHashHex: b.paymentHashHex,
+    iv: b.iv,
+    scheme: b.scheme,
+    proof: doc.proofFor(0) || []
+  };
+  const msg = Message.fromLegacyBody('P2P_FILE_SEND', body).signWithKey(signer);
+  return { body, msg };
 }
 
 describe('types/document (sealed blob tree)', function () {
@@ -76,32 +81,6 @@ describe('types/document (sealed blob tree)', function () {
     assert.ok(!json.includes(doc.merkleRootHex), 'no root in the listing');
   });
 
-  it('a receiver rehydrates from the record, verifies bytes, and opens each blob with its own reveal', function () {
-    const plain = crypto.randomBytes(5000);
-    const seller = Document.seal(plain, { chunkBytes: 2048 });
-    const buyer = Document.fromRecord(seller.record());
-    assert.strictEqual(buyer.merkleRootHex, seller.merkleRootHex);
-    assert.strictEqual(buyer.complete, false);
-    for (const f of seller.fileSendObjects()) {
-      assert.strictEqual(f.perBlob, true);
-      assert.ok(buyer.acceptBytes(f.blobIndex, Buffer.from(f.body, 'base64')));
-    }
-    assert.strictEqual(buyer.acceptBytes(0, Buffer.from('nope')), false);
-    for (const b of seller.blobs) {
-      const reveal = seller.keyRevealFor(b.index, { settlementId: 's1' });
-      assert.strictEqual(reveal.type, 'DocumentContentKeyReveal');
-      assert.ok(isWellFormedKeyReveal(reveal.object));
-      assert.strictEqual(reveal.object.blobIndex, b.index);
-      assert.strictEqual(reveal.object.blobHashHex, b.blobHashHex);
-      const wrong = buyer.openBlob(b.index, '11'.repeat(32));
-      assert.strictEqual(wrong.ok, false);
-      const ok = buyer.openBlob(reveal.object.blobIndex, reveal.object.keyHex);
-      assert.strictEqual(ok.ok, true, ok.error);
-    }
-    assert.ok(buyer.complete);
-    assert.ok(buyer.content().equals(plain));
-  });
-
   it('manifest blob convention: encode/decode canonical DocumentManifest', function () {
     const bytes = Document.encodeManifest({ title: 'Page', url: 'https://example.com', merkleRootHex: 'cc'.repeat(32) });
     const again = Document.encodeManifest({ url: 'https://example.com', merkleRootHex: 'cc'.repeat(32), title: 'Page' });
@@ -124,17 +103,6 @@ describe('types/document (sealed blob tree)', function () {
     assert.ok(doc.content().equals(plain));
   });
 
-  it('Peer: request for one blob reveals only after authorizeDocumentKeyReveal for that blob', function () {
-    const seller = new Peer({ listen: false });
-    const doc = Document.seal(crypto.randomBytes(3000), { chunkBytes: 2048 });
-    const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-    const parsed = { document: documentId, blobIndex: 1, contentHashHex: doc.paymentHashFor(1) };
-    assert.strictEqual(seller._mayRevealSealedBlobKey(documentId, parsed), false, 'hash echo alone never unlocks');
-    seller.authorizeDocumentKeyReveal({ documentId, contentHashHex: doc.paymentHashFor(1), settlementId: 'x' });
-    assert.strictEqual(seller._mayRevealSealedBlobKey(documentId, parsed), true);
-    assert.strictEqual(seller._mayRevealSealedBlobKey(documentId, Object.assign({}, parsed, { blobIndex: 0 })), false);
-  });
-
   describe('seller secrets and payment hashes', function () {
     it('keys and ciphertext live outside _state; the state row is the public record', function () {
       const seller = new Peer({ listen: false });
@@ -149,11 +117,14 @@ describe('types/document (sealed blob tree)', function () {
       assert.ok(!('plaintextSha256' in seller._state.content.documentSealedBlobs[documentId].record));
       // Served from the cached private copy (no decrypt per request).
       assert.strictEqual(seller._getSealedBlobDocument(documentId), seller._getSealedBlobDocument(documentId));
-      assert.strictEqual(sealedSends(seller, documentId, { blobIndex: 1 }).sends.length, 1);
+      const written = [];
+      seller.connections.buyer = { _writeFabric: (buf) => written.push(buf) };
+      assert.strictEqual(seller._sendP2pFileSendToPeer(documentId, 'buyer', { blobIndex: 1 }), false, 'sold by exchange only');
+      assert.strictEqual(written.length, 0);
     });
 
     it('rows written by older versions move keys and ciphertext out of _state on first use', function () {
-      const seller = new Peer({ listen: false, sealedBlobPaymentMode: 'static' });
+      const seller = new Peer({ listen: false });
       const doc = Document.seal(crypto.randomBytes(3000), { chunkBytes: 2048 });
       seller._state.content.documentSealedBlobs = {
         old: {
@@ -166,183 +137,6 @@ describe('types/document (sealed blob tree)', function () {
       assert.ok(held);
       assert.strictEqual(held.keyFor(0), doc.keyFor(0));
       assert.deepStrictEqual(Object.keys(seller._state.content.documentSealedBlobs.old), ['record']);
-      assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(doc.paymentHashFor(1)).keyHex, doc.keyFor(1));
-    });
-
-    it('private is the default: the static hash is not a preimage', function () {
-      const seller = new Peer({ listen: false });
-      const doc = Document.seal(crypto.randomBytes(3000), { chunkBytes: 2048 });
-      seller.publishSealedDocument(doc, { rateSats: RATE });
-      assert.strictEqual(seller.settings.sealedBlobPaymentMode, 'private');
-      assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(doc.paymentHashFor(0), { amountSats: RATE }), null);
-    });
-
-    it('static payment hashes: an under-paying HTLC gets no preimage', function () {
-      const seller = new Peer({ listen: false, sealedBlobPaymentMode: 'static' });
-      const doc = Document.seal(crypto.randomBytes(3000), { chunkBytes: 2048 });
-      seller.publishSealedDocument(doc, { rateSats: RATE });
-      const ph = doc.paymentHashFor(0);
-      assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(ph, { amountSats: RATE - 1 }), null);
-      assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(ph, { amountSats: 'lots' }), null);
-      const hit = seller.sealedBlobPreimageForPaymentHash(ph, { amountSats: RATE });
-      assert.strictEqual(hit.keyHex, doc.keyFor(0));
-      assert.strictEqual(hit.preimageHex, doc.keyFor(0));
-      assert.strictEqual(hit.perBuyer, false);
-      assert.strictEqual(hit.priceSats, RATE);
-      assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(ph).keyHex, doc.keyFor(0), 'no htlc: no amount check (compat)');
-    });
-
-    it('a quote that does not unwrap to the committed key is reported as fraud with the signed frame', function () {
-      const seller = new Peer({ listen: false });
-      const doc = Document.seal(crypto.randomBytes(3000), { chunkBytes: 2048 });
-      const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-      const { sends, bodies } = sealedSends(seller, documentId);
-      const { quote } = seller.quoteSealedBlob({ documentId, blobIndex: 0 });
-      const lie = Object.assign({}, quote, { wrappedKeyHex: crypto.randomBytes(32).toString('hex') });
-      const msg = Message.fromLegacyBody('DOCUMENT_BLOB_QUOTE', { type: BLOB_QUOTE_TYPE, object: lie });
-      msg.signWithKey(seller.key);
-
-      const buyer = new Peer({ listen: false });
-      for (let i = 0; i < sends.length; i++) buyer._ingestP2pFileSend({ object: bodies[i] }, { name: 'seller' }, sends[i]);
-      assert.ok(buyer._ingestSealedBlobQuote(lie, { name: 'seller' }, msg).ok);
-      const fraud = [];
-      buyer.on('documentBlobQuoteFraud', (ev) => fraud.push(ev));
-      const s = seller.sealedBlobPreimageForPaymentHash(quote.paymentHashHex, { amountSats: RATE }).preimageHex;
-      const out = buyer.openSealedBlobWithKey({ keyHex: s });
-      assert.strictEqual(out.ok, false);
-      assert.strictEqual(out.fraud, true);
-      assert.strictEqual(fraud.length, 1);
-      assert.strictEqual(fraud[0].preimageHex, s);
-      assert.strictEqual(fraud[0].quoteFrameHex, msg.toBuffer().toString('hex'));
-      assert.strictEqual(fraud[0].origin, 'seller');
-    });
-
-    it('the seller quote map is bounded and quotes expire', function () {
-      const seller = new Peer({ listen: false, maxSealedBlobQuotes: 3 });
-      const doc = Document.seal(crypto.randomBytes(3000), { chunkBytes: 2048 });
-      const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-      const quotes = [];
-      for (let i = 0; i < 5; i++) quotes.push(seller.quoteSealedBlob({ documentId, blobIndex: 0 }).quote);
-      assert.strictEqual(seller._sealedBlobQuotes.size, 3);
-      assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(quotes[0].paymentHashHex), null, 'oldest quote evicted');
-      seller._sealedBlobQuotes.get(quotes[4].paymentHashHex).expiresAt = Date.now() - 1;
-      assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(quotes[4].paymentHashHex), null);
-      assert.strictEqual(seller.quoteSealedBlob({ documentId, blobIndex: 9 }).ok, false);
-    });
-
-    it('a batch quote never goes below the listed rate × blobs', function () {
-      const seller = new Peer({ listen: false });
-      const doc = Document.seal(crypto.randomBytes(5000), { chunkBytes: 2048 });
-      const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-      assert.strictEqual(doc.blobTotal, 3);
-      const listed = RATE * 3;
-      const quoted = (amountSats) => {
-        const out = seller.quoteSealedBatch({ documentId, start: 0, end: 2, amountSats });
-        assert.ok(out.ok, out.error);
-        assert.strictEqual(seller._sealedBlobQuotes.get(out.batch.paymentHashHex).priceSats, out.batch.amountSats);
-        return out.batch.amountSats;
-      };
-      assert.strictEqual(quoted(undefined), listed);
-      for (const low of [1, 0, -1, listed - 1, NaN, Infinity, 'free']) assert.strictEqual(quoted(low), listed, String(low));
-      assert.strictEqual(quoted(listed + 50), listed + 50);
-      assert.strictEqual(quoted(listed + 50.9), listed + 50);
-    });
-
-    it('a batch quote stays within the buyer maxSats, and refuses an unsafe listed price', function () {
-      const seller = new Peer({ listen: false });
-      const doc = Document.seal(crypto.randomBytes(5000), { chunkBytes: 2048 });
-      const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-      const listed = RATE * 3;
-      const over = seller.quoteSealedBatch({ documentId, start: 0, end: 2, maxSats: listed - 1 });
-      assert.strictEqual(over.ok, false);
-      assert.strictEqual(over.error, 'price above maxSats');
-      assert.strictEqual(seller._sealedBlobQuotes.size, 0, 'no quote is kept');
-      const within = seller.quoteSealedBatch({ documentId, start: 0, end: 2, amountSats: listed + 10, maxSats: listed + 10 });
-      assert.ok(within.ok, within.error);
-      assert.strictEqual(within.batch.amountSats, listed + 10);
-      seller._sealedBlobPriceSats = () => Number.MAX_SAFE_INTEGER;
-      const unsafe = seller.quoteSealedBatch({ documentId, start: 0, end: 2 });
-      assert.strictEqual(unsafe.ok, false);
-      assert.strictEqual(unsafe.error, 'bad listed price');
-      assert.strictEqual(seller._sealedBlobQuotes.size, 1, 'only the quote within maxSats is kept');
-    });
-
-    it('batch quotes expire, stay under maxSealedBlobQuotes, and refuse an oversized range', function () {
-      const seller = new Peer({ listen: false, maxSealedBlobQuotes: 3, maxSealedBlobBatchBlobs: 2 });
-      const doc = Document.seal(crypto.randomBytes(5000), { chunkBytes: 2048 });
-      const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-      const first = seller.quoteSealedBatch({ documentId, start: 0, end: 1 });
-      assert.ok(first.ok, first.error);
-      assert.ok(first.batch.expiresAt > Date.now(), 'a batch quote has an expiry');
-      for (let i = 0; i < 10; i++) assert.ok(seller.quoteSealedBatch({ documentId, start: 0, end: 1 }).ok);
-      assert.strictEqual(seller._sealedBlobQuotes.size, 3);
-      assert.strictEqual(seller._sealedBlobQuotes.has(first.batch.paymentHashHex), false, 'the oldest quote is dropped');
-      const wide = seller.quoteSealedBatch({ documentId, start: 0, end: 2 });
-      assert.strictEqual(wide.ok, false);
-      assert.match(wide.error, /over 2 blobs/);
-    });
-
-    it('an expired batch quote gives no preimage and is pruned by the next quote', function () {
-      const seller = new Peer({ listen: false, maxSealedBlobQuotes: 3 });
-      const doc = Document.seal(crypto.randomBytes(5000), { chunkBytes: 2048 });
-      const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-      const old = seller.quoteSealedBatch({ documentId, start: 0, end: 1 }).batch;
-      const live = seller.quoteSealedBatch({ documentId, start: 0, end: 1 }).batch;
-      seller._sealedBlobQuotes.get(old.paymentHashHex).expiresAt = Date.now() - 1;
-      assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(old.paymentHashHex, { amountSats: RATE * 2 }), null);
-      assert.strictEqual(seller._sealedBlobQuotes.has(old.paymentHashHex), false, 'read drops it');
-      const stale = seller.quoteSealedBatch({ documentId, start: 0, end: 1 }).batch;
-      seller._sealedBlobQuotes.get(stale.paymentHashHex).expiresAt = Date.now() - 1;
-      assert.ok(seller.quoteSealedBatch({ documentId, start: 0, end: 1 }).ok);
-      assert.strictEqual(seller._sealedBlobQuotes.has(stale.paymentHashHex), false, 'quoting prunes expired quotes');
-      assert.strictEqual(seller._sealedBlobQuotes.has(live.paymentHashHex), true, 'live quotes stay');
-    });
-
-    it('a funded quote survives expiry and eviction until it settles or its retention passes', function () {
-      const seller = new Peer({ listen: false, maxSealedBlobQuotes: 3 });
-      const doc = Document.seal(crypto.randomBytes(3000), { chunkBytes: 2048 });
-      const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-      const funded = seller.quoteSealedBlob({ documentId, blobIndex: 0 }).quote;
-      const batch = seller.quoteSealedBatch({ documentId, start: 0, end: 1 }).batch;
-      // An underpaying HTLC pins nothing; a fully paying one pins the quote.
-      assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(funded.paymentHashHex, { amountSats: RATE - 1 }), null);
-      assert.strictEqual(seller._sealedBlobQuotes.get(funded.paymentHashHex).fundedAt, undefined);
-      const secret = seller.sealedBlobPreimageForPaymentHash(funded.paymentHashHex, { amountSats: RATE }).preimageHex;
-      assert.ok(seller.sealedBlobPreimageForPaymentHash(batch.paymentHashHex, { amountSats: batch.amountSats }));
-      for (let i = 0; i < 5; i++) assert.ok(seller.quoteSealedBlob({ documentId, blobIndex: 1 }).ok);
-      assert.strictEqual(seller._sealedBlobQuotes.size, 3);
-      seller._sealedBlobQuotes.get(funded.paymentHashHex).expiresAt = Date.now() - 1;
-      const later = seller.sealedBlobPreimageForPaymentHash(funded.paymentHashHex, { amountSats: RATE });
-      assert.ok(later, 'evicted or expired, the funded quote is still there');
-      assert.strictEqual(later.preimageHex, secret);
-      assert.ok(seller.sealedBlobPreimageForPaymentHash(batch.paymentHashHex, { amountSats: batch.amountSats }));
-      // Unpublishing keeps a quote a buyer already paid.
-      seller._forgetSealedBlobDocument(documentId);
-      assert.strictEqual(seller._sealedBlobQuotes.size, 2);
-
-      assert.strictEqual(seller.settleSealedBlobQuote(funded.paymentHashHex), true);
-      assert.strictEqual(seller.settleSealedBlobQuote(funded.paymentHashHex), false);
-      assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(funded.paymentHashHex, { amountSats: RATE }), null);
-      seller.settings.sealedBlobFundedRetentionMs = 1000;
-      seller._sealedBlobQuotes.get(batch.paymentHashHex).fundedAt = Date.now() - 2000;
-      assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(batch.paymentHashHex, { amountSats: batch.amountSats }), null, 'retention passed');
-    });
-
-    it('a table full of funded quotes refuses new quotes instead of evicting them', function () {
-      const seller = new Peer({ listen: false, maxSealedBlobQuotes: 2 });
-      const doc = Document.seal(crypto.randomBytes(5000), { chunkBytes: 2048 });
-      const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-      const paid = [0, 1].map((i) => seller.quoteSealedBlob({ documentId, blobIndex: i }).quote);
-      for (const q of paid) assert.ok(seller.sealedBlobPreimageForPaymentHash(q.paymentHashHex, { amountSats: RATE }));
-      const blob = seller.quoteSealedBlob({ documentId, blobIndex: 2 });
-      assert.strictEqual(blob.ok, false);
-      assert.match(blob.error, /funded quotes/);
-      const range = seller.quoteSealedBatch({ documentId, start: 0, end: 1 });
-      assert.strictEqual(range.ok, false);
-      assert.match(range.error, /funded quotes/);
-      for (const q of paid) assert.ok(seller.sealedBlobPreimageForPaymentHash(q.paymentHashHex, { amountSats: RATE }), 'paid quotes kept');
-      seller.settleSealedBlobQuote(paid[0].paymentHashHex);
-      assert.ok(seller.quoteSealedBlob({ documentId, blobIndex: 2 }).ok, 'a settled quote frees its slot');
     });
 
   });
@@ -380,124 +174,20 @@ describe('types/document (sealed blob tree)', function () {
     });
   });
 
-  describe('pending sealed rows: pins and per-origin quotas', function () {
-    const framesFor = (seller, bytes) => {
-      const doc = Document.seal(crypto.randomBytes(bytes), { chunkBytes: 2048 });
-      const { documentId } = seller.publishSealedDocument(doc, { rateSats: RATE });
-      return Object.assign({ doc, documentId }, sealedSends(seller, documentId));
-    };
-
-    it('an origin over its row quota loses its own oldest unsolicited rows only', function () {
+  describe('sealed file frames (retired path)', function () {
+    it('a buyer refuses a sealed P2P_FILE_SEND and stores nothing', function () {
       const seller = new Peer({ listen: false });
-      const docs = Array.from({ length: 4 }, () => framesFor(seller, 1000));
-      const honest = framesFor(seller, 1000);
-      const buyer = new Peer({ listen: false, maxPendingSealedRowsPerOrigin: 2 });
-      buyer._ingestP2pFileSend({ object: honest.bodies[0] }, { name: 'honest' }, honest.sends[0]);
-      for (const d of docs) buyer._ingestP2pFileSend({ object: d.bodies[0] }, { name: 'mallory' }, d.sends[0]);
-      const rows = Object.values(buyer.pendingSealedBlobs);
-      assert.strictEqual(rows.filter((r) => r.originName === 'mallory').length, 2);
-      assert.deepStrictEqual(rows.filter((r) => r.originName === 'mallory').map((r) => r.documentId).sort(), [docs[2].documentId, docs[3].documentId].sort());
-      assert.ok(buyer.pendingSealedBlobs[`${honest.documentId}|${honest.doc.merkleRootHex}`]);
-    });
-
-    it('a per-origin byte quota stops one peer from filling the budget', function () {
-      const seller = new Peer({ listen: false });
-      const docs = Array.from({ length: 6 }, () => framesFor(seller, 2000));
-      const honest = framesFor(seller, 2000);
-      const buyer = new Peer({ listen: false, maxPendingSealedBytes: 64 * 1024, maxPendingSealedBytesPerOrigin: 12 * 1024, maxPendingSealedRowsPerOrigin: 100 });
-      for (const d of docs) buyer._ingestP2pFileSend({ object: d.bodies[0] }, { name: 'mallory' }, d.sends[0]);
-      assert.ok(buyer._pendingSealedOriginBytes.get('mallory') <= 12 * 1024);
-      const r = buyer._ingestP2pFileSend({ object: honest.bodies[0] }, { name: 'honest' }, honest.sends[0]);
-      assert.strictEqual(r.status, 'awaiting_key');
-      const total = Object.values(buyer.pendingSealedBlobs).reduce((n, row) => n + row.bytes, 0);
-      assert.strictEqual(buyer._pendingSealedBytes, total, 'running byte counter matches the rows');
-    });
-
-    it('pinned rows outlive the TTL while their expectation lives and are evicted last', function () {
-      const seller = new Peer({ listen: false });
-      const paid = framesFor(seller, 2000);
-      const spam = Array.from({ length: 4 }, () => framesFor(seller, 2000));
-      const buyer = new Peer({ listen: false, pendingSealedTtlMs: 1000, maxPendingSealedDeliveries: 3, maxPendingSealedRowsPerOrigin: 100 });
-      buyer.blobTransfers.expectTransfer({ documentId: paid.documentId, merkleRootHex: paid.doc.merkleRootHex, total: paid.doc.blobTotal });
-      buyer._ingestP2pFileSend({ object: paid.bodies[0] }, { name: 'seller' }, paid.sends[0]);
-      const key = `${paid.documentId}|${paid.doc.merkleRootHex}`;
-      assert.strictEqual(buyer.pendingSealedBlobs[key].pinned, true);
-      buyer.pendingSealedBlobs[key].created -= 5000;
-      for (const d of spam) buyer._ingestP2pFileSend({ object: d.bodies[0] }, { name: 'mallory' }, d.sends[0]);
-      assert.ok(buyer.pendingSealedBlobs[key], 'pinned row kept past the TTL and under row pressure');
-      assert.strictEqual(Object.keys(buyer.pendingSealedBlobs).length, 3);
-      buyer.blobTransfers.releaseTransfer({ documentId: paid.documentId, merkleRootHex: paid.doc.merkleRootHex });
-      buyer._capPendingSealedBlobs();
-      assert.strictEqual(buyer.pendingSealedBlobs[key], undefined, 'expires once the session ends');
-      const total = Object.values(buyer.pendingSealedBlobs).reduce((n, row) => n + row.bytes, 0);
-      assert.strictEqual(buyer._pendingSealedBytes, total);
-    });
-  });
-
-  describe('random blob keys (no convergence)', function () {
-    it('two seals of the same bytes share no root, blob hash, payment hash, or IV', function () {
-      const plain = crypto.randomBytes(5000);
-      const a = Document.seal(plain, { chunkBytes: 2048, documentId: 'mine' });
-      const b = Document.seal(plain, { chunkBytes: 2048 });
-      assert.notStrictEqual(a.merkleRootHex, b.merkleRootHex);
-      for (const x of a.blobs) {
-        const y = b.blob(x.index);
-        assert.notStrictEqual(x.blobHashHex, y.blobHashHex);
-        assert.notStrictEqual(x.paymentHashHex, y.paymentHashHex);
-        assert.notStrictEqual(x.iv, y.iv);
-      }
-      assert.ok(a.blobs.every((x) => x.scheme === SCHEME));
-      assert.strictEqual(a.documentId, 'mine');
-      assert.ok(!('convergence' in a.record()));
-      assert.ok(!('convergence' in a.inventoryItem()));
-    });
-
-    it('a public payment hash does not let anyone test a guess of the plaintext', function () {
-      const pin = String(crypto.randomInt(10000)).padStart(4, '0');
-      const doc = Document.seal(Buffer.from(`Vault access code: ${pin}`));
-      const leaf = doc.blob(0);
-      // The old convergent key was a hash of the plaintext; now nothing public derives from it.
-      for (let i = 0; i < 10000; i++) {
-        const guess = Buffer.from(`Vault access code: ${String(i).padStart(4, '0')}`);
-        const derived = crypto.createHash('sha256').update(guess).digest('hex');
-        assert.notStrictEqual(derived, leaf.paymentHashHex);
-        assert.notStrictEqual(derived, leaf.blobHashHex);
-      }
-    });
-
-    it('refuses the removed convergent options', function () {
-      assert.throws(() => Document.seal(Buffer.from('x'), { convergent: true }), /convergent sealing was removed/);
-      assert.throws(() => Document.seal(Buffer.from('x'), { convergenceSecret: 'goon' }), /convergent sealing was removed/);
-      assert.strictEqual(Document.convergentKey, undefined);
-      assert.strictEqual(Document.CONVERGENT_SCHEME, undefined);
-      assert.deepStrictEqual(Document.SEALED_SCHEMES, [SCHEME]);
-    });
-
-    it('a buyer opens every blob with its key, and only with its key', function () {
-      const plain = crypto.randomBytes(3000);
-      const a = Document.seal(plain, { chunkBytes: 2048 });
-      const buyer = Document.fromRecord(a.record());
-      const other = Document.seal(plain, { chunkBytes: 2048 });
-      assert.strictEqual(buyer.openBlob(0, other.keyFor(0), a.bytesFor(0)).ok, false);
-      for (const x of a.blobs) {
-        assert.strictEqual(buyer.openBlob(x.index, a.keyFor(x.index), a.bytesFor(x.index)).ok, true);
-      }
-      assert.ok(buyer.content().equals(plain));
-    });
-
-    it('repeated content seals to distinct chunks under a count-bound root', function () {
-      const doc = Document.seal(Buffer.alloc(2032 * 4, 3), { chunkBytes: 2048 });
-      assert.strictEqual(new Set(doc.blobs.map((b) => b.blobHashHex)).size, 4);
-      const buyer = Document.fromRecord(doc.record());
-      for (const b of doc.blobs) assert.ok(buyer.acceptBytes(b.index, doc.bytesFor(b.index)));
-    });
-
-    it('advertises a credit price only on sealed trees', function () {
-      const doc = Document.seal(crypto.randomBytes(100));
-      const item = doc.inventoryItem({ rateSats: RATE, creditRateSats: 12 });
-      assert.strictEqual(item.creditRateSats, 12);
-      assert.deepStrictEqual(item.paymentModes, ['htlc', 'credit']);
-      assert.ok(!('creditRateSats' in Document.fromPlain(Buffer.from('x')).inventoryItem({ creditRateSats: 12 })));
+      const doc = Document.seal(crypto.randomBytes(3000), { chunkBytes: 2048 });
+      const { body, msg } = hostileSealedFrame(doc, 'doc-sealed', seller.key);
+      const buyer = new Peer({ listen: false });
+      const out = buyer._ingestP2pFileSend({ object: body }, { name: 'mallory' });
+      assert.strictEqual(out.status, 'reject');
+      assert.match(out.error, /retired/);
+      const rejected = [];
+      buyer.on('documentBlobRejected', (ev) => rejected.push(ev));
+      buyer._handleFabricMessage(msg.toBuffer(), { name: 'mallory' }, null);
+      assert.strictEqual(rejected.length, 1);
+      assert.ok(!buyer._state.content.documents || !buyer._state.content.documents['doc-sealed']);
     });
   });
 
@@ -844,73 +534,12 @@ describe('Document blob tree', function () {
       assert.strictEqual(Document.verifyOfferLeaves({ merkleRootHex: Document.rootHex(blobs), blobTotal: 3, blobs: [blobs[0], blobs[0]].map((b) => Object.assign({ index: 0 }, b)) }).error, 'duplicate blob index');
     });
 
-    it('DocumentBlobTransferBook.verifySealedFrame checks a free ciphertext frame before payment', function () {
-      const Document = require('../types/document');
-      const doc = Document.seal(crypto.randomBytes(50000), { documentId: 'frames' });
-      const frames = doc.fileSendObjects();
-      assert.strictEqual(frames.length, doc.blobTotal);
-      const expected = { merkleRootHex: doc.merkleRootHex, blobTotal: doc.blobTotal };
-      for (const f of frames) {
-        const out = DocumentBlobTransferBook.verifySealedFrame(f, expected);
-        assert.strictEqual(out.ok, true, out.error);
-        assert.strictEqual(out.blobIndex, f.blobIndex);
-        assert.strictEqual(out.paymentHashHex, doc.paymentHashFor(f.blobIndex));
-      }
-      const forged = Object.assign({}, frames[0], { paymentHashHex: sha('attacker') });
-      assert.strictEqual(DocumentBlobTransferBook.verifySealedFrame(forged, expected).error, 'inclusion proof does not open to merkleRootHex');
-      const noProof = Object.assign({}, frames[0], { proof: undefined });
-      assert.strictEqual(DocumentBlobTransferBook.verifySealedFrame(noProof, expected).error, 'missing inclusion proof');
-      // A frame without its proof cannot plant an uncommitted payment hash.
-      const downgraded = Object.assign({}, frames[0], { proof: undefined, paymentHashHex: sha('attacker') });
-      const pinned = Object.assign({ blobHashHex: frames[0].blobHashHex }, expected);
-      assert.strictEqual(DocumentBlobTransferBook.verifySealedFrame(downgraded, pinned).error, 'missing inclusion proof');
-      assert.strictEqual(DocumentBlobTransferBook.verifySealedFrame(frames[0], Object.assign({}, expected, { blobTotal: doc.blobTotal + 1 })).error, 'blobTotal mismatch');
-      assert.strictEqual(DocumentBlobTransferBook.verifySealedFrame(frames[1], Object.assign({}, expected, { blobIndex: 0 })).error, 'blobIndex mismatch');
-      const tampered = Object.assign({}, frames[0], { body: Buffer.from('nope').toString('base64') });
-      assert.strictEqual(DocumentBlobTransferBook.verifySealedFrame(tampered, expected).ok, false);
-    });
-
-    it('DocumentBlobTransferBook.verifySealedFrame opens a whole-document frame whose IV is not in the tree', function () {
-      const bodies = [crypto.randomBytes(100), crypto.randomBytes(100)];
-      const paymentHashHex = sha('whole document');
-      const blobs = bodies.map((b) => ({ blobHashHex: crypto.createHash('sha256').update(b).digest('hex'), paymentHashHex }));
-      const merkleRootHex = Document.rootHex(blobs);
-      const frame = {
-        documentId: 'whole',
-        sealed: true,
-        blobIndex: 1,
-        blobTotal: 2,
-        blobHashHex: blobs[1].blobHashHex,
-        merkleRootHex,
-        paymentHashHex,
-        iv: crypto.randomBytes(12).toString('hex'),
-        proof: Document.inclusionProof(blobs, 1),
-        body: bodies[1].toString('base64')
-      };
-      const out = DocumentBlobTransferBook.verifySealedFrame(frame, { merkleRootHex, blobTotal: 2 });
-      assert.strictEqual(out.ok, true, out.error);
-      assert.strictEqual(out.iv, frame.iv);
-      // A per-blob frame commits its IV: the same proof no longer opens.
-      assert.strictEqual(DocumentBlobTransferBook.verifySealedFrame(Object.assign({}, frame, { perBlob: true }), { merkleRootHex, blobTotal: 2 }).error, 'inclusion proof does not open to merkleRootHex');
-    });
-
     it('reassemble accepts a whole-content hash as the root only without leaf metadata', function () {
       const parts = [crypto.randomBytes(64), crypto.randomBytes(64)];
       const full = crypto.createHash('sha256').update(Buffer.concat(parts)).digest('hex');
       assert.strictEqual(Document.reassemble(parts, 2, full).ok, true);
       const leaves = [{ paymentHashHex: sha('a') }, { paymentHashHex: sha('a') }];
       assert.strictEqual(Document.reassemble(parts, 2, full, { leaves }).error, 'merkle/root mismatch');
-    });
-
-    it('a worst-case sealed frame fits one AMP message', function () {
-      const Document = require('../types/document');
-      const doc = Document.seal(crypto.randomBytes(Document.SEALED_CHUNK_BYTES * 4100 + 1), { documentId: 'x'.repeat(200) });
-      assert.ok(doc.blobTotal > 4096, 'needs a 13-node proof');
-      const frame = doc.fileSendObjects({ indexes: [0] })[0];
-      assert.strictEqual(frame.proof.length, 13);
-      const Message = require('../types/message');
-      const bytes = Message.fromLegacyBody('P2P_FILE_SEND', frame).toBuffer().length;
-      assert.ok(bytes <= HEADER_SIZE + MAX_MESSAGE_SIZE, `${bytes} > ${HEADER_SIZE + MAX_MESSAGE_SIZE}`);
     });
   });
 });

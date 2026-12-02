@@ -246,7 +246,7 @@ own routes (goon.vc) use it too.
 - **A spoofed `Host`**: origins are pinned, never derived from the request.
 - **A phishing page** gets an assertion for its own origin only; the browser,
   not the page, names the origin.
-- **Cross-site tracking through keys**: the identity xpub is never sent, and
+- **Linking accounts to one seed**: the identity xpub is never sent, and
   wallet or cosigner keys go only where the user agreed. Shared xpubs carry no
   depth, parent fingerprint, child number, or key origin, so two accounts
   can't be linked to one seed through them.
@@ -256,6 +256,12 @@ own routes (goon.vc) use it too.
   of its own rules.
 - **Server-held signing power**: a login is a session scoped to one site. A
   delegate signs with its own keys only, under grants its user made.
+
+### What this does not protect against
+- **Cross-site linking by identity**: every site the user signs in to with
+  the same account receives the same identity `pubkey` and `identityId`. Any
+  two sites, or a site and a Hub, can tell it is the same user. To keep sites
+  apart, sign in to each with a different account (the account switcher).
 
 ## Peer sessions (v3)
 Signing in to a site (v2, above) ties a login to a web origin the relying

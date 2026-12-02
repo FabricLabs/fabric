@@ -223,12 +223,11 @@ Since 2026-11-05 every frame `Peer` originates uses a field layout:
 | `DOCUMENT_BLOB_QUOTE` | 1001 | `documentId`, `merkleRootHex`, `blobIndex`, `blobHashHex`, `keyHashHex`, `paymentHashHex`, `wrappedKeyHex`, `amountSats`, `expiresAt`, `routeId` |
 | `DOCUMENT_BLOB_BATCH` | 1002 | `documentId`, `merkleRootHex`, `start`, `end`, `paymentHashHex`, `amountSats`, `expiresAt`, `blobs` (JSON key wraps), `routeId` |
 
-The three `DOCUMENT_*` opcodes are new: key reveals, blob quotes and blob
-batches used to ride `GenericMessage` JSON. Their friendly names are the old
-inner types (`DocumentContentKeyReveal`, `DocumentBlobQuote`,
-`DocumentBlobBatch`), and their legacy shape is the same `{ type, object }`
-body, so the handlers did not change. A `GenericMessage` / `P2P_BASE_MESSAGE`
-carrying one of those inner types is now dropped with a warning. A file-send
+The three `DOCUMENT_*` opcodes above are **retired**: key reveals, blob quotes
+and blob batches belonged to the static-hash sale, which document exchanges
+replaced. The opcodes stay reserved and a Peer drops them on receipt, as it
+does a `GenericMessage` / `P2P_BASE_MESSAGE` carrying one of the old inner
+types (`DocumentContentKeyReveal`, `DocumentBlobQuote`, `DocumentBlobBatch`). A file-send
 frame is about a third smaller than its JSON form, so blob prices
 (`HTLC_MINIMUM_SATS` per blob) buy more bytes; per-blob pricing is unchanged.
 

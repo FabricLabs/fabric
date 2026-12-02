@@ -233,8 +233,6 @@ describe('local Fabric network document exchange on its own regtest', function (
     assert.strictEqual(postcardPub.ok, true, postcardPub.error);
     assert.strictEqual(archivePub.ok, true, archivePub.error);
     assert.strictEqual(seller.settings.sealedBlobPaymentMode, 'private');
-    assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(postcardDoc.paymentHashFor(0)), null);
-    assert.strictEqual(seller.sealedBlobPreimageForPaymentHash(archiveDoc.paymentHashFor(0)), null);
 
     await waitFor(() => published.some((row) => row[0] === 'relay' && row[1] === 'notes/readme' && row[2] === 'canonical'), 10000, 'relay missed the note');
     await waitFor(() => published.some((row) => row[0] === 'buyer' && row[1] === 'notes/readme' && row[2] === 'canonical'), 10000, 'buyer missed the note');

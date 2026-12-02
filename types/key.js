@@ -410,7 +410,13 @@ const SIGNING_TAGS = Object.freeze({
   // Signed capability tokens (`Token#toSignedString`, Hub admin tokens).
   TOKEN: 'Fabric/Token',
   // Negotiated blob exchanges (`types/documentExchange`): open, terms, funded, reveal, abort.
-  DOCUMENT_EXCHANGE: 'Fabric/DocumentExchange'
+  DOCUMENT_EXCHANGE: 'Fabric/DocumentExchange',
+  // Purpose-specific signers that used to share `Fabric/Sign`, so none of
+  // them can be used as a signing oracle for another (or for `Key#sign`).
+  IDENTITY: 'Fabric/Identity',
+  CONTRACT: 'Fabric/Contract',
+  SERVICE: 'Fabric/Service',
+  CAPABILITY: 'Fabric/Capability'
 });
 const { payments } = require('bitcoinjs-lib');
 

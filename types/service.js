@@ -1758,7 +1758,7 @@ class FabricShell extends Service {
   }
 
   async _signWithOwnID (input) {
-    return this.key.sign(input);
+    return this.key.sign(input, Key.TAGS.SERVICE);
   }
 
   async start () {

@@ -18,9 +18,9 @@
  * in a separately sealed **manifest blob** (`Document.encodeManifest`) bought
  * like any other chunk. See `docs/L1_DOCUMENT_EXCHANGE.md`.
  *
- * Per-blob key reveal reuses the existing `DocumentContentKeyReveal` body
- * (`Document.buildKeyRevealMessage`) once per blob
- * — the same message, more of them. No new opcodes.
+ * A sealed document is sold only through a negotiated document exchange
+ * (`types/documentExchange.js`): each buyer gets keys wrapped for their own
+ * session, never a static payment hash or a broadcast key reveal.
  *
  * **Document tree** (`Document.rootHex`): domain-separated SHA-256.
  * `leaf_i = H(0x00 || blobHash_i || paymentHash_i || iv_i)` (32 + 32 + 12
@@ -1172,14 +1172,15 @@ class Document extends State {
   }
 
   /**
-   * `P2P_FILE_SEND` bodies, one per blob (ciphertext when sealed). The
-   * `perBlob` flag tells receivers each blob opens with its own key reveal.
+   * `P2P_FILE_SEND` bodies, one per blob. Plaintext documents only: a sealed
+   * document is delivered inside a document exchange, never as file frames.
    * @param {Object} [opts]
    * @param {string} [opts.documentId]
    * @param {number[]} [opts.indexes] Subset of blob indexes.
    * @returns {Object[]}
    */
   fileSendObjects (opts = {}) {
+    if (this._meta.sealed) throw new Error('sealed documents are delivered by document exchange, not file frames');
     const id = opts.documentId || this._meta.documentId;
     const want = Array.isArray(opts.indexes) ? new Set(opts.indexes.map(Number)) : null;
     const out = [];
@@ -1196,43 +1197,10 @@ class Document extends State {
         merkleRootHex: this._meta.merkleRootHex,
         chunkBytes: this._meta.chunkBytes
       };
-      if (this._meta.sealed) {
-        obj.sealed = true;
-        obj.perBlob = true;
-        obj.paymentHashHex = b.paymentHashHex;
-        obj.iv = b.iv;
-        obj.scheme = b.scheme;
-      }
       obj.proof = this.proofFor(b.index) || [];
       out.push(obj);
     }
     return out;
-  }
-
-  /**
-   * Existing `DocumentContentKeyReveal` body for one blob (`K_i`).
-   * @param {number} index
-   * @param {Object} [opts]
-   * @param {string} [opts.documentId]
-   * @param {string} [opts.settlementId]
-   * @returns {Object} GenericMessage-shaped `{ type, object }`
-   */
-  keyRevealFor (index, opts = {}) {
-    const i = Number(index);
-    const leaf = this.blob(i);
-    const keyHex = this.keyFor(i);
-    if (!leaf || !keyHex) throw new Error(`no key for blob ${index}`);
-    const body = buildKeyRevealMessage({
-      documentId: opts.documentId || this._meta.documentId,
-      keyHex,
-      paymentHashHex: leaf.paymentHashHex,
-      iv: leaf.iv,
-      scheme: leaf.scheme,
-      settlementId: opts.settlementId
-    });
-    body.object.blobIndex = i;
-    body.object.blobHashHex = leaf.blobHashHex;
-    return body;
   }
 
   // ---------------------------------------------------------------------
@@ -2437,77 +2405,6 @@ async function writeContentKey (fs, documentId, key32) {
   }, null, 2));
 }
 
-const KEY_REVEAL_TYPE = 'DocumentContentKeyReveal';
-
-/**
- * @param {Buffer|string} plaintext
- * @returns {{
- *   key: Buffer,
- *   keyHex: string,
- *   paymentHashHex: string,
- *   ciphertext: Buffer,
- *   encryption: object,
- *   plaintextSha256: string
- * }}
- */
-function prepareSealedSale (plaintext) {
-  const plain = Buffer.isBuffer(plaintext) ? plaintext : Buffer.from(plaintext == null ? '' : plaintext);
-  const sealed = sealPlaintext(plain);
-  return {
-    key: sealed.key,
-    keyHex: sealed.key.toString('hex'),
-    paymentHashHex: paymentHashHexFromKey(sealed.key),
-    ciphertext: sealed.ciphertext,
-    encryption: sealed.encryption,
-    plaintextSha256: crypto.createHash('sha256').update(plain).digest('hex')
-  };
-}
-
-/**
- * Inventory + blob advertisement over **ciphertext** with HTLC hash = SHA256(K).
- * @param {object} sale from {@link prepareSealedSale}
- * @param {object} [opts]
- */
-function advertiseSealedDocument (sale, opts = {}) {
-  const documentId = opts.documentId != null ? String(opts.documentId) : undefined;
-  const rateSats = Number(opts.rateSats) || 0;
-  const pay = String(sale.paymentHashHex).toLowerCase();
-  const advertised = Document.advertise(sale.ciphertext, {
-    documentId,
-    chunkBytes: opts.chunkBytes,
-    rateSats,
-    // Sealed sales bind one HTLC to SHA256(K) — never per-blob tagged hashes.
-    includePaymentHashes: false
-  });
-  // Every leaf commits SHA256(K): the root binds the ciphertext to the key sold.
-  const merkleRootHex = Document.rootHexFromBlobHashes(
-    (advertised.blobs || []).map((b) => b.blobHashHex),
-    { paymentHashHex: pay }
-  );
-  advertised.merkleRootHex = merkleRootHex;
-  if (advertised.index) advertised.index.merkleRootHex = merkleRootHex;
-  for (const b of advertised.itemBlobs || []) {
-    b.contentHash = pay;
-    b.contentHashHex = pay;
-  }
-  if (advertised.index && Array.isArray(advertised.index.blobs)) {
-    for (const b of advertised.index.blobs) {
-      b.contentHash = pay;
-      b.contentHashHex = pay;
-    }
-  }
-  // No plaintextSha256: a public plaintext digest is a confirmation oracle
-  // for guessable content. It travels only with the key reveal.
-  return {
-    ...advertised,
-    contentHash: pay,
-    contentHashHex: pay,
-    paymentHashHex: pay,
-    sealed: true,
-    encryption: sale.encryption
-  };
-}
-
 const BLOB_QUOTE_TYPE = 'DocumentBlobQuote';
 const BLOB_BATCH_TYPE = 'DocumentBlobBatch';
 const BLOB_KEY_WRAP_TAG = 'Fabric/DocumentBlobKeyWrap';
@@ -2832,43 +2729,6 @@ function privateChunkPayment (opts = {}) {
 }
 
 /**
- * Seller side: a per-buyer quote for one sealed blob. Keep `secretHex`
- * private (it is the HTLC preimage); send only `quote` to the buyer, over a
- * signed message so a bad `wrappedKeyHex` is attributable.
- * @param {Object} opts
- * @param {string} opts.documentId
- * @param {string} [opts.merkleRootHex]
- * @param {number} opts.blobIndex
- * @param {string} [opts.blobHashHex]
- * @param {string} opts.keyHex `K_i`
- * @param {number} [opts.amountSats]
- * @param {number} [opts.expiresAt] epoch ms
- * @param {string} [opts.secretHex] fixed `s` (tests); random by default
- * @returns {{ quote: Object, secretHex: string }}
- */
-function createBlobQuote (opts = {}) {
-  const documentId = String(opts.documentId || '').trim();
-  if (!documentId) throw new Error('documentId required');
-  const key = _key32(opts.keyHex, 'keyHex');
-  const secret = opts.secretHex ? _key32(opts.secretHex, 'secretHex') : crypto.randomBytes(32);
-  const merkleRootHex = opts.merkleRootHex ? String(opts.merkleRootHex).toLowerCase() : null;
-  const blobIndex = Math.round(Number(opts.blobIndex));
-  const quote = {
-    type: BLOB_QUOTE_TYPE,
-    documentId,
-    merkleRootHex,
-    blobIndex,
-    blobHashHex: opts.blobHashHex ? String(opts.blobHashHex).toLowerCase() : null,
-    keyHashHex: paymentHashHexFromKey(key),
-    paymentHashHex: paymentHashHexFromKey(secret),
-    wrappedKeyHex: wrapBlobKey({ keyHex: key, secretHex: secret, documentId, merkleRootHex, blobIndex }),
-    amountSats: Math.max(0, Math.floor(Number(opts.amountSats) || 0)),
-    expiresAt: Number(opts.expiresAt) > 0 ? Number(opts.expiresAt) : null
-  };
-  return { quote, secretHex: secret.toString('hex') };
-}
-
-/**
  * One L1 preimage `S` wraps every key in a consecutive blob range.
  * `K_i` is recovered with {@link unwrapBlobKey} once `S` is revealed.
  * The wraps travel only on this object, which is sent to the buyer, not
@@ -2972,157 +2832,11 @@ function openBlobBatch (opts = {}) {
   return out.ok ? out : Object.assign(out, { fraud: true });
 }
 
-function isWellFormedBlobQuote (quote) {
-  if (!quote || typeof quote !== 'object') return false;
-  if (!String(quote.documentId || '').trim()) return false;
-  if (!Number.isInteger(Number(quote.blobIndex)) || Number(quote.blobIndex) < 0) return false;
-  for (const k of ['keyHashHex', 'paymentHashHex', 'wrappedKeyHex']) {
-    if (!HEX64.test(String(quote[k] || '').toLowerCase())) return false;
-  }
-  return String(quote.keyHashHex).toLowerCase() !== String(quote.paymentHashHex).toLowerCase();
-}
-
 /**
- * Buyer side, after payment: recover `K_i` from a quote with the revealed
- * preimage `s`. `ok: false` with `fraud: true` means `s` is the paid
- * preimage but the quote's wrapped key does not open to `keyHashHex` — the
- * signed quote plus `s` prove the seller cheated.
- * @param {Object} opts
- * @param {Object} opts.quote from {@link createBlobQuote}
- * @param {string} opts.preimageHex `s`
- * @param {string} [opts.keyHashHex] committed `SHA256(K_i)` (defaults to `quote.keyHashHex`)
- * @returns {{ ok: boolean, keyHex: (string|undefined), error: (string|undefined), fraud: (boolean|undefined) }}
- */
-function checkBlobQuote (opts = {}) {
-  const quote = opts.quote;
-  if (!isWellFormedBlobQuote(quote)) return { ok: false, error: 'malformed quote' };
-  let pre;
-  try {
-    pre = _key32(opts.preimageHex, 'preimageHex');
-  } catch (err) {
-    return { ok: false, error: err.message };
-  }
-  if (paymentHashHexFromKey(pre) !== String(quote.paymentHashHex).toLowerCase()) {
-    return { ok: false, error: 'preimage does not match quote paymentHashHex' };
-  }
-  const keyHashHex = String(opts.keyHashHex || quote.keyHashHex).toLowerCase();
-  if (keyHashHex !== String(quote.keyHashHex).toLowerCase()) {
-    return { ok: false, error: 'quote keyHashHex is not the committed key hash', fraud: true };
-  }
-  const out = unwrapBlobKey({
-    wrappedKeyHex: quote.wrappedKeyHex,
-    secretHex: pre,
-    documentId: quote.documentId,
-    merkleRootHex: quote.merkleRootHex,
-    blobIndex: quote.blobIndex,
-    keyHashHex
-  });
-  return out.ok ? out : Object.assign(out, { fraud: true });
-}
-
-/**
- * @param {object} opts
- * @returns {object} GenericMessage-shaped body
- */
-function buildKeyRevealMessage (opts = {}) {
-  const documentId = String(opts.documentId || '').trim();
-  const keyHex = String(opts.keyHex || '').trim().toLowerCase();
-  const paymentHashHex = String(opts.paymentHashHex || '').trim().toLowerCase();
-  if (!documentId) throw new Error('documentId required');
-  if (!/^[0-9a-f]{64}$/.test(keyHex)) throw new Error('keyHex must be 64 hex chars');
-  if (!/^[0-9a-f]{64}$/.test(paymentHashHex)) throw new Error('paymentHashHex must be 64 hex chars');
-  if (paymentHashHexFromKey(keyHex) !== paymentHashHex) {
-    throw new Error('paymentHashHex does not match key');
-  }
-  return {
-    type: KEY_REVEAL_TYPE,
-    object: {
-      documentId,
-      keyHex,
-      paymentHashHex,
-      iv: opts.iv != null ? String(opts.iv) : null,
-      scheme: opts.scheme || SCHEME,
-      plaintextSha256: opts.plaintextSha256 || null,
-      settlementId: opts.settlementId || null
-    }
-  };
-}
-
-/**
- * True when a DocumentContentKeyReveal object carries a 32-byte key that is the
- * SHA-256 preimage of its declared `paymentHashHex`. Public inventory hashes
- * alone must not occupy logical-register slots or reverse-relay paths.
- * @param {object|null|undefined} reveal
- * @returns {boolean}
- */
-function isWellFormedKeyReveal (reveal) {
-  if (!reveal || typeof reveal !== 'object') return false;
-  const documentId = String(reveal.documentId || '').trim();
-  const keyHex = String(reveal.keyHex || '').trim().toLowerCase();
-  const paymentHashHex = String(reveal.paymentHashHex || '').trim().toLowerCase();
-  if (!documentId) return false;
-  if (!/^[0-9a-f]{64}$/.test(keyHex)) return false;
-  if (!/^[0-9a-f]{64}$/.test(paymentHashHex)) return false;
-  return paymentHashHexFromKey(keyHex) === paymentHashHex;
-}
-
-/**
- * @param {object} reveal object from DocumentContentKeyReveal
- * @param {Buffer|string} ciphertext
- * @returns {Object} `ok`, `plaintext` when the seal opens, and `error` when it does not
- */
-function openSealedDelivery (reveal, ciphertext) {
-  if (!reveal || typeof reveal !== 'object') return { ok: false, error: 'missing reveal' };
-  const keyHex = String(reveal.keyHex || '').trim().toLowerCase();
-  const paymentHashHex = String(reveal.paymentHashHex || '').trim().toLowerCase();
-  const iv = reveal.iv;
-  if (!/^[0-9a-f]{64}$/.test(keyHex)) return { ok: false, error: 'invalid keyHex' };
-  if (paymentHashHex && paymentHashHexFromKey(keyHex) !== paymentHashHex) {
-    return { ok: false, error: 'key does not match paymentHashHex' };
-  }
-  try {
-    const plaintext = openCiphertext(ciphertext, keyHex, iv);
-    if (reveal.plaintextSha256) {
-      const got = crypto.createHash('sha256').update(plaintext).digest('hex');
-      if (got !== String(reveal.plaintextSha256).toLowerCase()) {
-        return { ok: false, error: 'plaintextSha256 mismatch' };
-      }
-    }
-    return { ok: true, plaintext };
-  } catch (err) {
-    return { ok: false, error: err && err.message ? err.message : String(err) };
-  }
-}
-
-/**
- * True when a DocumentRequest carries the advertised payment hash (catalog match only).
- * This is **not** payment proof — `paymentHashHex` is public in inventory.
- * @param {object} parsed request body
- * @param {string} paymentHashHex seller's SHA256(K)
- */
-function requestMatchesPaymentHash (parsed, paymentHashHex) {
-  if (!parsed || !paymentHashHex) return false;
-  const got = String(parsed.contentHashHex || parsed.paymentHashHex || '').trim().toLowerCase();
-  return got === String(paymentHashHex).toLowerCase();
-}
-
-/**
- * True when a DocumentRequest may unlock the AES content key.
- * Requires a matching payment hash **and** verified settlement authorization
- * (`opts.settlementVerified`). Echoing the public inventory hash alone must never
- * reveal `K`.
- * @param {object} parsed request body
- * @param {string} paymentHashHex seller's SHA256(K)
- * @param {Object} [opts]
- * @param {boolean} [opts.settlementVerified] settlement has been verified; the public hash alone does not unlock
- */
-function requestUnlocksContentKey (parsed, paymentHashHex, opts = {}) {
-  if (!requestMatchesPaymentHash(parsed, paymentHashHex)) return false;
-  return opts.settlementVerified === true;
-}
-
-/**
- * Apply an on-chain (or Fabric) revealed preimage to open sealed ciphertext.
+ * Apply an on-chain revealed preimage to open whole-document ciphertext.
+ * @deprecated Kept only for the Hub's inventory HTLC flow until it moves to
+ * negotiated exchanges (`Peer#openDocumentExchange`); a static-hash sale
+ * lets anyone who sees the claim open the document.
  * @param {object} opts
  * @param {Buffer|string} opts.ciphertext
  * @param {string} opts.preimageHex 32-byte key as hex (HTLC claim witness)
@@ -3140,15 +2854,20 @@ function openWithClaimPreimage (opts = {}) {
   if (paymentHashHex && paymentHashHexFromKey(preimageHex) !== paymentHashHex) {
     return { ok: false, error: 'preimage does not match paymentHashHex' };
   }
-  return openSealedDelivery({
-    keyHex: preimageHex,
-    paymentHashHex: paymentHashHex || paymentHashHexFromKey(preimageHex),
-    iv: opts.iv,
-    plaintextSha256: opts.plaintextSha256
-  }, opts.ciphertext);
+  try {
+    const plaintext = openCiphertext(opts.ciphertext, preimageHex, opts.iv);
+    if (opts.plaintextSha256) {
+      const got = crypto.createHash('sha256').update(plaintext).digest('hex');
+      if (got !== String(opts.plaintextSha256).toLowerCase()) {
+        return { ok: false, error: 'plaintextSha256 mismatch' };
+      }
+    }
+    return { ok: true, plaintext, keyHex: preimageHex };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
 }
 
-Document.KEY_REVEAL_TYPE = KEY_REVEAL_TYPE;
 Document.BLOB_QUOTE_TYPE = BLOB_QUOTE_TYPE;
 Document.BLOB_BATCH_TYPE = BLOB_BATCH_TYPE;
 Document.createBlobBatch = createBlobBatch;
@@ -3165,9 +2884,6 @@ Document.openKeyForBuyer = openKeyForBuyer;
 Document.privateChunkPayment = privateChunkPayment;
 Document.sealDiscovery = sealDiscovery;
 Document.openDiscovery = openDiscovery;
-Document.createBlobQuote = createBlobQuote;
-Document.isWellFormedBlobQuote = isWellFormedBlobQuote;
-Document.checkBlobQuote = checkBlobQuote;
 Document.sealPlaintext = sealPlaintext;
 Document.openCiphertext = openCiphertext;
 Document.paymentHashHexFromKey = paymentHashHexFromKey;
@@ -3175,14 +2891,7 @@ Document.isSealedDocument = isSealedDocument;
 Document.contentKeyStorePath = contentKeyStorePath;
 Document.readContentKey = readContentKey;
 Document.writeContentKey = writeContentKey;
-Document.prepareSealedSale = prepareSealedSale;
-Document.advertiseSealedDocument = advertiseSealedDocument;
-Document.buildKeyRevealMessage = buildKeyRevealMessage;
-Document.isWellFormedKeyReveal = isWellFormedKeyReveal;
-Document.openSealedDelivery = openSealedDelivery;
 Document.openWithClaimPreimage = openWithClaimPreimage;
-Document.requestMatchesPaymentHash = requestMatchesPaymentHash;
-Document.requestUnlocksContentKey = requestUnlocksContentKey;
 
 const documentPublishEnvelope = (function () {
 

@@ -479,8 +479,6 @@ const PEER_RELAY_CREDIT_COST = 8;
 const PEER_SCORE_RELAY_NEST_EXCEEDED_PENALTY = 60;
 /** Max chat mesh relays per origin per rolling minute (local emit still happens). */
 const CHAT_MAX_RELAYS_PER_ORIGIN_PER_MINUTE = 30;
-/** Max sealed ciphertext rows awaiting key reveal on a Peer. */
-const PEER_MAX_PENDING_SEALED_DELIVERIES = 32;
 /** Smallest standard output on Bitcoin mainnet (P2PKH dust at the default relay fee); anything smaller is non-standard. */
 const BITCOIN_DUST_SATS = 546;
 /** Size budget for a single-input HTLC claim or timeout spend (measured 162 vB for the tapscript claim leaf to a P2TR address). */
@@ -531,20 +529,6 @@ const MAX_DOCUMENT_BYTES = 0xFFFFFFFF;
  * sealed chunks and is refused by the byte cap.
  */
 const MAX_DOCUMENT_BLOBS = Math.ceil(MAX_DOCUMENT_BYTES / Math.min(DOCUMENT_CHUNK_BYTES, DOCUMENT_SEALED_PLAINTEXT_BYTES));
-/** Max blobs (parts) accepted for one per-blob sealed tree (`blobTotal` cap). */
-const PEER_MAX_SEALED_BLOB_PARTS = MAX_DOCUMENT_BLOBS;
-/** Alternate frames kept per held sealed blob (same ciphertext, another payment hash or IV). Bounds memory only: purchase pins (payment hash, advertised IV, seller origin) are what keep poisoned frames from blocking the paid delivery. */
-const PEER_MAX_SEALED_BLOB_ALTERNATES = 4;
-/**
- * Global byte budget across every pending sealed row (ciphertext + one
- * retained frame per blob). A full sealed tree can be larger than this;
- * the cap is what stops one peer from pinning gigabytes of unsolicited
- * frames. Nothing is allocated until frames arrive. Per origin the default
- * is a quarter of this.
- */
-const PEER_MAX_PENDING_SEALED_BYTES = 256 * 1024 * 1024;
-/** Pending sealed rows that never complete are dropped this long after their first frame. */
-const PEER_PENDING_SEALED_TTL_MS = 60 * 60 * 1000;
 /** Max private DocumentRequest reverse-route entries. */
 const PEER_MAX_DOCUMENT_RELAY_ROUTES = 256;
 /** Max bid routes (bid id → previous hop) a Peer keeps for routing asks back. */
@@ -870,9 +854,6 @@ module.exports = {
   PEER_SCORE_RELAY_NEST_EXCEEDED_PENALTY,
   PEER_SCORE_OVERSIZE_FRAME_PENALTY,
   CHAT_MAX_RELAYS_PER_ORIGIN_PER_MINUTE,
-  PEER_MAX_PENDING_SEALED_DELIVERIES,
-  PEER_MAX_PENDING_SEALED_BYTES,
-  PEER_PENDING_SEALED_TTL_MS,
   BITCOIN_DUST_SATS,
   HTLC_CLAIM_VBYTES,
   HTLC_CLAIM_MEASURED_VBYTES,
@@ -888,8 +869,6 @@ module.exports = {
   DOCUMENT_SEALED_PLAINTEXT_BYTES,
   MAX_DOCUMENT_BYTES,
   MAX_DOCUMENT_BLOBS,
-  PEER_MAX_SEALED_BLOB_PARTS,
-  PEER_MAX_SEALED_BLOB_ALTERNATES,
   PEER_MAX_DOCUMENT_RELAY_ROUTES,
   PEER_MAX_DOCUMENT_BID_ROUTES,
   PEER_MAX_ASKS_PER_DOCUMENT_BID,

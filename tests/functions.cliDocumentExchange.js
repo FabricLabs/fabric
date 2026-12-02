@@ -464,36 +464,6 @@ describe('functions/cliDocumentExchange (headless CLI surface)', function () {
     assert.ok(!throwing.paidSettlements.has(session2.dedupeKey));
   });
 
-  it('claimWatch requires claim txid or hub reveal; refuses refunded sessions', async function () {
-    const session = createDocumentPurchaseSession({
-      documentId: 'doc-claim',
-      seller: 'seller:1',
-      contentHashHex: '44'.repeat(32),
-      amountSats: 1,
-      paymentAddress: 'bcrt1q',
-      network: 'regtest'
-    });
-    const exchange = new CliDocumentExchange({
-      getPeer: () => ({}),
-      getBitcoin: () => null,
-      getSettings: () => ({})
-    });
-    exchange.purchaseSessions.set(session.settlementId, session);
-    assert.ok(!(await exchange.claimWatch(null)).ok);
-    assert.ok(!(await exchange.claimWatch('missing')).ok);
-    const needTx = await exchange.claimWatch(session.settlementId);
-    assert.ok(!needTx.ok);
-    assert.match(needTx.error, /claimTxid|claimwatch/i);
-
-    session.status = 'refunded';
-    const refused = await exchange.claimWatch(session.settlementId, '55'.repeat(32));
-    assert.ok(!refused.ok);
-
-    session.status = 'complete';
-    const done = await exchange.claimWatch(session.settlementId);
-    assert.ok(done.ok);
-  });
-
   it('refund and listRefunds handle maturity / missing HTLC', async function () {
     const session = createDocumentPurchaseSession({
       documentId: 'doc-ref',

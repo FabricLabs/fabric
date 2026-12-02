@@ -1946,8 +1946,7 @@ module.exports.paginateInventoryItems = paginateInventoryItems;
 const DocumentBlobTransferBook = (function () {
 /**
  * @fileoverview Buyer-side reassembly of indexed `P2P_FILE_SEND` blob frames
- * into a {@link Document}: purchase expectations, per-origin quotas, and
- * verify-before-pay for sealed per-blob frames.
+ * into a {@link Document}: purchase expectations and per-origin quotas.
  */
 
 const crypto = require('crypto');
@@ -2121,54 +2120,6 @@ class DocumentBlobTransferBook extends Book {
       leafIv: obj.perBlob === true && obj.iv != null && obj.iv !== '' ? String(obj.iv) : null,
       chunkBytes: obj.chunkBytes != null ? Number(obj.chunkBytes) : null
     };
-  }
-
-  /**
-   * Verify-before-pay: check one free sealed per-blob `P2P_FILE_SEND` body
-   * (ciphertext of blob `i`) against the document root **before** funding the
-   * HTLC for `K_i`. The ciphertext must hash to its `blobHashHex` and the leaf
-   * `(blobHash, paymentHash, iv)` must open to the root with the frame's
-   * inclusion proof (or `expected.proof`). Pins from verified offer leaves
-   * ({@link Document.verifyOfferLeaves}) are enforced when given.
-   * @param {Object} obj raw `P2P_FILE_SEND` body (`sealed`, `perBlob`)
-   * @param {Object} expected
-   * @param {string} expected.merkleRootHex
-   * @param {number} expected.blobTotal
-   * @param {number} [expected.blobIndex]
-   * @param {string} [expected.blobHashHex]
-   * @param {string} [expected.paymentHashHex]
-   * @param {string} [expected.iv]
-   * @param {string[]} [expected.proof]
-   * @returns {{ ok: boolean, error: (string|undefined), blobIndex: (number|undefined), blobHashHex: (string|undefined), paymentHashHex: (string|null|undefined), iv: (string|null|undefined), bytes: (Buffer|undefined) }}
-   */
-  static verifySealedFrame (obj, expected = {}) {
-    const frame = DocumentBlobTransferBook.parseFrame(obj);
-    if (!frame.ok) return { ok: false, error: frame.error };
-    if (frame.unindexed) return { ok: false, error: 'not an indexed blob frame' };
-    const root = _hex64OrNull(expected.merkleRootHex);
-    if (!root) return { ok: false, error: 'expected merkleRootHex required' };
-    if (frame.merkleRootHex !== root) return { ok: false, error: 'merkleRootHex mismatch', blobIndex: frame.blobIndex };
-    const total = Math.round(Number(expected.blobTotal));
-    if (frame.blobTotal !== total) return { ok: false, error: 'blobTotal mismatch', blobIndex: frame.blobIndex };
-    if (expected.blobIndex != null && frame.blobIndex !== Number(expected.blobIndex)) {
-      return { ok: false, error: 'blobIndex mismatch', blobIndex: frame.blobIndex };
-    }
-    const paymentHashHex = _hex64OrNull(obj.paymentHashHex);
-    const iv = obj.iv != null && obj.iv !== '' ? String(obj.iv) : null;
-    const wantBlob = _hex64OrNull(expected.blobHashHex);
-    if (wantBlob && wantBlob !== frame.blobHashHex) return { ok: false, error: 'blob hash is not the advertised leaf', blobIndex: frame.blobIndex };
-    const wantPay = _hex64OrNull(expected.paymentHashHex);
-    if (wantPay && wantPay !== paymentHashHex) return { ok: false, error: 'payment hash is not the advertised leaf', blobIndex: frame.blobIndex };
-    if (expected.iv != null && expected.iv !== '' && !Document.sameIv(expected.iv, iv)) {
-      return { ok: false, error: 'iv is not the advertised leaf', blobIndex: frame.blobIndex };
-    }
-    const out = { ok: true, blobIndex: frame.blobIndex, blobHashHex: frame.blobHashHex, paymentHashHex, iv, bytes: frame.bytes };
-    const proof = Array.isArray(obj.proof) ? obj.proof : expected.proof;
-    if (!Array.isArray(proof)) return { ok: false, error: 'missing inclusion proof', blobIndex: frame.blobIndex };
-    if (!Document.verifyInclusion({ merkleRootHex: root, blobTotal: total, blobIndex: frame.blobIndex, blobHashHex: frame.blobHashHex, paymentHashHex, iv: frame.leafIv, proof })) {
-      return { ok: false, error: 'inclusion proof does not open to merkleRootHex', blobIndex: frame.blobIndex };
-    }
-    return out;
   }
 
   /**
@@ -2736,7 +2687,7 @@ function readResolvedImportFile (absolutePath) {
 
 /**
  * Blobs the Peer will advertise for a priced document of `plainBytes`:
- * sealed as AES-256-GCM (16-byte tag) unless `sealPricedDocuments` is off,
+ * sealed as AES-256-GCM (16-byte tag),
  * cut at `inventoryBlobChunkBytes`.
  * @private
  * @param {object} peer
@@ -2745,7 +2696,7 @@ function readResolvedImportFile (absolutePath) {
  */
 function advertisedBlobCount (peer, plainBytes) {
   const settings = (peer && peer.settings) || {};
-  const bytes = plainBytes + (settings.sealPricedDocuments !== false ? 16 : 0);
+  const bytes = plainBytes + 16;
   const chunk = Math.max(1, Number(settings.inventoryBlobChunkBytes) || Document.CHUNK_BYTES);
   return Math.max(1, Math.ceil(bytes / chunk));
 }
@@ -3395,125 +3346,19 @@ class CliDocumentExchange {
       session,
       message: ok
         ? `Confirmed ${session.settlementId}; DocumentRequest sent to ${session.seller}. ` +
-          `Awaiting verified ciphertext then content-key reveal (or /claimwatch after seller claim).`
+          `Awaiting verified delivery.`
         : `Confirmed locally but could not send DocumentRequest to ${session.seller}.`
     };
   }
 
   /**
-   * @param {string} sessionKey
-   * @param {string|null} [claimTxid]
+   * Retired: a seller's claim preimage no longer opens a sealed delivery.
+   * Sealed documents are bought through a document exchange
+   * (`Peer#openDocumentExchange`), which checks each chunk as it arrives.
    * @returns {Promise<ExchangeResult>}
    */
-  async claimWatch (sessionKey, claimTxid = null) {
-    if (!sessionKey) {
-      return { ok: false, error: 'Usage: /claimwatch <settlementId|documentId> [claimTxid]' };
-    }
-    const session = findSession(this.purchaseSessions, sessionKey);
-    if (!session) return { ok: false, error: 'Unknown purchase session. Use /buy first.' };
-    if (session.status === 'complete') {
-      return { ok: true, message: `Session ${session.settlementId} already complete.`, session };
-    }
-    if (session.status === 'refunded') {
-      return { ok: false, error: `Session ${session.settlementId} was refunded; cannot open.` };
-    }
-
-    let claim = claimTxid ? String(claimTxid).trim() : (session.claimTxid || null);
-    const settings = this._settings();
-    const peer = this._peer();
-
-    if (!claim && settings.hubRpcUrl && settings.hubAdminToken) {
-      try {
-        const body = {
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'GetInventoryHtlcSellerReveal',
-          params: {
-            settlementId: session.settlementId,
-            adminToken: settings.hubAdminToken
-          }
-        };
-        const res = await fetch(String(settings.hubRpcUrl).replace(/\/$/, '') + '/services/rpc', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(body)
-        });
-        const json = await res.json();
-        const result = json && json.result;
-        if (result && result.claimTxid) claim = String(result.claimTxid);
-        if (result && result.preimageHex && peer) {
-          const opened = peer.openSealedDeliveryWithPreimage(session.documentId, result.preimageHex);
-          if (opened.ok) {
-            session.status = 'complete';
-            session.claimTxid = claim || session.claimTxid;
-            session.openedFrom = 'hub_reveal';
-            return {
-              ok: true,
-              session,
-              message:
-                `Opened ${session.documentId} from Hub seller reveal` +
-                (claim ? ` (claimTxid=${claim})` : '') + '.'
-            };
-          }
-        }
-      } catch (e) {
-        this._warn(`Hub seller-reveal lookup failed: ${e.message}`);
-      }
-    }
-
-    if (!claim || !/^[0-9a-fA-F]{64}$/.test(claim)) {
-      return {
-        ok: false,
-        error:
-          'Usage: /claimwatch <settlementId> <claimTxid> — provide the seller claim txid ' +
-          '(or configure hubRpcUrl + hubAdminToken for GetInventoryHtlcSellerReveal).'
-      };
-    }
-
-    const paymentHash = session.contentHashHex ||
-      (session.htlc && session.htlc.paymentHashHex) || null;
-    if (!paymentHash) {
-      return { ok: false, error: 'Session has no contentHash / paymentHash to match claim preimage.' };
-    }
-
-    const txHex = await this.fetchRawTxHex(claim);
-    if (!txHex) {
-      return {
-        ok: false,
-        error: `Could not fetch claim tx ${claim} (need local bitcoind). Pass a mined/mempool claimTxid.`
-      };
-    }
-
-    const extracted = Htlc.extractPreimage(txHex, paymentHash);
-    if (!extracted.ok) {
-      return { ok: false, error: `Claim watch failed: ${extracted.error || 'preimage not found'}` };
-    }
-
-    session.claimTxid = claim;
-    if (!peer) return { ok: false, error: 'Peer not ready.' };
-    const opened = peer.openSealedDeliveryWithPreimage(session.documentId, extracted.preimageHex);
-    if (!opened.ok) {
-      session.error = opened.error;
-      if (opened.error && /no pending sealed delivery/i.test(opened.error)) {
-        return {
-          ok: false,
-          error:
-            `Preimage found in claim ${claim} but no pending sealed ciphertext for ${session.documentId}. ` +
-            `Wait for delivery (session status=${session.status}) then retry.`
-        };
-      }
-      session.status = 'fraud';
-      return { ok: false, error: `Open with claim preimage failed: ${opened.error}` };
-    }
-    session.status = 'complete';
-    session.openedFrom = 'claim_witness';
-    return {
-      ok: true,
-      session,
-      message:
-        `Opened ${session.documentId} from claim witness ${claim} ` +
-        `(vin=${extracted.vin}, session ${session.settlementId} → complete).`
-    };
+  async claimWatch () {
+    return { ok: false, error: 'claimwatch is retired: buy sealed documents through a document exchange' };
   }
 
   /**

@@ -1149,7 +1149,7 @@ describe('@fabric/core/types/peer', function () {
         assert.ok(/^[0-9a-f]{64}$/.test(body.merkleRootHex));
       });
       it('multi-blob P2P_FILE_SEND reassembles and rejects wrong bytes', function () {
-        const seller = new Peer({ listen: false, peersDb: null, sealPricedDocuments: false });
+        const seller = new Peer({ listen: false, peersDb: null });
         const buyer = new Peer({ listen: false, peersDb: null });
         const payload = Buffer.alloc(5000, 0x7a).toString('utf8');
         seller._state.content.documents = { 'doc-xl': payload };
@@ -1185,7 +1185,7 @@ describe('@fabric/core/types/peer', function () {
       });
       it('P2P_FILE_SEND of a document over MAX_DOCUMENT_BLOBS blobs warns and sends nothing', function () {
         const { MAX_DOCUMENT_BLOBS } = require('../constants');
-        const seller = new Peer({ listen: false, peersDb: null, sealPricedDocuments: false });
+        const seller = new Peer({ listen: false, peersDb: null });
         seller._state.content.documents = { 'doc-huge': 'x'.repeat(MAX_DOCUMENT_BLOBS + 1) };
         seller.settings.inventoryBlobChunkBytes = 1;
         const frames = [];
@@ -1195,65 +1195,6 @@ describe('@fabric/core/types/peer', function () {
         assert.strictEqual(seller._sendP2pFileSendToPeer('doc-huge', 'buyer:3'), false);
         assert.strictEqual(frames.length, 0);
         assert.ok(warnings.some((w) => /Cannot send document doc-huge/.test(w)));
-      });
-      it('junk DocumentContentKeyReveal cannot burn sealed open slot', function () {
-        const {
-          prepareSealedSale,
-          buildKeyRevealMessage,
-          KEY_REVEAL_TYPE
-        } = require('../types/document');
-        const buyer = new Peer({ listen: false, peersDb: null });
-        const attacker = new Key();
-        const seller = new Key();
-        const sale = prepareSealedSale(Buffer.from('cooperative-secret', 'utf8'));
-        const docId = 'doc-reveal-dos';
-        buyer.pendingSealedDeliveries[docId] = {
-          ciphertext: sale.ciphertext,
-          merkleRootHex: 'aa'.repeat(32),
-          paymentHashHex: sale.paymentHashHex,
-          iv: sale.encryption.iv,
-          plaintextSha256: sale.plaintextSha256,
-          origin: { name: 'seller' },
-          updated: Date.now()
-        };
-
-        let opened = null;
-        let warned = 0;
-        buyer.on('documentReceived', (ev) => { opened = ev; });
-        buyer.on('warning', (msg) => {
-          if (/DocumentContentKeyReveal rejected/i.test(String(msg))) warned++;
-        });
-
-        // Attacker echoes public paymentHash with a wrong key — must not claim the slot.
-        const junkBody = {
-          type: KEY_REVEAL_TYPE,
-          object: {
-            documentId: docId,
-            keyHex: '00'.repeat(32),
-            paymentHashHex: sale.paymentHashHex
-          }
-        };
-        const junkMsg = Message.fromLegacyBody('DOCUMENT_KEY_REVEAL', junkBody).signWithKey(attacker);
-        buyer._handleFabricMessage(junkMsg.toBuffer(), { name: 'attacker:1' }, null);
-        assert.ok(warned >= 1);
-        assert.strictEqual(opened, null);
-        assert.ok(buyer.pendingSealedDeliveries[docId]);
-        const logicKey = buyer._logicalRegistrationKey('DocumentContentKeyReveal', junkBody.object);
-        assert.strictEqual(logicKey, null);
-
-        // Seller's real reveal still opens.
-        const good = buildKeyRevealMessage({
-          documentId: docId,
-          keyHex: sale.keyHex,
-          paymentHashHex: sale.paymentHashHex,
-          iv: sale.encryption.iv,
-          plaintextSha256: sale.plaintextSha256
-        });
-        const goodMsg = Message.fromLegacyBody('DOCUMENT_KEY_REVEAL', good).signWithKey(seller);
-        buyer._handleFabricMessage(goodMsg.toBuffer(), { name: 'seller:1' }, null);
-        assert.ok(opened && opened.opened);
-        assert.strictEqual(opened.buffer.toString('utf8'), 'cooperative-secret');
-        assert.ok(!buyer.pendingSealedDeliveries[docId]);
       });
       it('DOCUMENT_REQUEST queues pending when autoFulfillDocumentRequests is false', function () {
         const peer = new Peer({
@@ -1384,21 +1325,6 @@ describe('@fabric/core/types/peer', function () {
         peer._handleFabricMessage(msg.toBuffer(), { name: 'buyer:9' }, null);
         assert.strictEqual(outs.a, 0);
         assert.strictEqual(outs.b, 1);
-      });
-      it('authorizeDocumentKeyReveal requires settlementId or txid', function () {
-        const peer = new Peer({ listen: false, peersDb: null });
-        const missing = peer.authorizeDocumentKeyReveal({
-          documentId: 'd1',
-          contentHashHex: 'ab'.repeat(32)
-        });
-        assert.strictEqual(missing.ok, false);
-        assert.match(missing.error, /settlementId or txid/);
-        const ok = peer.authorizeDocumentKeyReveal({
-          documentId: 'd1',
-          contentHashHex: 'ab'.repeat(32),
-          settlementId: 's1'
-        });
-        assert.strictEqual(ok.ok, true);
       });
     });
 
@@ -1636,7 +1562,7 @@ describe('@fabric/core/types/peer', function () {
         assert.strictEqual(inner.name, 'd1');
         assert.strictEqual(Buffer.from(inner.body, 'base64').toString('utf8'), 'zz');
       });
-      it('_announceLocalDocumentsToPeer writes canonical + pricing buffers per document', function () {
+      it('_announceLocalDocumentsToPeer announces free documents only, never a priced one by hash', function () {
         const peer = new Peer({ listen: false, peersDb: null });
         peer._state.content.documents = { doc1: 'a', doc2: 'bb' };
         peer._state.content.documentRates = { doc1: 500, doc2: 0 };
@@ -1645,10 +1571,9 @@ describe('@fabric/core/types/peer', function () {
           _writeFabric: (b) => writes.push(b)
         };
         peer._announceLocalDocumentsToPeer('peerZ');
-        assert.strictEqual(writes.length, 3);
+        assert.strictEqual(writes.length, 1);
         assert.strictEqual(Message.fromBuffer(writes[0]).type, 'DOCUMENT_PUBLISH');
-        assert.strictEqual(Message.fromBuffer(writes[1]).type, 'P2P_DOCUMENT_PUBLISH');
-        assert.strictEqual(Message.fromBuffer(writes[2]).type, 'DOCUMENT_PUBLISH');
+        assert.ok(!writes.some((b) => Message.fromBuffer(b).type === 'P2P_DOCUMENT_PUBLISH'));
       });
       it('handles P2P_STATE_ANNOUNCE', function (done) {
         const peer = new Peer({ listen: false, peersDb: null });
@@ -3734,7 +3659,7 @@ describe('@fabric/core Peer wire limits', function () {
       assert.strictEqual(warnings.filter((w) => w.includes('Not delivering doc-many')).length, 1);
     });
 
-    it('refuses a sealed many-blob document once per peer', function () {
+    it('never sends a sealed document as file frames', function () {
       const peer = offlinePeer();
       const writes = [];
       peer.connections['127.0.0.1:14'] = {
@@ -3742,14 +3667,14 @@ describe('@fabric/core Peer wire limits', function () {
         _writeFabric (buf) { writes.push(buf); return true; }
       };
       const doc = Document.seal(Buffer.alloc(3 * Document.SEALED_CHUNK_BYTES, 5));
-      assert.ok(doc.blobs.length > 1);
+      assert.ok(peer.publishSealedDocument(doc, { rateSats: 1000, documentId: 'doc-sealed' }).ok);
       const refused = [];
-      peer.on('documentDeliveryRefused', (ev) => refused.push(ev));
+      peer.on('documentRequestRefused', (ev) => refused.push(ev));
       peer.on('warning', () => {});
-      assert.strictEqual(peer._sendSealedBlobsToPeer(doc, 'doc-sealed', '127.0.0.1:14', { revealKey: true }), false);
+      assert.strictEqual(peer._sendP2pFileSendToPeer('doc-sealed', '127.0.0.1:14'), false);
       assert.strictEqual(writes.length, 0);
       assert.strictEqual(refused.length, 1);
-      assert.strictEqual(refused[0].documentId, 'doc-sealed');
+      assert.match(refused[0].reason, /document exchange/);
     });
 
     it('clamps an advertised cap to MAX_FRAME_BYTES', function () {
