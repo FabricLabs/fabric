@@ -1658,8 +1658,9 @@ class FabricShell extends Service {
   /**
    * Open the shell's encrypted store with a key that survives a restart:
    * a configured seed (`settings.seed` or `FABRIC_SEED`, the same codec key
-   * as before), else configured key material for the node (`settings.key` /
-   * `xprv` / `private` / `mnemonic`, encrypting to the node's key). With
+   * as before), else private key material in `settings.key` (a `Key` with a
+   * private key, or an object with `xprv` / `private` / `mnemonic` / `seed`), encrypting
+   * to the node's key, which the Peer derives from that same setting. With
    * neither, the node's key is random and never saved, so the store is kept
    * in memory only (`ephemeral`) instead of writing values no later run
    * could decrypt.
@@ -1673,9 +1674,10 @@ class FabricShell extends Service {
     const Codec = require('./codec');
     const envSeed = typeof process !== 'undefined' && process.env && process.env.FABRIC_SEED;
     if ((settings.seed != null && settings.seed !== '') || envSeed) return Store.openEncrypted(settings);
+    // Only `settings.key`: the Peer builds its key from that alone, so
+    // top-level `xprv` / `private` / `mnemonic` would leave a random node key.
     const given = settings.key;
-    const configured = Codec.hasKeyMaterial(settings) ||
-      (given instanceof Key ? !!given.private : Codec.hasKeyMaterial(given));
+    const configured = given instanceof Key ? !!given.private : Codec.hasKeyMaterial(given);
     if (configured && node && node.key && node.key.private) {
       return Store.openEncrypted(Object.assign({}, settings, { key: node.key }));
     }

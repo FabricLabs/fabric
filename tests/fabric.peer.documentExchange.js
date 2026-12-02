@@ -226,4 +226,96 @@ describe('@fabric/core/types/peer negotiated blob exchange', function () {
     assert.match(buyer.openDocumentExchange('seller', { documentId: 'doc', blobs: [0], maxSats: 1e6, rail: 'htlc' }).error, /too many/);
     assert.match(buyer.openDocumentExchange('nobody', { documentId: 'doc', blobs: [0], maxSats: 1, rail: 'htlc' }).error, /not connected/);
   });
+  describe('review fixes (R10)', function () {
+    it('releases no preimage for an amount that is not a whole number of sats', async function () {
+      const { buyer, seller } = pair();
+      const { blobs } = publish(seller);
+      const delivered = once(buyer, 'documentExchangeDelivered');
+      buyer.openDocumentExchange('seller', { documentId: 'doc', blobs, maxSats: 1e6, rail: 'htlc' });
+      const ready = await delivered;
+      for (const amountSats of ['not a number', NaN, -1, 1.5, Infinity]) {
+        assert.strictEqual(seller.documentExchangePreimage(ready.paymentHashHex, { amountSats }), null, String(amountSats));
+      }
+      assert.ok(seller.documentExchangePreimage(ready.paymentHashHex, { amountSats: ready.priceSats }), 'the exact price still works');
+    });
+
+    it('a restored seller row follows its buyer to a new address by signed key', async function () {
+      const { buyer, seller } = pair();
+      const { blobs } = publish(seller);
+      const delivered = once(buyer, 'documentExchangeDelivered');
+      const opened = buyer.openDocumentExchange('seller', { documentId: 'doc', blobs, maxSats: 1e6, rail: 'htlc' });
+      await delivered;
+      // The seller restarts; the buyer reconnects from another port.
+      const snapshot = JSON.parse(JSON.stringify(seller.exportDocumentExchanges()));
+      const restarted = offline({ key: { private: seller.key.private.toString('hex') } });
+      assert.strictEqual(restarted.importDocumentExchanges(snapshot), 1);
+      restarted.connections['buyer:40001'] = {
+        _writeFabric: (buf) => { setImmediate(() => buyer._handleFabricMessage(buf, { name: 'seller' }, null)); return true; }
+      };
+      buyer.connections.seller._writeFabric = (buf) => { setImmediate(() => restarted._handleFabricMessage(buf, { name: 'buyer:40001' }, null)); return true; };
+      const funded = once(restarted, 'documentExchangeFunded');
+      assert.ok(buyer.fundDocumentExchange(opened.exchangeId, { txid: 'ab'.repeat(32), vout: 0 }).ok);
+      const ev = await funded;
+      assert.strictEqual(ev.origin, 'buyer:40001');
+      assert.strictEqual(restarted.listDocumentExchanges()[0].peer, 'buyer:40001');
+
+      // Another key on the new address is not the counterparty.
+      const stranger = offline();
+      const forged = Message.fromLegacyBody('DOCUMENT_EXCHANGE', { type: DocumentExchange.TYPES.ABORT, exchangeId: opened.exchangeId }).signWithKey(stranger.key).toBuffer();
+      restarted._handleFabricMessage(forged, { name: 'stranger:1' }, null);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.strictEqual(restarted.listDocumentExchanges()[0].peer, 'buyer:40001');
+    });
+
+    it('refuses an open for a blob it does not hold before the credit hook runs', async function () {
+      const decisions = [];
+      const { buyer, seller } = pair({ seller: { sealedBlobCredit: (r) => { decisions.push(r); return true; } } });
+      const { blobs } = publish(seller, { terms: { creditRateSats: 50 } });
+      const refused = once(seller, 'documentExchangeRefused');
+      buyer.openDocumentExchange('seller', { documentId: 'doc', blobs: [blobs.length + 5], maxSats: 1e6, rail: 'credit' });
+      assert.match((await refused).reason, /not held/);
+      assert.strictEqual(decisions.length, 0);
+    });
+
+    it('reports a funded notice the connection refused, and resends it', async function () {
+      const { buyer, seller } = pair();
+      const { blobs } = publish(seller);
+      const delivered = once(buyer, 'documentExchangeDelivered');
+      const opened = buyer.openDocumentExchange('seller', { documentId: 'doc', blobs, maxSats: 1e6, rail: 'htlc' });
+      await delivered;
+      const write = buyer.connections.seller._writeFabric;
+      buyer.connections.seller._writeFabric = () => false;
+      const out = buyer.fundDocumentExchange(opened.exchangeId, { txid: 'ab'.repeat(32), vout: 0 });
+      assert.strictEqual(out.ok, false);
+      assert.strictEqual(out.recorded, true);
+      buyer.connections.seller._writeFabric = write;
+      const funded = once(seller, 'documentExchangeFunded');
+      assert.ok(buyer.resendDocumentExchangeFunded(opened.exchangeId).ok);
+      assert.strictEqual((await funded).exchangeId, opened.exchangeId);
+    });
+
+    it('an overdue unsettled credit exchange frees its slot but can still be confirmed', async function () {
+      const { buyer, seller } = pair({ seller: { sealedBlobCredit: () => true, documentExchanges: { maxPerPeer: 1 } } });
+      const { blobs } = publish(seller, { terms: { creditRateSats: 50 } });
+      const complete = once(buyer, 'documentExchangeComplete');
+      const opened = buyer.openDocumentExchange('seller', { documentId: 'doc', blobs, maxSats: 1e6, rail: 'credit', ttlMs: 60000 });
+      await complete;
+      const row = seller._documentExchanges.get(opened.exchangeId);
+      row.exchange._state.terms.expiresAt = Date.now() - 1;
+      assert.ok(seller._exchangeRoom('buyer'), 'the abandoned credit no longer holds the slot');
+      assert.strictEqual(seller.listDocumentExchanges().find((e) => e.exchangeId === opened.exchangeId).creditOverdue, true);
+      assert.ok(seller.confirmDocumentExchangeCredit(opened.exchangeId).ok, 'a late transfer still settles it');
+      assert.strictEqual(seller._creditReceivables.size, 0);
+    });
+
+    it('bans the address a hostname connection reached, and checks it before dialing', function () {
+      const peer = offline();
+      peer.connections['seed.example:7777'] = { remoteAddress: '203.0.113.9' };
+      peer._banPeer('seed.example:7777', 'test');
+      assert.ok(peer._peerBans.has('ip:203.0.113.9'));
+      delete peer.connections['seed.example:7777'];
+      peer._peerBans.delete('addr:seed.example:7777');
+      assert.throws(() => peer._connect('seed.example:7777', { address: '203.0.113.9', trusted: true }), /banned/);
+    });
+  });
 });

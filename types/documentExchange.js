@@ -604,6 +604,7 @@ class DocumentExchange extends EventEmitter {
       termsId: null,
       secretHex: null,
       funded: null,
+      fundingStarted: null,
       paid: false,
       ciphertexts: new Map(),
       plaintexts: null,
@@ -643,6 +644,11 @@ class DocumentExchange extends EventEmitter {
 
   /** @private */
   _expired () {
+    // A buyer whose payment has started (or is recorded) is not expired by
+    // the clock: the terms deadline is not proof of a refund. It stays until
+    // the secret opens it, fraud, or the host records the refund
+    // (`markRefunded`).
+    if (this.role === 'buyer' && (this._state.fundingStarted || this._state.status === 'funded')) return false;
     const t = this._state.terms || this._state.open;
     return !!(t && t.expiresAt <= this._now());
   }
@@ -716,24 +722,58 @@ class DocumentExchange extends EventEmitter {
    */
   canFund () {
     if (this.role !== 'buyer') return fail('only a buyer funds');
+    if (this._state.fundingStarted) return fail('funding already started');
     if (this._state.status === 'delivered' && this._expired()) this._to('expired');
     if (this._state.status !== 'delivered') return fail(`cannot fund while ${this._state.status}`);
     return { ok: true };
   }
 
   /**
+   * Buyer: a payment is about to start (checked by {@link canFund}). From
+   * here the terms deadline no longer expires the exchange, so a payment
+   * that confirms late is still recorded and its secret can still open it.
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  beginFunding () {
+    const can = this.canFund();
+    if (!can.ok) return can;
+    this._state.fundingStarted = this._now();
+    return { ok: true };
+  }
+
+  /** Buyer: a payment has started (see {@link beginFunding}). */
+  get fundingStarted () {
+    return !!this._state.fundingStarted;
+  }
+
+  /**
    * Buyer: record the payment and produce the funded notice. Only once every
-   * ciphertext is held (pay for nothing you have not checked).
+   * ciphertext is held (pay for nothing you have not checked). A payment
+   * begun with {@link beginFunding} is recorded even past the deadline; a
+   * new one goes through {@link canFund}.
    * @param {Object} [details] `{ txid?, vout?, channelId?, htlcId?, creditRef? }`
    * @returns {Object} signed funded body (also emitted as `send`)
    */
   markFunded (details = {}) {
-    const can = this.canFund();
-    if (!can.ok) throw new Error(can.error);
+    if (this.role !== 'buyer') throw new Error('only a buyer funds');
+    if (!this._state.fundingStarted || this._state.status !== 'delivered') {
+      const can = this.canFund();
+      if (!can.ok) throw new Error(can.error);
+    }
     const body = createFunded(Object.assign({ terms: this._state.terms }, details), this._priv);
     this._state.funded = body;
     this._to('funded');
     return this._send(body);
+  }
+
+  /**
+   * Buyer: send the recorded funded notice again (a send that was refused, or
+   * a reconnect). The body is the same signed notice.
+   * @returns {Object|null} the funded body, or null when none is recorded
+   */
+  resendFunded () {
+    if (this.role !== 'buyer' || this._state.status !== 'funded' || !this._state.funded) return null;
+    return this._send(this._state.funded);
   }
 
   /**
@@ -914,6 +954,8 @@ class DocumentExchange extends EventEmitter {
   abort (reason = '') {
     const allowed = TRANSITIONS[this.role][this._state.status] || [];
     if (!allowed.includes('aborted') || !this.exchangeId) return null;
+    // A buyer's payment is under way: keep the ciphertexts its secret opens.
+    if (this.role === 'buyer' && this._state.fundingStarted) return null;
     const body = createAbort({ exchangeId: this.exchangeId, reason }, this._priv);
     this._state.reason = String(reason || '');
     this._to('aborted', { reason: this._state.reason });
@@ -930,14 +972,30 @@ class DocumentExchange extends EventEmitter {
     if (!read.ok) return read;
     const allowed = TRANSITIONS[this.role][this._state.status] || [];
     if (!allowed.includes('aborted')) return fail(`cannot abort while ${this._state.status}`);
+    if (this.role === 'buyer' && this._state.fundingStarted) return fail('payment under way: kept until it settles');
     this._state.reason = read.reason;
     this._to('aborted', { reason: read.reason, by: 'counterparty' });
     return { ok: true };
   }
 
   /**
-   * Expire an exchange past its terms (or open) deadline. A funded buyer
-   * expires too: the host then refunds the HTLC after its locktime.
+   * Buyer: the host refunded (or gave up) the payment for this exchange, so
+   * its ciphertexts can go. Ends a funded exchange, or one whose funding had
+   * started.
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  markRefunded () {
+    if (this.role !== 'buyer') return fail('only a buyer refunds');
+    const status = this._state.status;
+    if (status !== 'funded' && !(status === 'delivered' && this._state.fundingStarted)) return fail(`nothing to refund while ${status}`);
+    this._to('expired', { reason: 'refunded' });
+    return { ok: true };
+  }
+
+  /**
+   * Expire an exchange past its terms (or open) deadline. A buyer whose
+   * payment has started does not expire here; the host ends it with
+   * {@link markRefunded} once the HTLC is refunded.
    * @returns {boolean} whether it expired now
    */
   tick () {
@@ -948,8 +1006,10 @@ class DocumentExchange extends EventEmitter {
   }
 
   /**
-   * Persistable state. Includes the seller's secret and the buyer's
-   * ciphertexts and plaintexts: store it as sensitive.
+   * Persistable state: status, open, terms, funded and paid records, the
+   * seller's secret, and the buyer's ciphertexts (hex), with fraud, reason
+   * and history. No plaintexts. Store it as sensitive: the seller's secret
+   * opens the buyer's ciphertexts.
    * @returns {Object}
    */
   export () {
@@ -960,6 +1020,7 @@ class DocumentExchange extends EventEmitter {
       terms: this._state.terms,
       secretHex: this._state.secretHex,
       funded: this._state.funded,
+      fundingStarted: this._state.fundingStarted || null,
       paid: this._state.paid,
       ciphertexts: [...this._state.ciphertexts.entries()].map(([index, ct]) => ({ index, ciphertext: ct.toString('hex') })),
       fraud: this._state.fraud,
@@ -985,6 +1046,7 @@ class DocumentExchange extends EventEmitter {
       termsId: data.terms ? bodyId(data.terms) : null,
       secretHex: data.secretHex || null,
       funded: data.funded || null,
+      fundingStarted: Number(data.fundingStarted) || null,
       paid: !!data.paid,
       ciphertexts: new Map((data.ciphertexts || []).map((c) => [Number(c.index), Buffer.from(c.ciphertext, 'hex')])),
       fraud: data.fraud || null,

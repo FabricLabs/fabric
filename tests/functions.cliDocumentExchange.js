@@ -666,4 +666,32 @@ describe('@fabric/core/functions/contractSidechainLocal path hardening', functio
     const again = local.ensureLocalContractChain(root, id);
     assert.strictEqual(again.created, false);
   });
+
+  it('buys a free exchange listing over document exchanges and refuses priced ones', function () {
+    const opened = [];
+    const peer = {
+      _state: { content: { documents: {}, documentRates: {} } },
+      settings: {},
+      openDocumentExchange (seller, opts) { opened.push({ seller, opts }); return { ok: true, exchangeId: `x${opened.length}` }; }
+    };
+    const exchange = new CliDocumentExchange({
+      getPeer: () => peer,
+      getFilesystem: () => null,
+      getSettings: () => ({ network: 'regtest' }),
+      getNetworkName: () => 'regtest'
+    });
+    const DocumentExchange = require('../types/documentExchange');
+    let offers = [{ documentId: 'doc', exchange: true, sellerAddress: 's:1', sellerId: 's', rateSats: 0, blobTotal: DocumentExchange.MAX_EXCHANGE_BLOBS + 1 }];
+    exchange.offerBook = { listOffers: () => offers, rankOffers: (o) => o };
+    const out = exchange.buy('doc');
+    assert.ok(out.ok, out.error);
+    assert.strictEqual(opened.length, 2);
+    assert.ok(opened.every((o) => o.opts.rail === 'free' && o.opts.maxSats === 0));
+
+    offers = [Object.assign({}, offers[0], { rateSats: 1000 })];
+    const priced = exchange.buy('doc');
+    assert.strictEqual(priced.ok, false);
+    assert.match(priced.error, /market agent/);
+    assert.strictEqual(opened.length, 2);
+  });
 });

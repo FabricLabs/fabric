@@ -312,6 +312,61 @@ describe('services/market (negotiated exchanges)', function () {
     assert.ok(restored.audit().ok);
   });
 
+  it('exports opened parts so a restart still assembles the document', async function () {
+    const m = exchangeMarket({ rateSats: 0 });
+    m.market.want('doc');
+    // Hold back the last blob's open so the document stays partial.
+    const want = m.market._state.content.wants.doc;
+    want.blobTotal = 3;
+    m.market._parts.set('doc', new Map([[0, Buffer.from('a')], [1, Buffer.from('b')]]));
+    const snap = JSON.parse(JSON.stringify(m.market.export()));
+    assert.strictEqual(snap.parts[0].blobs.length, 2);
+    const restored = new Market({ tickMs: 0 }).import(snap);
+    const assembled = [];
+    restored.on('documentAssembled', (ev) => assembled.push(ev));
+    restored._parts.get('doc').set(2, Buffer.from('c'));
+    restored._maybeAssemble('doc');
+    await flush();
+    assert.strictEqual(assembled.length, 1);
+    assert.strictEqual(assembled[0].buffer.toString(), 'abc');
+  });
+
+  it('a want forgotten while the funding lookup runs is never paid', async function () {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const m = exchangeMarket({ reveal: false, attach: { addressFunded: async () => { await gate; return null; } } });
+    m.market.want('doc');
+    await m.market.tick();
+    await flush();
+    m.market.forget('doc');
+    release();
+    await flush();
+    assert.deepStrictEqual(m.paid, []);
+    assert.strictEqual(m.market.reservedSats, 0);
+  });
+
+  it('resends a funded notice the connection refused', async function () {
+    const m = exchangeMarket({ reveal: false });
+    const conn = m.buyer.connections.alpha;
+    const write = conn._writeFabric;
+    let refuse = false;
+    conn._writeFabric = (buf) => (refuse ? false : write(buf));
+    m.buyer.on('documentExchangeDelivered', () => { refuse = true; });
+    const funded = [];
+    m.sellers.alpha.peer.on('documentExchangeFunded', (ev) => funded.push(ev));
+    m.market.want('doc');
+    await m.market.tick();
+    await flush();
+    const [s] = m.market.listSessions();
+    assert.strictEqual(s.fundedNoticePending, true);
+    assert.strictEqual(funded.length, 0);
+    refuse = false;
+    await m.market.tick();
+    await flush();
+    assert.strictEqual(funded.length, 1);
+    assert.ok(!s.fundedNoticePending);
+  });
+
   it('start/stop are idempotent and detach peer listeners', async function () {
     const m = exchangeMarket();
     const before = m.buyer.listenerCount('documentExchangeComplete');
@@ -420,6 +475,11 @@ describe('services/market (channel and credit rails)', function () {
     const first = m.market.listSessions()[0];
     assert.strictEqual(first.rail, 'credit');
     assert.match(first.error, /credit refused/);
+    const want = m.market.listWants()[0];
+    assert.ok(!(want.failedSellers || []).includes('alpha'), 'a credit refusal does not drop the seller');
+    await m.market.tick();
+    for (let i = 0; i < 10; i++) { await flush(); m.pump(); }
+    assert.ok(m.market.listSessions().slice(1).every((s) => s.rail !== 'credit'), 'later sessions use another rail');
   });
 });
 

@@ -3132,6 +3132,12 @@ class CliDocumentExchange {
     const seller = sellerArg || 'auto';
     const amount = amountArg != null ? Number(amountArg) : null;
 
+    // Exchange listings (`exchange: 1`, no per-blob hashes) are bought only
+    // through a document exchange, never a legacy purchase session.
+    const listed = this.offerBook.listOffers({ documentId: id }).filter((o) => o.exchange === true &&
+      (seller === 'auto' || o.sellerAddress === seller || o.sellerId === seller));
+    if (listed.length) return this._buyThroughExchange(id, this.offerBook.rankOffers(listed)[0] || listed[0]);
+
     const sample = this.offerBook.listOffers({ documentId: id })[0];
     const blobTotal = sample && sample.blobTotal != null ? Number(sample.blobTotal) : 0;
     if (seller === 'auto' && blobTotal > 1) {
@@ -3348,6 +3354,43 @@ class CliDocumentExchange {
         ? `Confirmed ${session.settlementId}; DocumentRequest sent to ${session.seller}. ` +
           `Awaiting verified delivery.`
         : `Confirmed locally but could not send DocumentRequest to ${session.seller}.`
+    };
+  }
+
+  /**
+   * Buy an exchange listing. A free one opens a free-rail exchange per run of
+   * `DocumentExchange.MAX_EXCHANGE_BLOBS` blobs (`Peer#openDocumentExchange`),
+   * which completes on its own. A priced one needs a funded HTLC per
+   * exchange: that is the market agent's job (`Market#want`), not this
+   * session flow, so it is refused here.
+   * @private
+   * @param {string} id
+   * @param {Object} offer
+   * @returns {ExchangeResult}
+   */
+  _buyThroughExchange (id, offer) {
+    const rate = Math.max(0, Math.floor(Number(offer.rateSats) || 0));
+    const credit = Math.max(0, Math.floor(Number(offer.creditRateSats) || 0));
+    if (rate > 0 || credit > 0) {
+      return { ok: false, error: `${id} is sold through a document exchange: buy it with the market agent (Market#want), which funds each exchange HTLC` };
+    }
+    const peer = this._peer();
+    if (!peer || typeof peer.openDocumentExchange !== 'function') return { ok: false, error: 'no Peer to open a document exchange' };
+    const DocumentExchange = require('./documentExchange');
+    const blobTotal = Math.max(1, Math.floor(Number(offer.blobTotal) || 1));
+    const size = DocumentExchange.MAX_EXCHANGE_BLOBS;
+    const exchanges = [];
+    for (let start = 0; start < blobTotal; start += size) {
+      const blobs = [];
+      for (let i = start; i < Math.min(blobTotal, start + size); i++) blobs.push(i);
+      const r = peer.openDocumentExchange(offer.sellerAddress, { documentId: id, blobs, maxSats: 0, rail: 'free' });
+      if (!r || !r.ok) return { ok: false, error: `could not open a document exchange: ${(r && r.error) || 'unknown'}`, exchanges };
+      exchanges.push(r.exchangeId);
+    }
+    return {
+      ok: true,
+      exchanges,
+      message: `{bold}Document exchange{/bold} ${id}: ${exchanges.length} free exchange(s) opened with ${offer.sellerAddress}`
     };
   }
 

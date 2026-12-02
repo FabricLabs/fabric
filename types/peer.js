@@ -1136,6 +1136,9 @@ class Peer extends Service {
      * relayed or gossiped. Bounded by `documentExchanges.maxOpen` (and per peer).
      */
     this._documentExchanges = new Map();
+    // Overdue, unsettled credit exchanges (sellers): out of the admission
+    // count, still confirmable when a late transfer arrives.
+    this._creditReceivables = new Map();
     this._pendingDocumentRequestSeq = 0;
     /** Private reverse routes for rewritten DocumentRequests (never gossiped). */
     this._documentRelayRoutes = Object.create(null);
@@ -1463,6 +1466,11 @@ class Peer extends Service {
     const host = connectionHost(originName);
     const ipKey = isLoopbackHost(host) ? null : peerIpKey(host);
     if (ipKey) this._peerBans.set(`ip:${ipKey}`, entry);
+    // A connection keyed by hostname: hold the address it actually reached.
+    const conn = this.connections && this.connections[originName];
+    const remote = conn && conn.remoteAddress ? String(conn.remoteAddress) : '';
+    const remoteKey = remote && !isLoopbackHost(remote) ? peerIpKey(remote) : null;
+    if (remoteKey) this._peerBans.set(`ip:${remoteKey}`, entry);
     const peerId = (this._addressToId && this._addressToId[originName]) || null;
     const reg = (this._state.peers && (this._state.peers[peerId] || this._state.peers[originName])) || null;
     const pk = normalizePeerPubkeyHex(
@@ -2942,6 +2950,14 @@ class Peer extends Service {
 
       // Set up the NOISE socket
       const dialHost = opts && opts.address && net.isIP(String(opts.address)) ? String(opts.address) : host;
+      // The connection key stays the name; a ban on the address it resolved to still holds.
+      if (dialHost !== host && !isLoopbackHost(dialHost)) {
+        const ipKey = peerIpKey(dialHost);
+        const ban = ipKey ? this._peerBans.get(`ip:${ipKey}`) : null;
+        if (ban && ban.until > Date.now()) {
+          throw new Error(`refusing to dial ${target}: ${dialHost} is banned`);
+        }
+      }
       socket = net.createConnection(url.port || P2P_PORT, dialHost);
     } catch (err) {
       if (this._outboundDialTargets) this._outboundDialTargets.delete(target);
@@ -3345,8 +3361,22 @@ class Peer extends Service {
    */
   _markLearnedTarget (canonical, learned) {
     if (!this._learnedTargets) this._learnedTargets = new Map();
-    if (learned) this._learnedTargets.set(canonical, learned.origin != null ? String(learned.origin) : null);
-    else if (this._learnedTargets.delete(canonical)) this._upsertPeerRegistry(canonical, { address: canonical, learned: null });
+    if (learned) {
+      this._learnedTargets.set(canonical, learned.origin != null ? String(learned.origin) : null);
+      return;
+    }
+    this._learnedTargets.delete(canonical);
+    // Clear the mark from every registry row for this endpoint: after a
+    // session opens the row is keyed by Fabric id, not address.
+    const registry = this._state.peers || {};
+    let changed = false;
+    for (const [key, entry] of Object.entries(registry)) {
+      if (!entry || !entry.learned) continue;
+      if (key !== canonical && entry.address !== canonical) continue;
+      registry[key] = Object.assign({}, entry, { learned: null });
+      changed = true;
+    }
+    if (changed) this._savePeerRegistry();
   }
 
   /**
@@ -5710,6 +5740,19 @@ class Peer extends Service {
     for (const [id, row] of this._documentExchanges) {
       row.exchange.tick();
       if (finished.includes(row.exchange.status) && !row.keep) this._documentExchanges.delete(id);
+      else if (this._creditOverdue(row)) {
+        // Revealed on credit, never settled, past its deadline: it no longer
+        // holds an exchange slot, but stays a receivable the host can still
+        // confirm (`confirmDocumentExchangeCredit`) when a transfer arrives.
+        this._documentExchanges.delete(id);
+        this._creditReceivables.set(id, row);
+        this.emit('documentExchangeCreditOverdue', { exchangeId: id, priceSats: row.exchange.priceSats, origin: row.peer });
+      }
+    }
+    const maxReceivables = this._exchangeLimits().maxOpen * 4;
+    for (const id of this._creditReceivables.keys()) {
+      if (this._creditReceivables.size <= maxReceivables) break;
+      this._creditReceivables.delete(id);
     }
     const { maxOpen, maxPerPeer } = this._exchangeLimits();
     if (this._documentExchanges.size >= maxOpen) return false;
@@ -5719,16 +5762,37 @@ class Peer extends Service {
   }
 
   /**
+   * A seller's credit exchange, revealed but unsettled past its deadline.
+   * @private
+   */
+  _creditOverdue (row) {
+    const ex = row.exchange;
+    if (row.role !== 'seller' || ex.status !== 'revealed' || !ex.terms || ex.terms.rail !== 'credit') return false;
+    return Number(ex.terms.expiresAt) <= Date.now();
+  }
+
+  /**
+   * An exchange row by id, including overdue credit receivables.
+   * @private
+   */
+  _exchangeRowById (exchangeId) {
+    const id = String(exchangeId || '').toLowerCase();
+    return this._documentExchanges.get(id) || (this._creditReceivables && this._creditReceivables.get(id)) || null;
+  }
+
+  /**
    * Wire one exchange's outbound bodies and ciphertexts to its peer.
    * @private
    */
   _bindExchange (exchange, peerAddress, row = null) {
+    // The row's address can change when its counterparty reconnects.
+    const target = () => (row && row.peer) || peerAddress;
     exchange.on('send', (body) => {
-      const sent = this._writeExchangeFrame(peerAddress, 'DOCUMENT_EXCHANGE', body);
+      const sent = this._writeExchangeFrame(target(), 'DOCUMENT_EXCHANGE', body);
       if (row) row.lastSendOk = sent !== false;
       return sent;
     });
-    exchange.on('deliver', (d) => this._writeExchangeFrame(peerAddress, 'DOCUMENT_EXCHANGE_BLOB', {
+    exchange.on('deliver', (d) => this._writeExchangeFrame(target(), 'DOCUMENT_EXCHANGE_BLOB', {
       exchangeId: d.exchangeId,
       index: d.index,
       ciphertext: Buffer.from(d.ciphertext).toString('base64')
@@ -5737,6 +5801,22 @@ class Peer extends Service {
       const view = exchange.toJSON();
       this.emit('documentExchangeState', Object.assign({}, view, ev));
     });
+  }
+
+  /**
+   * Whether a frame from `peerAddress`, signed by `author`, belongs to an
+   * exchange. The address it was opened on matches. So does the exchange's
+   * counterparty key on another address (a reconnect from a new port, or a
+   * row restored by {@link Peer#importDocumentExchanges}); the row then
+   * follows it to that address.
+   * @private
+   */
+  _exchangeFrameFrom (row, peerAddress, author) {
+    if (row.peer === peerAddress) return true;
+    const counterparty = row.exchange.counterparty;
+    if (!author || !counterparty || Key.pubkeyXOnly(counterparty) !== author) return false;
+    row.peer = peerAddress;
+    return true;
   }
 
   /** @private */
@@ -5761,7 +5841,7 @@ class Peer extends Service {
     if (!peerAddress || !author) return;
     if (wireType === 'DOCUMENT_EXCHANGE_BLOB') {
       const row = this._documentExchanges.get(String(body.exchangeId || '').toLowerCase());
-      if (!row || row.role !== 'buyer' || row.peer !== peerAddress) return;
+      if (!row || row.role !== 'buyer' || !this._exchangeFrameFrom(row, peerAddress, author)) return;
       let ciphertext;
       try { ciphertext = Buffer.from(String(body.ciphertext || ''), 'base64'); } catch (_) { return; }
       const out = row.exchange.receiveBlob({ index: body.index, ciphertext });
@@ -5781,8 +5861,8 @@ class Peer extends Service {
       if (this._documentExchanges.has(exchangeId)) return;
       return this._answerDocumentExchange(body, peerAddress);
     }
-    const row = this._documentExchanges.get(exchangeId);
-    if (!row || row.peer !== peerAddress) return;
+    const row = this._exchangeRowById(exchangeId);
+    if (!row || !this._exchangeFrameFrom(row, peerAddress, author)) return;
     const ex = row.exchange;
     if (body.type === T.ABORT) {
       if (ex.receiveAbort(body).ok) this.emit('documentExchangeAborted', { exchangeId, by: 'counterparty', reason: body.reason || '' });
@@ -5845,6 +5925,11 @@ class Peer extends Service {
     const open = read.open;
     const doc = this._getSealedBlobDocument(open.documentId);
     if (!doc) return abortRaw('document not held');
+    // Every requested blob, before any hook runs (a refused open must not
+    // leave credit reserved).
+    for (const index of open.blobs) {
+      if (!doc.blob(index) || !doc.bytesFor(index) || !doc.keyFor(index)) return abortRaw(`blob ${index} is not held`);
+    }
     const rate = this._sealedBlobPriceSats(open.documentId);
     const credit = this._sealedBlobCreditTerms(open.documentId);
     // A credit-only listing (no base rate) is priced, never free.
@@ -5996,11 +6081,28 @@ class Peer extends Service {
     const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
     if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
     try {
+      row.lastSendOk = undefined;
       row.exchange.markFunded(details);
-      return { ok: true };
     } catch (err) {
       return { ok: false, error: err.message };
     }
+    // Recorded either way; a refused send is retried with resendDocumentExchangeFunded.
+    if (row.lastSendOk === false) return { ok: false, recorded: true, error: 'funded notice not sent (connection refused the frame)' };
+    return { ok: true, recorded: true };
+  }
+
+  /**
+   * Buyer: send a recorded funded notice again (after a refused send or a
+   * reconnect).
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  resendDocumentExchangeFunded (exchangeId) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    row.lastSendOk = undefined;
+    if (!row.exchange.resendFunded()) return { ok: false, error: `no funded notice while ${row.exchange.status}` };
+    return row.lastSendOk === false ? { ok: false, error: 'funded notice not sent (connection refused the frame)' } : { ok: true };
   }
 
   /**
@@ -6016,15 +6118,42 @@ class Peer extends Service {
   }
 
   /**
+   * Buyer: a payment for this exchange is about to start. Checks
+   * {@link Peer#canFundDocumentExchange}; from then on the deadline no longer
+   * expires it, so a payment that confirms late is still recorded. End it
+   * with {@link Peer#refundDocumentExchange} if the HTLC is refunded.
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  beginDocumentExchangeFunding (exchangeId) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    return row.exchange.beginFunding();
+  }
+
+  /**
+   * Buyer: the payment for this exchange was refunded (or abandoned); end
+   * it and drop its ciphertexts.
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  refundDocumentExchange (exchangeId) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    return row.exchange.markRefunded();
+  }
+
+  /**
    * Seller on the credit rail: the ledger shows the buyer's transfer for
    * this exchange; complete it.
    * @param {string} exchangeId
    * @returns {{ ok: boolean, error: (string|undefined) }}
    */
   confirmDocumentExchangeCredit (exchangeId) {
-    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    const row = this._exchangeRowById(exchangeId);
     if (!row || row.role !== 'seller') return { ok: false, error: 'unknown exchange' };
     const out = row.exchange.confirmCredit();
+    if (out.ok && this._creditReceivables) this._creditReceivables.delete(row.exchange.exchangeId);
     if (out.ok) this.emit('documentExchangeCreditSettled', { exchangeId: row.exchange.exchangeId, origin: row.peer });
     return out;
   }
@@ -6098,7 +6227,8 @@ class Peer extends Service {
       if (row.role !== 'seller' || row.exchange.paymentHashHex !== ph) continue;
       const ex = row.exchange;
       if (opts.amountSats != null) {
-        if (Number(opts.amountSats) < ex.priceSats) return null;
+        const amount = Number(opts.amountSats);
+        if (!Number.isSafeInteger(amount) || amount < 0 || !Number.isSafeInteger(ex.priceSats) || amount < ex.priceSats) return null;
         if (['quoted', 'funded', 'revealed', 'complete'].includes(ex.status)) return ex.export().secretHex;
         return null;
       }
@@ -6118,7 +6248,7 @@ class Peer extends Service {
   exportDocumentExchanges () {
     const finished = ['complete', 'fraud', 'aborted', 'expired'];
     const exchanges = [];
-    for (const row of this._documentExchanges.values()) {
+    for (const row of [...this._documentExchanges.values(), ...this._creditReceivables.values()]) {
       if (finished.includes(row.exchange.status)) continue;
       exchanges.push({ peer: row.peer, created: row.created, state: row.exchange.export() });
     }
@@ -6127,8 +6257,8 @@ class Peer extends Service {
 
   /**
    * Restore exchanges from {@link Peer#exportDocumentExchanges}. Each one is
-   * rebound to its peer address; frames for it are handled again once that
-   * peer is connected under the same address.
+   * bound to its saved address, and follows its counterparty to a new address
+   * when a frame signed by the counterparty key arrives from there.
    * @param {Object} snapshot
    * @returns {number} exchanges restored
    */
@@ -6140,8 +6270,9 @@ class Peer extends Service {
         const exchange = DocumentExchange.import(item.state, { key: this._exchangeKey() });
         const id = exchange.exchangeId;
         if (!id || this._documentExchanges.has(id)) continue;
-        this._documentExchanges.set(id, { exchange, role: exchange.role, peer: String(item.peer), created: Number(item.created) || Date.now() });
-        this._bindExchange(exchange, String(item.peer));
+        const row = { exchange, role: exchange.role, peer: String(item.peer), created: Number(item.created) || Date.now() };
+        this._documentExchanges.set(id, row);
+        this._bindExchange(exchange, row.peer, row);
         n++;
       } catch (err) {
         this.emit('warning', `[FABRIC:PEER] could not restore a document exchange: ${err.message}`);
@@ -6155,7 +6286,9 @@ class Peer extends Service {
    * @returns {Object[]}
    */
   listDocumentExchanges () {
-    return [...this._documentExchanges.values()].map((row) => Object.assign({ peer: row.peer }, row.exchange.toJSON()));
+    const open = [...this._documentExchanges.values()].map((row) => Object.assign({ peer: row.peer }, row.exchange.toJSON()));
+    const overdue = [...this._creditReceivables.values()].map((row) => Object.assign({ peer: row.peer, creditOverdue: true }, row.exchange.toJSON()));
+    return open.concat(overdue);
   }
 
   /**
@@ -7818,7 +7951,8 @@ class Peer extends Service {
       for (const candidate of this.settings.peers) {
         this.emit('debug', `[FABRIC:PEER] Connecting to peer: ${candidate}`);
         try {
-          this._connect(candidate);
+          // Configured by the operator: trusted, whatever was learned before.
+          this._connect(candidate, { trusted: true });
           this.emit('debug', `[FABRIC:PEER] Connection attempt initiated for: ${candidate}`);
         } catch (error) {
           this.emit('error', `[FABRIC:PEER] Failed to initiate connection to ${candidate}: ${error.message}`);

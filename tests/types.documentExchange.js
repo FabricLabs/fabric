@@ -245,6 +245,55 @@ describe('@fabric/core/types/documentExchange', function () {
       assert.strictEqual(late.seller.tick(), true);
     });
 
+    it('keeps a payment begun before the deadline: recorded late, never expired by the clock', function () {
+      const m = setup();
+      run(m, 'htlc', 3000);
+      for (const d of m.deliveries) m.buyer.receiveBlob(d);
+      assert.ok(m.buyer.beginFunding().ok);
+      assert.strictEqual(m.buyer.canFund().ok, false, 'a second payment does not start');
+      m.advance(DocumentExchange.MAX_EXCHANGE_TTL_MS + 1);
+      assert.strictEqual(m.buyer.tick(), false, 'the deadline is not proof of a refund');
+      assert.strictEqual(m.buyer.status, 'delivered');
+      assert.strictEqual(m.buyer.abort('late'), null, 'no abort while the payment is out');
+      m.buyer.markFunded({ txid: 'ab'.repeat(32), vout: 0 });
+      assert.strictEqual(m.buyer.status, 'funded');
+      assert.strictEqual(m.buyer.tick(), false);
+      // The seller's claim reveals the secret: the blobs still open.
+      const out = m.buyer.receiveSecret({ secretHex: m.seller.export().secretHex });
+      assert.ok(out.ok && out.blobs, out.error);
+      assert.strictEqual(m.buyer.status, 'complete');
+    });
+
+    it('ends a begun payment only when the host records the refund, and keeps the mark across export', function () {
+      const m = setup();
+      run(m, 'htlc', 3000);
+      for (const d of m.deliveries) m.buyer.receiveBlob(d);
+      assert.ok(m.buyer.beginFunding().ok);
+      const back = DocumentExchange.import(m.buyer.export(), { key: m.buyerKey, now: m.now });
+      assert.strictEqual(back.fundingStarted, true);
+      m.advance(DocumentExchange.MAX_EXCHANGE_TTL_MS + 1);
+      assert.strictEqual(back.tick(), false);
+      assert.ok(back.markRefunded().ok);
+      assert.strictEqual(back.status, 'expired');
+      assert.strictEqual(setup().buyer.markRefunded().ok, false, 'nothing to refund before funding');
+    });
+
+    it('resends the same signed funded notice', function () {
+      const m = setup();
+      run(m, 'htlc', 3000);
+      for (const d of m.deliveries) m.buyer.receiveBlob(d);
+      const first = m.buyer.markFunded({ txid: 'cd'.repeat(32), vout: 1 });
+      assert.deepStrictEqual(m.buyer.resendFunded(), first);
+      assert.strictEqual(setup().buyer.resendFunded(), null);
+    });
+
+    it('documents a snapshot with no plaintexts', function () {
+      const m = setup();
+      run(m, 'htlc', 3000);
+      for (const d of m.deliveries) m.buyer.receiveBlob(d);
+      assert.ok(!('plaintexts' in m.buyer.export()));
+    });
+
     it('a seller refuses an open for blobs it does not hold', function () {
       const m = setup();
       const open = m.buyer.start({ documentId: 'doc', blobs: [0, 99], maxSats: 5000, rail: 'htlc' });

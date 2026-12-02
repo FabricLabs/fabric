@@ -238,7 +238,8 @@ class Market extends Service {
     this._channelsBound = null;
     // seller-scoped dedupe key → settlementId of the session that may have paid it
     this.paidSettlements = new Map();
-    // documentId → Map(blobIndex → plaintext): opened blobs until the document is whole (memory only)
+    // documentId → Map(blobIndex → plaintext): opened blobs until the document
+    // is whole. Saved in `export()`, so blobs already paid for survive a restart.
     this._parts = new Map();
 
     this._state.content = {
@@ -386,6 +387,61 @@ class Market extends Service {
     const rate = Math.max(0, Math.floor(Number(offer.rateSats) || 0));
     const credit = this._creditFor(offer);
     return credit && (rate === 0 || credit.rateSats <= rate) ? credit.rateSats : rate;
+  }
+
+  /**
+   * The rail and price for `count` blobs from `offer`, the same choice
+   * {@link Market#openSession} makes. Credit is used only while the channel
+   * has room for it (after `owedSats` already planned on that channel) and
+   * the seller has not refused this want credit.
+   * @private
+   * @param {Object} want
+   * @param {Object} offer
+   * @param {number} count blobs
+   * @param {Map<string, number>} [planned] credit already planned per channel id
+   * @returns {{ rail: (string|null), amountSats: number, credit: (Object|null), channel: (Object|null), error: (string|undefined) }}
+   */
+  _railFor (want, offer, count, planned = null) {
+    const rate = Math.max(0, Math.floor(Number(offer.rateSats) || 0));
+    const refused = want && Array.isArray(want.creditRefused) && want.creditRefused.includes(String(offer.sellerId || offer.sellerAddress || ''));
+    const credit = refused ? null : this._creditFor(offer);
+    const plannedOwed = credit && planned ? (planned.get(String(credit.channel.channelId)) || 0) : 0;
+    const onCredit = !!credit && (rate === 0 || credit.rateSats <= rate) &&
+      credit.rateSats * count + this._creditOwed(credit.channel) + plannedOwed <= this._creditRoom(credit.channel);
+    if (onCredit) return { rail: 'credit', amountSats: credit.rateSats * count, credit, channel: null };
+    if (rate === 0) {
+      // A credit-only listing is priced, never free.
+      if (Math.floor(Number(offer.creditRateSats) || 0) > 0) return { rail: null, amountSats: 0, credit: null, channel: null, error: 'credit unavailable for a credit-only listing' };
+      return { rail: 'free', amountSats: 0, credit: null, channel: null };
+    }
+    const amountSats = rate * count;
+    const channel = this._channelFor(offer, amountSats);
+    return { rail: channel ? 'channel' : 'htlc', amountSats, credit: null, channel };
+  }
+
+  /**
+   * Price of buying `indexes` from `offer` in runs of
+   * `DocumentExchange.MAX_EXCHANGE_BLOBS`, each on the rail it would use.
+   * @private
+   * @returns {{ costSats: number, groups: Array<{ indexes: number[], rail: (string|null), amountSats: number }>, error: (string|undefined) }}
+   */
+  _planGroups (want, offer, indexes) {
+    const size = DocumentExchange.MAX_EXCHANGE_BLOBS;
+    const planned = new Map();
+    const groups = [];
+    let costSats = 0;
+    for (let i = 0; i < indexes.length; i += size) {
+      const group = indexes.slice(i, i + size);
+      const r = this._railFor(want, offer, group.length, planned);
+      if (!r.rail) return { costSats, groups, error: r.error };
+      if (r.rail === 'credit') {
+        const id = String(r.credit.channel.channelId);
+        planned.set(id, (planned.get(id) || 0) + r.amountSats);
+      }
+      groups.push({ indexes: group, rail: r.rail, amountSats: r.amountSats });
+      costSats += r.amountSats;
+    }
+    return { costSats, groups };
   }
 
   /**
@@ -909,8 +965,9 @@ class Market extends Service {
     if (Number(offer.blobTotal) && Number(offer.blobTotal) !== blobTotal) return { ok: false, error: 'seller lists another blob count' };
     const indexes = [];
     for (let i = 0; i < blobTotal; i++) if (!this._blobCovered(id, i)) indexes.push(i);
-    const costSats = indexes.length * this._priceOf(offer);
-    return { ok: true, offer, indexes, costSats, blobTotal };
+    const priced = this._planGroups(want, offer, indexes);
+    if (priced.error) return { ok: false, error: priced.error };
+    return { ok: true, offer, indexes, costSats: priced.costSats, groups: priced.groups, blobTotal };
   }
 
   /**
@@ -1011,6 +1068,7 @@ class Market extends Service {
         continue;
       }
       try {
+        planned.capSats = cap;
         const opened = await this.purchasePlan(want, planned);
         summary.opened += opened.length;
       } catch (e) {
@@ -1078,9 +1136,22 @@ class Market extends Service {
   async purchasePlan (want, planned) {
     const sessions = [];
     const size = DocumentExchange.MAX_EXCHANGE_BLOBS;
+    const cap = Number.isFinite(Number(planned.capSats)) ? Number(planned.capSats) : Infinity;
+    let committed = 0;
     for (let i = 0; i < planned.indexes.length; i += size) {
-      const session = this.openSession(want, planned.offer, planned.indexes.slice(i, i + size), planned.blobTotal);
-      if (session) sessions.push(session);
+      const group = planned.indexes.slice(i, i + size);
+      // The rail can differ from the plan (credit room used meanwhile): check
+      // the price it will really reserve against what is left of the cap.
+      const r = this._railFor(want, planned.offer, group.length);
+      if (!r.rail || committed + r.amountSats > cap) {
+        want.lastError = r.rail ? `plan would cost ${committed + r.amountSats} sats > cap ${cap}` : r.error;
+        break;
+      }
+      const session = this.openSession(want, planned.offer, group, planned.blobTotal);
+      if (session) {
+        sessions.push(session);
+        committed += session.amountSats;
+      }
     }
     if (!sessions.length) return sessions;
     want.status = 'buying';
@@ -1102,17 +1173,12 @@ class Market extends Service {
   openSession (want, offer, blobIndexes, blobTotal) {
     const indexes = (Array.isArray(blobIndexes) ? blobIndexes : [blobIndexes]).map(Number).sort((a, b) => a - b);
     if (!indexes.length) return null;
-    const rate = Math.max(0, Math.floor(Number(offer.rateSats) || 0));
-    const credit = rate > 0 ? this._creditFor(offer) : null;
-    const onCredit = !!credit && credit.rateSats <= rate && credit.rateSats * indexes.length + this._creditOwed(credit.channel) <= this._creditRoom(credit.channel);
-    const amountSats = (onCredit ? credit.rateSats : rate) * indexes.length;
-    let rail = 'free';
-    let channel = null;
-    if (amountSats > 0 && onCredit) rail = 'credit';
-    else if (amountSats > 0) {
-      channel = this._channelFor(offer, amountSats);
-      rail = channel ? 'channel' : 'htlc';
+    const chosen = this._railFor(want, offer, indexes.length);
+    if (!chosen.rail) {
+      want.lastError = chosen.error;
+      return null;
     }
+    const { rail, amountSats, credit, channel } = chosen;
     if (rail === 'htlc' && amountSats < this._l1MinimumSats()) {
       want.lastError = `purchase of ${amountSats} sats is below the ${this._l1MinimumSats()}-sat HTLC minimum at ${this.settings.claimFeerate} sat/vB`;
       return null;
@@ -1374,7 +1440,7 @@ class Market extends Service {
    */
   async _fund (session) {
     // Never commit sats to terms that have expired (or an exchange gone).
-    if (session.exchangeId && this.peer && typeof this.peer.canFundDocumentExchange === 'function' && !session.fundingStartedAt) {
+    if (session.exchangeId && this.peer && typeof this.peer.canFundDocumentExchange === 'function' && !session.fundingStartedAt && !this._exchangeFundingBegun(session)) {
       const can = this.peer.canFundDocumentExchange(session.exchangeId);
       if (!can.ok) {
         this._abortExchange(session, 'cannot fund');
@@ -1382,6 +1448,11 @@ class Market extends Service {
       }
     }
     if (session.rail === 'channel') {
+      const begun = this._beginExchangeFunding(session);
+      if (!begun.ok) {
+        this._abortExchange(session, 'cannot fund');
+        return this._fail(session, `cannot fund: ${begun.error}`, { penalize: false });
+      }
       const r = this._settleOverChannel(session);
       if (r.status === 'offered') return this.confirm(session.settlementId, null);
       if (r.status === 'busy') {
@@ -1414,7 +1485,36 @@ class Market extends Service {
     // attempt, or a crash between pay and confirm): never pay it twice.
     const before = await this._fundingState(session);
     if (before.state === 'funded') return this._onFunded(session, before);
+    // The lookup awaited: the want may have been forgotten (its reservation
+    // released) or the terms may have expired meanwhile. Start no new payment then.
+    if (session.status === 'cancelled' || session.forgotten || this._bucketOf(session) !== 'reserved' ||
+        this._dedupeOwner(session.dedupeKey) !== session.settlementId) {
+      return session;
+    }
+    const begun = this._beginExchangeFunding(session);
+    if (!begun.ok) {
+      this._dropDedupe(session);
+      this._abortExchange(session, 'cannot fund');
+      return this._fail(session, `cannot fund: ${begun.error}`, { penalize: false });
+    }
     return this._payOnce(session);
+  }
+
+  /**
+   * Tell the exchange a payment is starting, so its deadline no longer ends
+   * it before the payment settles. A retried payment was begun already.
+   * @private
+   */
+  _beginExchangeFunding (session) {
+    if (!session.exchangeId || !this.peer || typeof this.peer.beginDocumentExchangeFunding !== 'function') return { ok: true };
+    if (this._exchangeFundingBegun(session)) return { ok: true };
+    return this.peer.beginDocumentExchangeFunding(session.exchangeId);
+  }
+
+  /** @private */
+  _exchangeFundingBegun (session) {
+    const row = session.exchangeId && this.peer && this.peer._documentExchanges && this.peer._documentExchanges.get(session.exchangeId);
+    return !!(row && row.exchange && row.exchange.fundingStarted);
   }
 
   /**
@@ -1550,6 +1650,8 @@ class Market extends Service {
       : { txid: session.txid || undefined, vout: session.fundingVout != null ? Number(session.fundingVout) : undefined };
     let sent = null;
     try { sent = this.peer && session.exchangeId ? this.peer.fundDocumentExchange(session.exchangeId, details) : null; } catch (e) { sent = { ok: false, error: errorMessage(e) }; }
+    // Not sent (refused frame, no connection): resent on each tick until it goes out.
+    session.fundedNoticePending = !!(session.exchangeId && sent && sent.recorded && !sent.ok);
     if (!sent || !sent.ok) this.emit('debug', `[MARKET] could not report funding for ${settlementId}: ${(sent && sent.error) || 'no exchange'}`);
     this.emit('sessionConfirmed', session);
     this.commit();
@@ -1909,7 +2011,20 @@ class Market extends Service {
   _onExchangeEnded (ev, how) {
     const session = ev && this._sessionForExchange(ev.exchangeId);
     if (!session || session.status !== 'quote_pending') return;
-    this._fail(session, `exchange ${how}: ${ev.reason || ev.error || 'no reason'}`);
+    const reason = String(ev.reason || ev.error || 'no reason');
+    if (session.rail === 'credit' && /credit refused|no credit on this document/i.test(reason)) {
+      // Refusing credit is not failing to deliver: the seller's other rails
+      // stay open for this want.
+      const want = ownRecord(this._state.content.wants, session.documentId);
+      if (want) {
+        if (!Array.isArray(want.creditRefused)) want.creditRefused = [];
+        if (!want.creditRefused.includes(session.sellerId)) want.creditRefused.push(session.sellerId);
+      }
+      this._fail(session, `exchange ${how}: ${reason}`, { penalize: false });
+      this.commit();
+      return;
+    }
+    this._fail(session, `exchange ${how}: ${reason}`);
     this.commit();
   }
 
@@ -1922,6 +2037,7 @@ class Market extends Service {
    * @private
    */
   _sweepTimeouts () {
+    this._resendFundedNotices();
     const timeout = Math.max(0, Number(this.settings.deliveryTimeoutMs) || 0);
     if (!timeout) return;
     const now = this._now();
@@ -1941,6 +2057,21 @@ class Market extends Service {
       } else {
         this._fail(s, 'delivery timed out', { penalize: false });
       }
+    }
+  }
+
+  /**
+   * Resend funded notices that did not go out, so a lost notice does not
+   * stall a paid delivery until its timeout.
+   * @private
+   */
+  _resendFundedNotices () {
+    if (!this.peer || typeof this.peer.resendDocumentExchangeFunded !== 'function') return;
+    for (const s of Object.values(this._state.content.sessions)) {
+      if (s.status !== 'delivery_pending' || !s.fundedNoticePending || !s.exchangeId) continue;
+      let r = null;
+      try { r = this.peer.resendDocumentExchangeFunded(s.exchangeId); } catch (_) {}
+      if (r && r.ok) s.fundedNoticePending = false;
     }
   }
 
@@ -2072,6 +2203,9 @@ class Market extends Service {
     this._moveBudget(session, 'released');
     session.status = 'refunded';
     session.completedAt = this._now();
+    if (session.exchangeId && this.peer && typeof this.peer.refundDocumentExchange === 'function') {
+      try { this.peer.refundDocumentExchange(session.exchangeId); } catch (_) {}
+    }
     this.book.recordRefund(session.sellerId);
     this._wantBack(session, session.error || 'refunded');
     this.emit('sessionRefunded', session);
@@ -2192,6 +2326,12 @@ class Market extends Service {
       sessions: c.sessions,
       completed: c.completed,
       paidSettlements: Array.from(this.paidSettlements.entries()),
+      // Opened blobs of documents not yet whole (plaintext the buyer paid
+      // for): store the snapshot as private.
+      parts: Array.from(this._parts.entries()).map(([documentId, parts]) => ({
+        documentId,
+        blobs: Array.from(parts.entries()).map(([index, plaintext]) => ({ index, plaintext: Buffer.from(plaintext).toString('base64') }))
+      })),
       telemetry: this.book.exportTelemetry()
     };
   }
@@ -2212,6 +2352,20 @@ class Market extends Service {
     if (snapshot.completed && typeof snapshot.completed === 'object') c.completed = snapshot.completed;
     if (Array.isArray(snapshot.paidSettlements)) {
       this.paidSettlements = new Map(snapshot.paidSettlements.map((e) => (Array.isArray(e) ? [String(e[0]), e[1] || null] : [String(e), null])));
+    }
+    if (Array.isArray(snapshot.parts)) {
+      // Blobs opened before the restart: the next batch assembles with them
+      // instead of planning (and paying for) them again.
+      for (const entry of snapshot.parts) {
+        if (!entry || !ownRecord(c.wants, String(entry.documentId))) continue;
+        const parts = new Map();
+        for (const b of Array.isArray(entry.blobs) ? entry.blobs : []) {
+          const index = Number(b && b.index);
+          if (!Number.isSafeInteger(index) || index < 0 || typeof b.plaintext !== 'string') continue;
+          parts.set(index, Buffer.from(b.plaintext, 'base64'));
+        }
+        if (parts.size) this._parts.set(String(entry.documentId), parts);
+      }
     }
     c.reservedSats = 0;
     c.lockedSats = 0;
@@ -2234,6 +2388,7 @@ class Market extends Service {
     if (snapshot.telemetry) this.book.importTelemetry(snapshot.telemetry);
     this._reconcileChannels();
     this._checkBudget();
+    for (const documentId of Array.from(this._parts.keys())) this._maybeAssemble(documentId);
     return this;
   }
 }
