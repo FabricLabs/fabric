@@ -303,6 +303,7 @@ describe('@fabric/core/types/passport', function () {
       disclose: ['wallet'],
       wallet: desk.wallet,
       device: DEVICE.pubkey,
+      identity: 'main',
       now: NOW + 300
     }, desk.identity.key);
     const v = verifyAssertion(a.uri, expected(c));
@@ -544,7 +545,7 @@ describe('@fabric/core/types/passport peer sessions (v3)', function () {
     const v = verifyAssertion(a.uri, expected(challenge));
     assert.strictEqual(v.ok, true, v.error);
     assert.strictEqual(v.sessionKey, SESSION.pubkey);
-    assert.strictEqual(v.device, PASSPORT_KEY.pubkey);
+    assert.strictEqual(v.device, null, 'a pairwise answer does not name the asking device');
 
     // The same grant does not cover another peer, or a site sign-in.
     const elsewhere = handshake({ peerKey: IMPOSTOR }).challenge;

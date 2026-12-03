@@ -1651,6 +1651,15 @@ class CLI extends FabricShell {
     if (maxSatsArg != null && /^\d+$/.test(String(maxSatsArg))) {
       opts.maxSats = Number(maxSatsArg);
     }
+    // A document some peer lists for exchange (free or priced) is fetched the
+    // way /buy fetches it: one protocol, each chunk checked as it arrives.
+    const listed = this.offerBook && typeof this.offerBook.listOffers === 'function'
+      ? this.offerBook.listOffers({ documentId }).filter((o) => o.exchange === true &&
+        (!directedPeer || o.sellerAddress === directedPeer || o.sellerId === directedPeer))
+      : [];
+    if (listed.length) {
+      return this._applyExchangeResult(this.documentExchange.buy(documentId, directedPeer || 'auto', opts.maxSats != null ? opts.maxSats : null));
+    }
     const ok = this.node.requestDocument(documentId, directedPeer, opts);
     if (!ok) {
       return this._appendError(`Could not send DocumentRequest${directedPeer ? ` to ${directedPeer}` : ''}.`);
@@ -3186,8 +3195,8 @@ class CLI extends FabricShell {
           `  /publish <id> <rateSats> - Gossip document (+ optional sat ask)\n` +
           `  /inventory [peer] [btc] - Local catalog, or request a peer's inventory\n` +
           `  /offers [id]   - Ranked sale offers (price/latency/score)\n` +
-          `  /buy <id> [seller|auto] [sats] - Open L1 purchase session\n` +
-          `  /confirm <settlementId> <txid> - Verify pay + request delivery\n` +
+          `  /buy <id> [seller|auto] [maxSats] - Fetch a listed document by exchange (free or paid)\n` +
+          `  /confirm <settlementId> <txid> - Verify an exchange (or legacy) payment\n` +
           `  /refunds [filter] - List outstanding / failed / mature refunds\n` +
           `  /refund <id> [addr] [feeSats] - Buyer refund after HTLC locktime\n` +
           `  /request <id> [peer] [maxSats] - Ask for a document (seller /approve)\n` +

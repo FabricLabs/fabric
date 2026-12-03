@@ -171,6 +171,26 @@ function originName (origin) {
   return String(origin);
 }
 
+/**
+ * Whether an offer is from the named seller: its id, its address, or its
+ * public key (compressed or x-only).
+ * @param {Object} offer
+ * @param {string} seller
+ * @returns {boolean}
+ * @private
+ */
+function sellerMatches (offer, seller) {
+  const want = String(seller || '').trim();
+  if (!want) return true;
+  if (String(offer.sellerId) === want || String(offer.sellerAddress) === want) return true;
+  const xOnly = (v) => {
+    const h = String(v || '').toLowerCase();
+    return /^(02|03)[0-9a-f]{64}$/.test(h) ? h.slice(2) : (/^[0-9a-f]{64}$/.test(h) ? h : null);
+  };
+  const named = xOnly(want);
+  return !!named && (named === xOnly(offer.sellerPubkey) || named === xOnly(offer.ampSignerPubkey));
+}
+
 class Market extends Service {
   /**
    * @param {Object} [settings]
@@ -807,13 +827,15 @@ class Market extends Service {
    * @param {string} documentId
    * @param {Object} [opts]
    * @param {number} [opts.blobTotal] Known blob count (else the first offer's).
-   * @param {number} [opts.maxSats] Per-document cap (defaults to `perPlanMaxSats`).
+   * @param {number} [opts.maxSats] Per-document cap (defaults to `perPlanMaxSats`);
+   * `0` buys from free listings only and spends nothing.
    * @param {string} [opts.sha256Hex] SHA-256 of the plaintext from a source
    * the buyer already trusts (a signed revision, a pinned hash). An exchange
    * proves only that the seller's committed ciphertext opens; without this
    * pin a seller could deliver other bytes under the requested id. With it,
    * an assembled document that does not match is rejected (never stored) and
    * its sellers penalized.
+   * @param {string} [opts.seller] Buy only from this seller (its id or address).
    * @returns {Object} want record
    */
   want (documentId, opts = {}) {
@@ -826,6 +848,7 @@ class Market extends Service {
       documentId: id,
       blobTotal: opts.blobTotal != null ? Math.max(1, Math.round(Number(opts.blobTotal))) : null,
       maxSats: opts.maxSats != null ? Math.max(0, Math.floor(Number(opts.maxSats))) : null,
+      seller: opts.seller != null && String(opts.seller).trim() !== '' ? String(opts.seller).trim() : null,
       status: 'wanted',
       created: this._now(),
       lastInventoryAt: 0,
@@ -936,6 +959,8 @@ class Market extends Service {
     const caps = [this.remainingSats];
     const perPlan = Math.floor(Number(this.settings.perPlanMaxSats) || 0);
     if (perPlan > 0) caps.push(perPlan);
+    // A cap of 0 means free only (S1): it never draws on the remaining budget.
+    if (want && want.maxSats === 0) return 0;
     if (want && want.maxSats != null && want.maxSats > 0) caps.push(want.maxSats);
     return Math.max(0, Math.min(...caps));
   }
@@ -950,24 +975,39 @@ class Market extends Service {
   planFor (want) {
     const id = want.documentId;
     const failed = Array.isArray(want.failedSellers) ? want.failedSellers : [];
-    const offers = this.book.listOffers({ documentId: id }).filter((o) => o.exchange === true && !failed.includes(String(o.sellerId)));
+    const freeOnly = want.maxSats === 0;
+    const offers = this.book.listOffers({ documentId: id }).filter((o) => o.exchange === true && !failed.includes(String(o.sellerId)) &&
+      (!want.seller || sellerMatches(o, want.seller)) &&
+      (!freeOnly || (Math.floor(Number(o.rateSats) || 0) === 0 && !(Number(o.creditRateSats) > 0))));
     if (!offers.length) return { ok: false, error: 'no offers' };
     const ranked = this.book.rankOffers(offers.filter((o) => {
       const rate = Math.max(0, Math.floor(Number(o.rateSats) || 0));
       return rate === 0 || rate >= 1;
     }), this.weights());
-    const offer = ranked[0];
-    if (!offer) return { ok: false, error: 'no offers' };
-    const blobTotal = want.blobTotal || Number(offer.blobTotal) || 1;
-    if (!Number.isSafeInteger(blobTotal) || blobTotal < 1 || blobTotal > MAX_DOCUMENT_BLOBS) {
-      return { ok: false, error: `blob total ${blobTotal} exceeds ${MAX_DOCUMENT_BLOBS}` };
+    if (!ranked.length) return { ok: false, error: 'no offers' };
+    // Take the best-ranked offer that prices: one whose rail is unusable here
+    // (say, credit-only with no credit channel) must not hide the rest.
+    let error = 'no offers';
+    for (const offer of ranked) {
+      const blobTotal = want.blobTotal || Number(offer.blobTotal) || 1;
+      if (!Number.isSafeInteger(blobTotal) || blobTotal < 1 || blobTotal > MAX_DOCUMENT_BLOBS) {
+        error = `blob total ${blobTotal} exceeds ${MAX_DOCUMENT_BLOBS}`;
+        continue;
+      }
+      if (Number(offer.blobTotal) && Number(offer.blobTotal) !== blobTotal) {
+        error = 'seller lists another blob count';
+        continue;
+      }
+      const indexes = [];
+      for (let i = 0; i < blobTotal; i++) if (!this._blobCovered(id, i)) indexes.push(i);
+      const priced = this._planGroups(want, offer, indexes);
+      if (priced.error) {
+        error = priced.error;
+        continue;
+      }
+      return { ok: true, offer, indexes, costSats: priced.costSats, groups: priced.groups, blobTotal };
     }
-    if (Number(offer.blobTotal) && Number(offer.blobTotal) !== blobTotal) return { ok: false, error: 'seller lists another blob count' };
-    const indexes = [];
-    for (let i = 0; i < blobTotal; i++) if (!this._blobCovered(id, i)) indexes.push(i);
-    const priced = this._planGroups(want, offer, indexes);
-    if (priced.error) return { ok: false, error: priced.error };
-    return { ok: true, offer, indexes, costSats: priced.costSats, groups: priced.groups, blobTotal };
+    return { ok: false, error };
   }
 
   /**
@@ -1476,6 +1516,14 @@ class Market extends Service {
     if (owner && owner !== session.settlementId) return this._fail(session, 'another session already paid this seller for this blob', { penalize: false });
     this.paidSettlements.set(session.dedupeKey, session.settlementId);
     if (!this._pay) {
+      // The host pays: mark the exchange funding now, or its terms can
+      // expire while the host's payment confirms and the notice is refused.
+      const begun = this._beginExchangeFunding(session);
+      if (!begun.ok) {
+        this._dropDedupe(session);
+        this._abortExchange(session, 'cannot fund');
+        return this._fail(session, `cannot fund: ${begun.error}`, { penalize: false });
+      }
       session.status = 'awaiting_funding';
       session.fundingRequestedAt = this._now();
       this.emit('fundingRequired', session);
@@ -2349,6 +2397,9 @@ class Market extends Service {
     if (snapshot.budgetSats != null) c.budgetSats = budgetOf(snapshot.budgetSats);
     if (snapshot.wants && typeof snapshot.wants === 'object') c.wants = snapshot.wants;
     if (snapshot.sessions && typeof snapshot.sessions === 'object') c.sessions = snapshot.sessions;
+    // Opened blobs belong to the state being replaced: never assemble a
+    // restored want from bytes the snapshot does not carry.
+    if ((snapshot.wants && typeof snapshot.wants === 'object') || Array.isArray(snapshot.parts)) this._parts = new Map();
     if (snapshot.completed && typeof snapshot.completed === 'object') c.completed = snapshot.completed;
     if (Array.isArray(snapshot.paidSettlements)) {
       this.paidSettlements = new Map(snapshot.paidSettlements.map((e) => (Array.isArray(e) ? [String(e[0]), e[1] || null] : [String(e), null])));

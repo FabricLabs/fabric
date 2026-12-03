@@ -148,6 +148,23 @@ describe('services/market (negotiated exchanges)', function () {
     assert.ok(m.market.audit().ok);
   });
 
+  it('a want capped at 0 buys free listings only and never draws on the budget (S1)', async function () {
+    const priced = exchangeMarket({});
+    priced.market.want('doc', { maxSats: 0 });
+    assert.strictEqual(priced.market.planCap(priced.market.listWants ? priced.market.listWants()[0] : { maxSats: 0 }), 0);
+    await priced.market.tick();
+    await flush();
+    assert.deepStrictEqual(priced.paid, []);
+    assert.strictEqual(priced.market.spentSats, 0);
+    assert.strictEqual(priced.assembled.length, 0, 'a priced listing is not bought by a free-only want');
+    const free = exchangeMarket({ rateSats: 0 });
+    free.market.want('doc', { maxSats: 0 });
+    await free.market.tick();
+    await flush();
+    assert.strictEqual(free.assembled.length, 1);
+    assert.strictEqual(free.market.spentSats, 0);
+  });
+
   it('splits a large document into exchanges of at most MAX_EXCHANGE_BLOBS blobs', async function () {
     const DocumentExchange = require('../types/documentExchange');
     const chunkBytes = 64;

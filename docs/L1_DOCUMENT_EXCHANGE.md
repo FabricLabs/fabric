@@ -26,6 +26,27 @@ Operator document exchange is standardized on the Fabric CLI packs
 | [`functions/cliContracts.js`](../functions/cliContracts.js) | Shell pack command maps |
 | `types/cli.js` | Blessed TUI adapters only (delegates to `CliDocumentExchange`) |
 
+### One protocol for free and paid documents
+
+Every published document is listed for a negotiated **document exchange**
+(`types/documentExchange`): a priced one sealed and sold on the HTLC, channel,
+or credit rail, a free one sealed too (`Peer#_publishDocument` with rate 0)
+and given on the **free** rail. The plaintext of a free document stays in the
+catalog for consent requests (`/request` … `/approve`) and direct `/send`.
+After a restart a free listing is sealed again from that plaintext.
+
+The CLI buys any exchange listing the same way: `/buy <id> [seller|auto]
+[maxSats]` (and `/request <id>` when a peer lists it) registers a want with the
+CLI's market agent (`CliDocumentExchange#market`, `services/market`). It opens
+each exchange, checks every chunk as it arrives, and stores the assembled
+document in the CLI library. A paid exchange asks to be funded
+(`Pay … sats to <HTLC address>`); pay, then `/confirm <settlementId> <txid>`,
+which checks the payment on L1 before reporting it to the seller. After the
+refund locktime, `/refund <settlementId> <address> [feeSats]` builds and
+broadcasts the HTLC refund. `maxSats` caps a paid buy (default: the listed
+price for every blob); a free buy costs nothing. Listings from peers that
+predate exchanges still fall back to a legacy purchase session.
+
 ## Naming (do not conflate)
 
 | Name | Where | Meaning |

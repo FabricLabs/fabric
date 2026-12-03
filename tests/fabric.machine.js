@@ -218,6 +218,17 @@ describe('executionProgramRunner / Machine fabric-execution', function () {
     assert.strictEqual(r.runCommitmentHex, Transaction.fromRun(r).txid);
   });
 
+  it('run commitment binds every stack item by type and value (Q2)', function () {
+    const Transaction = require('../types/transaction');
+    const txid = (stack) => Transaction.fromRun({ ok: true, accepts: true, programHash: 'aa'.repeat(32), stack, tip: stack[stack.length - 1] }).txid;
+    const tip = 'done';
+    assert.notStrictEqual(txid([{ pay: 'alice' }, tip]), txid([{ pay: 'mallory' }, tip]), 'objects differ');
+    assert.notStrictEqual(txid([1, tip]), txid(['1', tip]), 'number vs string');
+    assert.notStrictEqual(txid([[1, 2], tip]), txid(['1,2', tip]), 'array vs joined text');
+    assert.notStrictEqual(txid([Buffer.from('ff', 'hex'), tip]), txid(['ff', tip]), 'bytes vs hex text');
+    assert.strictEqual(txid([{ b: 1, a: 2 }, tip]), txid([{ a: 2, b: 1 }, tip]), 'canonical key order');
+  });
+
   it('content-addresses via Program.programHash', function () {
     const program = { version: 1, steps: [{ op: 'Push', value: 1 }] };
     const a = executionProgramFromHub(program).programHash;
@@ -887,14 +898,24 @@ describe('Fabric VM', function () {
       steps: 0
     });
     assert.strictEqual(partial.ok, false);
+    const claimedRun = crypto.createHash('sha256').update(JSON.stringify(['03'])).digest('hex');
     const forgedPatches = honest.patches.map((patch) => {
       if (patch.path === '/stack') return { op: patch.op, path: patch.path, value: ['03'] };
+      if (patch.path === '/runCommitmentHex') return { op: patch.op, path: patch.path, value: claimedRun };
       return patch;
     });
     const forged = { patches: forgedPatches };
     const verdict = Contract.verifyBlock({ parent: parent, block: forged });
     assert.strictEqual(verdict.ok, false);
-    const claimedRun = crypto.createHash('sha256').update(JSON.stringify(['03'])).digest('hex');
+    // Q1: the producer signed the forged block; only that key can be convicted.
+    const claim = Contract.signBlock({ parent, block: forged, programHash: honest.runCommitmentHex }, producer.priv);
+    const unsigned = Contract.rejectBlock({ parent, block: forged, producer: publisher.xOnly, programHash: honest.runCommitmentHex, claimedRunCommitmentHex: claimedRun, claim });
+    assert.strictEqual(unsigned.ok, false, 'a claim by one key cannot convict another');
+    const bare = Contract.rejectBlock({ parent, block: forged, producer: producer.xOnly, programHash: honest.runCommitmentHex, claimedRunCommitmentHex: claimedRun });
+    assert.strictEqual(bare.ok, false, 'an unsigned block convicts no one');
+    assert.match(bare.reason, /not signed/);
+    const otherHash = Contract.rejectBlock({ parent, block: forged, producer: producer.xOnly, programHash: 'bb'.repeat(32), claimedRunCommitmentHex: claimedRun, claim });
+    assert.strictEqual(otherHash.ok, false, 'programHash is bound by the signature');
     const deposit = Bond.buildDeposit({
       network: 'regtest',
       providerPubkey: producer.pub,
@@ -909,6 +930,7 @@ describe('Fabric VM', function () {
     const fraud = Contract.rejectBlock({
       parent: parent,
       block: forged,
+      claim,
       producer: producer.xOnly,
       programHash: honest.runCommitmentHex,
       claimedRunCommitmentHex: claimedRun,
@@ -920,7 +942,7 @@ describe('Fabric VM', function () {
     const proof = new Witness.FraudProof({
       kind: 'wrong-run',
       artifacts: {
-        contractBlock: { parent: parent, block: forged, producer: producer.xOnly },
+        contractBlock: { parent: parent, block: forged, producer: producer.xOnly, claim },
         programHash: honest.runCommitmentHex,
         workerPubkey: producer.xOnly,
         claimedRunCommitmentHex: claimedRun,

@@ -2491,12 +2491,36 @@ function verifyContractBlockRun (artifacts, fail) {
   if (!HEX64.test(claimed)) return fail('claimedRunCommitmentHex must be 64 hex chars');
   const programHash = String(artifacts.programHash || '').toLowerCase();
   if (!HEX64.test(programHash)) return fail('programHash must be 64 hex chars');
+  // Convict only the key that signed this block (Q1): the claim binds the
+  // parent digest, the patches, the claimed run commitment and programHash.
   const Contract = require('./contract');
+  const Witness = require('./witness');
+  const published = block.block || block;
+  const claim = block.claim || (published && published.claim) || null;
+  if (!claim || !Witness.verifyArtifact(claim, worker)) return fail('contract block is not signed by the accused');
+  let expected;
+  try {
+    expected = Contract.blockClaimBody({ parent: block.parent, block: published, programHash, runCommitmentHex: claimed });
+  } catch (err) {
+    return fail(err.message);
+  }
+  for (const field of ['type', 'basisDigest', 'patchesDigest', 'runCommitmentHex', 'programHash']) {
+    if (String(claim[field] || '').toLowerCase() !== String(expected[field]).toLowerCase()) {
+      return fail(`signed claim does not match the block (${field})`);
+    }
+  }
   const verdict = Contract.verifyBlock({
     parent: block.parent,
-    block: block.block || block
+    block: published
   });
   if (verdict.ok) return fail('claimed run matches the rerun');
+  const own = verdict.claimed && verdict.claimed.content ? verdict.claimed.content : null;
+  if (own && own.runCommitmentHex != null && String(own.runCommitmentHex).toLowerCase() !== claimed) {
+    return fail('claimed run is not the block\'s own run commitment');
+  }
+  if (own && own.producer != null && String(own.producer).toLowerCase() !== worker) {
+    return fail('block names another producer');
+  }
   if (!verdict.replay || claimed === verdict.replay.runCommitmentHex) {
     return fail('claimed run matches the rerun');
   }

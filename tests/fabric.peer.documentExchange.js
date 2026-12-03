@@ -156,6 +156,33 @@ describe('@fabric/core/types/peer negotiated blob exchange', function () {
     assert.strictEqual(buyer.listDocumentExchanges().length, 0);
   });
 
+  it('a document published free is listed for exchange and bought on the free rail', async function () {
+    const { buyer, seller } = pair();
+    const plain = 'free text '.repeat(500);
+    seller._publishDocument('note', plain, 0);
+    const items = seller._sealedBlobInventoryItems({});
+    const item = items.find((i) => (i.id || i.documentId) === 'note');
+    assert.ok(item, 'listed for exchange');
+    assert.strictEqual(Number(item.rateSats) || 0, 0);
+    assert.ok(!seller._documentPriced('note'));
+    const doc = seller._getSealedBlobDocument('note');
+    const complete = once(buyer, 'documentExchangeComplete');
+    const opened = buyer.openDocumentExchange('seller', { documentId: 'note', blobs: doc.blobs.map((b) => b.index), maxSats: 0, rail: 'free' });
+    assert.ok(opened.ok, opened.error);
+    const done = await complete;
+    assert.strictEqual(Buffer.concat(done.blobs.map((b) => b.plaintext)).toString('utf8'), plain);
+
+    // Keys are not kept across restarts: a free listing is sealed again.
+    seller._sealedBlobSecrets.clear();
+    assert.ok(seller._getSealedBlobDocument('note'), 'resealed from the plaintext');
+    // Repriced, then free again: the priced listing is replaced.
+    seller._publishDocument('note', plain, 1000);
+    assert.ok(seller._documentPriced('note'));
+    seller._publishDocument('note', plain, 0);
+    assert.ok(!seller._documentPriced('note'));
+    assert.ok(!seller._state.content.documentCreditRates.note);
+  });
+
   it('free rail: a free document goes out with its secret', async function () {
     const { buyer, seller } = pair();
     const { plain, blobs } = publish(seller, { terms: { rateSats: 0 } });
@@ -315,7 +342,12 @@ describe('@fabric/core/types/peer negotiated blob exchange', function () {
       assert.ok(peer._peerBans.has('ip:203.0.113.9'));
       delete peer.connections['seed.example:7777'];
       peer._peerBans.delete('addr:seed.example:7777');
-      assert.throws(() => peer._connect('seed.example:7777', { address: '203.0.113.9', trusted: true }), /banned/);
+      const warnings = [];
+      peer.on('warning', (w) => warnings.push(String(w)));
+      // Refused, not thrown: this runs from an async lookup callback.
+      assert.doesNotThrow(() => peer._connect('seed.example:7777', { address: '203.0.113.9', trusted: true }));
+      assert.ok(warnings.some((w) => /203\.0\.113\.9 is banned/.test(w)));
+      assert.ok(!peer._outboundDialTargets.has('seed.example:7777'), 'no dial state left behind');
     });
   });
 });

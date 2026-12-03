@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const bitcoin = require('bitcoinjs-lib');
 
 const Actor = require('./actor');
+const { stableStringify, jsonSafe } = require('../functions/fabricCanonicalJson');
 
 /**
  * 32-byte id for a Fabric transaction, used as the Bitcoin encoding's commitment.
@@ -137,6 +138,10 @@ class Transaction extends Actor {
 }
 
 /**
+ * Encode a run stack for the run commitment. Bytes stay bare lowercase hex
+ * (script stacks commit as before); every other item is `json:` plus its
+ * canonical JSON, so objects, arrays, numbers and strings each commit to
+ * their own value and never to the same text as bytes or one another.
  * @param {Array} stack
  * @returns {Array<string>}
  */
@@ -145,7 +150,8 @@ function stackHex (stack) {
   return stack.map((item) => {
     if (Buffer.isBuffer(item)) return item.toString('hex');
     if (item instanceof Uint8Array) return Buffer.from(item).toString('hex');
-    return String(item);
+    if (item === undefined) return 'json:null';
+    return `json:${stableStringify(jsonSafe(item))}`;
   });
 }
 

@@ -2686,19 +2686,18 @@ function readResolvedImportFile (absolutePath) {
  */
 
 /**
- * Blobs the Peer will advertise for a priced document of `plainBytes`:
- * sealed as AES-256-GCM (16-byte tag),
- * cut at `inventoryBlobChunkBytes`.
+ * Blobs the Peer will advertise for a priced document of `plainBytes`. The
+ * Peer seals priced documents with `Document.seal` at the fixed sealed blob
+ * size (`Document.SEALED_CHUNK_BYTES`, each blob's plaintext 16 bytes shorter
+ * for its AES-256-GCM tag), whatever `inventoryBlobChunkBytes` says.
  * @private
- * @param {object} peer
+ * @param {object} peer Unused; kept for callers.
  * @param {number} plainBytes
  * @returns {number}
  */
 function advertisedBlobCount (peer, plainBytes) {
-  const settings = (peer && peer.settings) || {};
-  const bytes = plainBytes + 16;
-  const chunk = Math.max(1, Number(settings.inventoryBlobChunkBytes) || Document.CHUNK_BYTES);
-  return Math.max(1, Math.ceil(bytes / chunk));
+  const plainChunk = Math.max(1, Document.SEALED_CHUNK_BYTES - 16);
+  return Math.max(1, Math.ceil(Math.max(0, Number(plainBytes) || 0) / plainChunk));
 }
 
 /**
@@ -3132,11 +3131,13 @@ class CliDocumentExchange {
     const seller = sellerArg || 'auto';
     const amount = amountArg != null ? Number(amountArg) : null;
 
-    // Exchange listings (`exchange: 1`, no per-blob hashes) are bought only
-    // through a document exchange, never a legacy purchase session.
+    // Exchange listings (`exchange: 1`, no per-blob hashes), free or priced,
+    // are bought through one protocol: a document exchange driven by the
+    // market agent. Only listings from peers that predate exchanges fall
+    // through to a legacy purchase session below.
     const listed = this.offerBook.listOffers({ documentId: id }).filter((o) => o.exchange === true &&
       (seller === 'auto' || o.sellerAddress === seller || o.sellerId === seller));
-    if (listed.length) return this._buyThroughExchange(id, this.offerBook.rankOffers(listed)[0] || listed[0]);
+    if (listed.length) return this._buyThroughExchange(id, listed, { seller, maxSats: amount });
 
     const sample = this.offerBook.listOffers({ documentId: id })[0];
     const blobTotal = sample && sample.blobTotal != null ? Number(sample.blobTotal) : 0;
@@ -3266,10 +3267,18 @@ class CliDocumentExchange {
     if (!sessionKey || !txid) {
       return { ok: false, error: 'Usage: /confirm <settlementId|documentId> <txid>' };
     }
-    const session = findSession(this.purchaseSessions, sessionKey);
-    if (!session) return { ok: false, error: 'Unknown purchase session. Use /buy first.' };
     const tx = String(txid).trim();
     if (!/^[0-9a-fA-F]{64}$/.test(tx)) return { ok: false, error: 'txid must be 64 hex chars' };
+    const exchangeSession = this._marketSession(String(sessionKey).trim());
+    if (exchangeSession) {
+      // Same proof as any paid session: the txid must pay the HTLC address.
+      const verified = await this.verifyL1PaymentForSession(exchangeSession, tx);
+      if (!verified.ok) return { ok: false, error: verified.error };
+      const out = this._market.confirm(exchangeSession.settlementId, tx);
+      return { ok: true, message: `Funding ${tx} recorded for exchange ${out.settlementId}; the seller reveals the secret once it sees the payment.` };
+    }
+    const session = findSession(this.purchaseSessions, sessionKey);
+    if (!session) return { ok: false, error: 'Unknown purchase session. Use /buy first.' };
 
     const settings = this._settings();
     if (settings.hubRpcUrl) {
@@ -3368,30 +3377,120 @@ class CliDocumentExchange {
    * @param {Object} offer
    * @returns {ExchangeResult}
    */
-  _buyThroughExchange (id, offer) {
-    const rate = Math.max(0, Math.floor(Number(offer.rateSats) || 0));
-    const credit = Math.max(0, Math.floor(Number(offer.creditRateSats) || 0));
-    if (rate > 0 || credit > 0) {
-      return { ok: false, error: `${id} is sold through a document exchange: buy it with the market agent (Market#want), which funds each exchange HTLC` };
-    }
+  /**
+   * The market agent behind `/buy`: one per CLI, sharing its offer book and
+   * Peer. It opens each document exchange (free, HTLC, channel, or credit
+   * rail), checks every chunk as it arrives, and assembles the document.
+   * Paid exchanges wait for the host to fund their HTLC (`fundingRequired`;
+   * pay, then `/confirm <settlementId> <txid>`). Assembled documents go into
+   * the CLI library.
+   * @returns {Object|null} `services/market` instance, or null without a Peer
+   */
+  market () {
+    if (this._market) return this._market;
     const peer = this._peer();
-    if (!peer || typeof peer.openDocumentExchange !== 'function') return { ok: false, error: 'no Peer to open a document exchange' };
-    const DocumentExchange = require('./documentExchange');
-    const blobTotal = Math.max(1, Math.floor(Number(offer.blobTotal) || 1));
-    const size = DocumentExchange.MAX_EXCHANGE_BLOBS;
-    const exchanges = [];
-    for (let start = 0; start < blobTotal; start += size) {
-      const blobs = [];
-      for (let i = start; i < Math.min(blobTotal, start + size); i++) blobs.push(i);
-      const r = peer.openDocumentExchange(offer.sellerAddress, { documentId: id, blobs, maxSats: 0, rail: 'free' });
-      if (!r || !r.ok) return { ok: false, error: `could not open a document exchange: ${(r && r.error) || 'unknown'}`, exchanges };
-      exchanges.push(r.exchangeId);
+    if (!peer || typeof peer.openDocumentExchange !== 'function') return null;
+    // Required here, not at the top: services/market requires this module.
+    const Market = require('../services/market');
+    const settings = this._settings();
+    const tickMs = settings.documentMarketTickMs != null ? Number(settings.documentMarketTickMs) : 5000;
+    const market = new Market({ book: this.offerBook, network: this._networkName(), budgetSats: 0, tickMs });
+    market.attach({ peer, book: this.offerBook, getTransaction: (txid) => this.fetchRawTxHex(txid) });
+    market.on('fundingRequired', (session) => this._notice(
+      `{bold}Pay for ${session.documentId}{/bold}: ${session.amountSats} sats to ${session.paymentAddress}\n` +
+      `  exchange ${session.settlementId}, blobs ${(session.blobIndexes || []).join(',')}\n` +
+      `Next: pay, then /confirm ${session.settlementId} <txid>`
+    ));
+    market.on('documentAssembled', ({ documentId, buffer }) => {
+      this.documents[documentId] = buffer;
+      this._notice(`{bold}Received{/bold} ${documentId} (${buffer.length} bytes) through a document exchange`);
+    });
+    market.on('documentRejected', (ev) => this._warn(`Document ${ev.documentId} did not match its pinned sha256: rejected`));
+    market.on('sessionFailed', (session) => this._warn(`Exchange ${session.settlementId} for ${session.documentId} failed: ${session.error || 'unknown'}`));
+    market.on('sessionFraud', (session) => this._warn(`Exchange ${session.settlementId}: seller fraud proven; blobs will be bought elsewhere`));
+    market.on('refundReady', (session) => this._notice(`Exchange ${session.settlementId} can be refunded: /refund ${session.settlementId} [address]`));
+    market.on('warning', (msg) => this._warn(msg));
+    market.on('error', (msg) => this._warn(msg));
+    market.start().catch((e) => this._warn(`market agent did not start: ${e && e.message ? e.message : e}`));
+    this._market = market;
+    return market;
+  }
+
+  /**
+   * Buy a document listed for exchange, free or priced, through the market
+   * agent. `maxSats` caps what it may pay (default: the best listing's price
+   * for every blob); a free document costs nothing.
+   * @private
+   * @param {string} id
+   * @param {Object[]} listed exchange offers for `id`
+   * @param {{ seller: string, maxSats: (number|null) }} opts
+   * @returns {ExchangeResult}
+   */
+  _buyThroughExchange (id, listed, opts = {}) {
+    const market = this.market();
+    if (!market) return { ok: false, error: 'no Peer to open a document exchange' };
+    const best = this.offerBook.rankOffers(listed)[0] || listed[0];
+    const blobTotal = Math.max(1, Math.floor(Number(best.blobTotal) || 1));
+    const rate = Math.max(0, Math.floor(Number(best.rateSats) || 0));
+    const credit = Math.max(0, Math.floor(Number(best.creditRateSats) || 0));
+    const listedCost = Math.max(rate, credit) * blobTotal;
+    const maxSats = opts.maxSats != null && Number.isFinite(Number(opts.maxSats))
+      ? Math.max(0, Math.floor(Number(opts.maxSats)))
+      : listedCost;
+    if (listedCost > 0 && maxSats <= 0) return { ok: false, error: `${id} is priced: give a cap, /buy ${id} auto <maxSats>` };
+    // The budget grows by this purchase's cap; sats already committed stay committed.
+    const status = market.status();
+    const budget = Number(status && status.budgetSats) || 0;
+    if (maxSats > 0) market.setBudget(budget + maxSats);
+    const seller = opts.seller && opts.seller !== 'auto' ? opts.seller : null;
+    try {
+      market.want(id, { maxSats, blobTotal, seller });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : String(e) };
     }
+    market.tick().catch((e) => this._warn(`market tick failed: ${e && e.message ? e.message : e}`));
+    const price = listedCost > 0 ? `up to ${maxSats} sats (listed ${listedCost})` : 'free';
     return {
       ok: true,
-      exchanges,
-      message: `{bold}Document exchange{/bold} ${id}: ${exchanges.length} free exchange(s) opened with ${offer.sellerAddress}`
+      message: `{bold}Document exchange{/bold} ${id}: ${blobTotal} blob(s), ${price}` +
+        (seller ? ` from ${seller}` : '') +
+        `\nBlobs are checked as they arrive; ${listedCost > 0 ? 'you will be asked to fund each exchange.' : 'the document is stored when complete.'}`
     };
+  }
+
+  /**
+   * Refund a funded exchange HTLC after its locktime: the market agent builds
+   * and signs the refund, the CLI's bitcoind broadcasts it.
+   * @private
+   */
+  async _refundExchange (session, destinationAddress, feeSats) {
+    const market = this._market;
+    if (destinationAddress) market.settings.refundAddress = String(destinationAddress);
+    if (feeSats != null && Number.isFinite(Number(feeSats))) market.settings.refundFeeSats = Math.max(1, Math.floor(Number(feeSats)));
+    if (!market.settings.refundAddress) return { ok: false, error: `Usage: /refund ${session.settlementId} <destinationAddress> [feeSats]` };
+    const built = await market.buildRefund(session.settlementId);
+    if (!built.ok) return { ok: false, error: built.error };
+    const bitcoin = this._bitcoin();
+    if (!bitcoin || typeof bitcoin._makeRPCRequest !== 'function') {
+      return { ok: true, message: `Refund for ${session.settlementId} signed (txid ${built.txid}); broadcast it yourself:\n${built.txHex}` };
+    }
+    try {
+      const txid = await bitcoin._makeRPCRequest('sendrawtransaction', [built.txHex]);
+      return { ok: true, message: `Refund broadcast for ${session.settlementId}: ${txid}` };
+    } catch (e) {
+      return { ok: false, error: `refund broadcast failed: ${e && e.message ? e.message : e} (tx ${built.txHex})` };
+    }
+  }
+
+  /**
+   * The market session for a settlement id, if the market agent owns it.
+   * @private
+   */
+  _marketSession (key) {
+    const market = this._market;
+    if (!market || !key) return null;
+    const sessions = market._state && market._state.content && market._state.content.sessions;
+    return sessions && Object.prototype.hasOwnProperty.call(sessions, key) ? sessions[key] : null;
   }
 
   /**
@@ -3414,6 +3513,8 @@ class CliDocumentExchange {
     if (!sessionKey) {
       return { ok: false, error: 'Usage: /refund <settlementId|documentId> [destinationAddress] [feeSats]' };
     }
+    const exchangeSession = this._marketSession(String(sessionKey).trim());
+    if (exchangeSession) return this._refundExchange(exchangeSession, destinationAddress, feeSats);
     const session = findSession(this.purchaseSessions, sessionKey);
     if (!session) return { ok: false, error: 'Unknown purchase session. Use /buy first.' };
     if (session.status === 'complete') {

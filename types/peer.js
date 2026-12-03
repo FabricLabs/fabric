@@ -1453,6 +1453,20 @@ class Peer extends Service {
     return true;
   }
 
+  /**
+   * Whether an IP literal (or its /64) is under a live ban. Loopback is never banned.
+   * @private
+   * @param {string} address
+   * @returns {boolean}
+   */
+  _isIpBanned (address) {
+    const ip = String(address || '');
+    if (!ip || isLoopbackHost(ip)) return false;
+    const ipKey = peerIpKey(ip);
+    const ban = ipKey && this._peerBans ? this._peerBans.get(`ip:${ipKey}`) : null;
+    return !!(ban && ban.until > Date.now());
+  }
+
   _banPeer (originName, reason) {
     if (!originName) return;
     const ps = this.settings.peerScore || {};
@@ -2926,6 +2940,15 @@ class Peer extends Service {
       return;
     }
 
+    const dialHost = opts && opts.address && net.isIP(String(opts.address)) ? String(opts.address) : host;
+    // The connection key stays the name; a ban on the address it resolved to
+    // still holds. Refused here, before any dial state, and without throwing:
+    // this can run from an async lookup callback.
+    if (dialHost !== host && this._isIpBanned(dialHost)) {
+      this.emit('warning', `[FABRIC:PEER:_connect] Refusing dial to ${target}: ${dialHost} is banned`);
+      return;
+    }
+
     this._outboundDialTargets.add(target);
     this.emit('debug', `[FABRIC:PEER:_connect] Attempting to connect to: ${target}`);
 
@@ -2949,15 +2972,6 @@ class Peer extends Service {
       this._upsertPeerRegistry(target, { address: target, learned: learnedMark });
 
       // Set up the NOISE socket
-      const dialHost = opts && opts.address && net.isIP(String(opts.address)) ? String(opts.address) : host;
-      // The connection key stays the name; a ban on the address it resolved to still holds.
-      if (dialHost !== host && !isLoopbackHost(dialHost)) {
-        const ipKey = peerIpKey(dialHost);
-        const ban = ipKey ? this._peerBans.get(`ip:${ipKey}`) : null;
-        if (ban && ban.until > Date.now()) {
-          throw new Error(`refusing to dial ${target}: ${dialHost} is banned`);
-        }
-      }
       socket = net.createConnection(url.port || P2P_PORT, dialHost);
     } catch (err) {
       if (this._outboundDialTargets) this._outboundDialTargets.delete(target);
@@ -2977,6 +2991,16 @@ class Peer extends Service {
       socket.destroy(new Error(msg));
     };
     socket.once('timeout', onConnectTimeout);
+    // A name dialed without a checked address: once the socket knows the
+    // address it reached, refuse a banned one.
+    if (dialHost === host && !net.isIP(host)) {
+      socket.once('connect', () => {
+        if (this._isIpBanned(socket.remoteAddress)) {
+          this.emit('warning', `[FABRIC:PEER:_connect] Dropping ${target}: it reached banned ${socket.remoteAddress}`);
+          socket.destroy();
+        }
+      });
+    }
 
     socket._destroyFabric = () => {
       this._destroyFabric(socket, target);
@@ -5635,6 +5659,8 @@ class Peer extends Service {
    * transfer, so any positive price works (no HTLC minimum). The seller
    * extends that trust: each credit request goes through
    * `settings.sealedBlobCredit`, bounded by `creditLimitSats`.
+   * If quoting then fails, the same request goes to the optional
+   * `settings.sealedBlobCreditRelease` (e.g. `ChannelBook#releaseCredit`).
    * @param {number} [opts.creditLimitSats] Most a buyer may owe this seller
    * at once (passed to `settings.sealedBlobCredit` as `limitSats`).
    * @param {string} [opts.documentId] Catalog id (default: the Document's).
@@ -5698,6 +5724,32 @@ class Peer extends Service {
    * @returns {number}
    * @private
    */
+  /**
+   * Whether a document is sold (a per-blob or credit price). A free document
+   * may still have a sealed copy, listed for exchange on the free rail.
+   * @private
+   */
+  _documentPriced (documentId) {
+    return this._sealedBlobPriceSats(documentId) > 0 || !!this._sealedBlobCreditTerms(documentId);
+  }
+
+  /**
+   * Seal a free document's plaintext and list it for exchange at rate 0.
+   * @private
+   * @returns {boolean} listed
+   */
+  _listFreeDocumentForExchange (documentId, body) {
+    try {
+      const doc = Document.seal(Buffer.isBuffer(body) ? body : Buffer.from(String(body == null ? '' : body), 'utf8'));
+      const out = this.publishSealedDocument(doc, { rateSats: 0, documentId });
+      if (!out.ok) this.emit('warning', `[FABRIC:PEER] could not list free ${documentId} for exchange: ${out.error}`);
+      return out.ok;
+    } catch (err) {
+      this.emit('warning', `[FABRIC:PEER] could not list free ${documentId} for exchange: ${err.message}`);
+      return false;
+    }
+  }
+
   _sealedBlobPriceSats (documentId) {
     const rates = this._state.content.documentRates || {};
     const rate = Object.prototype.hasOwnProperty.call(rates, documentId) ? Number(rates[documentId]) : 0;
@@ -5812,11 +5864,27 @@ class Peer extends Service {
    * @private
    */
   _exchangeFrameFrom (row, peerAddress, author) {
-    if (row.peer === peerAddress) return true;
-    const counterparty = row.exchange.counterparty;
-    if (!author || !counterparty || Key.pubkeyXOnly(counterparty) !== author) return false;
-    row.peer = peerAddress;
-    return true;
+    // The key that must sign: the exchange's counterparty once the terms (or
+    // open) name it, else the authenticated key of the connection it was
+    // opened on. Checked on every address, the saved one included: a row
+    // restored with an address does not prove who now holds that address.
+    const expected = row.exchange.counterparty || row.peerKey || null;
+    if (expected) {
+      if (!author || Key.pubkeyXOnly(expected) !== author) return false;
+      if (row.peer !== peerAddress) row.peer = peerAddress;
+      return true;
+    }
+    return row.peer === peerAddress;
+  }
+
+  /**
+   * The authenticated key of a connection, x-only, when known.
+   * @private
+   */
+  _connectionPeerKey (peerAddress) {
+    const p = this.peers && this.peers[peerAddress];
+    const pk = p && p.publicKey ? normalizePeerPubkeyHex(p.publicKey) : null;
+    return pk ? Key.pubkeyXOnly(pk) : null;
   }
 
   /** @private */
@@ -5903,6 +5971,8 @@ class Peer extends Service {
         } catch (_) {}
         if (settled) ex.confirmCredit();
       }
+      // Lightning: the notice is only a hint to ask the node now.
+      if (ex.terms.rail === 'lightning' && ex.status === 'quoted') this._checkDocumentExchangeLightning(row);
       this.emit('documentExchangeFunded', { exchangeId, rail: ex.terms.rail, funded: out.funded, terms: ex.terms, origin: peerAddress, complete: ex.status === 'complete' });
     }
   }
@@ -5937,7 +6007,11 @@ class Peer extends Service {
     let priceSats = rate * open.blobs.length;
     if (open.rail === 'free' && priced) return abortRaw('this document is not free');
     if (open.rail !== 'free' && !priced) return abortRaw('this document is free: use the free rail');
-    if ((open.rail === 'htlc' || open.rail === 'channel') && rate <= 0) return abortRaw('this document is sold on credit only');
+    if ((open.rail === 'htlc' || open.rail === 'channel' || open.rail === 'lightning') && rate <= 0) return abortRaw('this document is sold on credit only');
+    // Lightning rail: the seller's node must issue an invoice locked to the
+    // exchange secret; without the hook this seller does not take Lightning.
+    if (open.rail === 'lightning' && typeof this.settings.lightningInvoice !== 'function') return abortRaw('no lightning on this seller');
+    let creditRequest = null;
     if (open.rail === 'credit') {
       const hook = this.settings.sealedBlobCredit;
       if (!credit || typeof hook !== 'function') return abortRaw('no credit on this document');
@@ -5953,6 +6027,7 @@ class Peer extends Service {
       } catch (_) {}
       this.emit('documentBlobCredit', Object.assign({ ok }, request));
       if (!ok) return abortRaw('credit refused');
+      creditRequest = request;
     }
     if (open.rail === 'htlc' && priceSats < HTLC_MINIMUM_SATS) return abortRaw(`price below the ${HTLC_MINIMUM_SATS}-sat HTLC minimum`);
     if (priceSats > open.maxSats) return abortRaw('price is above maxSats');
@@ -5967,13 +6042,50 @@ class Peer extends Service {
       if (!leaf || !ct || !key) return null;
       try { return Document.openCiphertext(ct, key, leaf.iv); } catch (_) { return null; }
     };
-    const out = exchange.quote(body, { plaintextFor, priceSats, refundLocktime: this.settings.inventoryHtlcLocktimeHeight || undefined });
+    if (open.rail === 'lightning') {
+      // Diverges here: the invoice must exist before the terms that commit
+      // to it, and the seller's node needs the preimage `S` to issue it. Draw
+      // `S`, ask the node for an invoice locked to it, then quote with both.
+      const secretHex = crypto.randomBytes(32).toString('hex');
+      const paymentHashHex = crypto.createHash('sha256').update(Buffer.from(secretHex, 'hex')).digest('hex');
+      const expirySeconds = Math.max(60, Math.ceil((open.expiresAt - Date.now()) / 1000) + 60);
+      const request = { preimageHex: secretHex, paymentHashHex, amountMsat: priceSats * 1000, label: `fabric-dx-${open.exchangeId}`, description: 'Fabric document exchange', expirySeconds };
+      Promise.resolve()
+        .then(() => this.settings.lightningInvoice(request))
+        .then((result) => {
+          const invoice = typeof result === 'string' ? result : (result && (result.bolt11 || result.invoice));
+          if (!invoice) throw new Error('the lightning node issued no invoice');
+          if (this._documentExchanges.get(open.exchangeId) !== row || exchange.status !== 'new') return;
+          this._quoteDocumentExchange(row, body, open, { plaintextFor, priceSats, secret: secretHex, invoice }, abortRaw, null);
+        })
+        .catch((err) => {
+          if (this._documentExchanges.get(open.exchangeId) === row) this._documentExchanges.delete(open.exchangeId);
+          abortRaw(`lightning invoice failed: ${err && err.message ? err.message : err}`);
+        });
+      return;
+    }
+    this._quoteDocumentExchange(row, body, open, { plaintextFor, priceSats, refundLocktime: this.settings.inventoryHtlcLocktimeHeight || undefined }, abortRaw, creditRequest);
+  }
+
+  /**
+   * Seller: quote an open whose price and rail are settled, and send terms
+   * and ciphertexts.
+   * @private
+   */
+  _quoteDocumentExchange (row, body, open, offer, abortRaw, creditRequest) {
+    const exchange = row.exchange;
+    const priceSats = offer.priceSats;
+    const out = exchange.quote(body, offer);
     if (!out.ok) {
       this._documentExchanges.delete(open.exchangeId);
+      // Credit was reserved for terms the buyer will never get: release it.
+      if (creditRequest && typeof this.settings.sealedBlobCreditRelease === 'function') {
+        try { this.settings.sealedBlobCreditRelease(creditRequest); } catch (_) {}
+      }
       return abortRaw(out.error);
     }
     if (open.rail === 'credit') exchange.reveal();
-    this.emit('documentExchangeQuoted', { exchangeId: open.exchangeId, documentId: open.documentId, blobs: open.blobs.slice(), rail: open.rail, priceSats, origin: peerAddress });
+    this.emit('documentExchangeQuoted', { exchangeId: open.exchangeId, documentId: open.documentId, blobs: open.blobs.slice(), rail: open.rail, priceSats, origin: row.peer });
   }
 
   /**
@@ -5983,7 +6095,7 @@ class Peer extends Service {
    * @param {string} opts.documentId
    * @param {number[]} opts.blobs strictly increasing indices (at most `DocumentExchange.MAX_EXCHANGE_BLOBS`)
    * @param {number} opts.maxSats most to pay for them
-   * @param {string} [opts.rail='htlc'] `htlc`, `channel`, `credit`, or `free`
+   * @param {string} [opts.rail='htlc'] `htlc`, `channel`, `lightning`, `credit`, or `free`
    * @param {number} [opts.ttlMs] how long the open stands (default one hour)
    * @returns {{ ok: boolean, exchangeId: (string|undefined), error: (string|undefined) }}
    */
@@ -5992,11 +6104,11 @@ class Peer extends Service {
     if (!this._exchangeRoom(peerAddress)) return { ok: false, error: 'too many open exchanges' };
     let exchange;
     try {
-      exchange = new DocumentExchange({ role: 'buyer', key: this._exchangeKey() });
+      exchange = new DocumentExchange({ role: 'buyer', key: this._exchangeKey(), lightningNetwork: this.settings.lightningNetwork || null });
     } catch (err) {
       return { ok: false, error: err.message };
     }
-    const row = { exchange, role: 'buyer', peer: peerAddress, created: Date.now() };
+    const row = { exchange, role: 'buyer', peer: peerAddress, peerKey: this._connectionPeerKey(peerAddress), created: Date.now() };
     try {
       const ttl = Number(opts.ttlMs);
       const params = {
@@ -6036,6 +6148,8 @@ class Peer extends Service {
       paymentHashHex: ex.terms.paymentHashHex,
       sellerPubkey: ex.terms.seller,
       refundLocktime: ex.terms.refundLocktime != null ? ex.terms.refundLocktime : null,
+      // Lightning rail: the BOLT11 the signed terms commit to.
+      invoice: ex.terms.invoice || null,
       origin: row.peer
     });
   }
@@ -6100,6 +6214,13 @@ class Peer extends Service {
   resendDocumentExchangeFunded (exchangeId) {
     const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
     if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    // The seller may have reconnected on another connection: send where its
+    // key is authenticated now, not to a stale address.
+    const sellerKey = Key.pubkeyXOnly(row.exchange.counterparty || row.peerKey || '');
+    if (sellerKey && (!this.connections[row.peer] || this._connectionPeerKey(row.peer) !== sellerKey)) {
+      const live = Object.keys(this.connections || {}).find((addr) => this._connectionPeerKey(addr) === sellerKey);
+      if (live) row.peer = live;
+    }
     row.lastSendOk = undefined;
     if (!row.exchange.resendFunded()) return { ok: false, error: `no funded notice while ${row.exchange.status}` };
     return row.lastSendOk === false ? { ok: false, error: 'funded notice not sent (connection refused the frame)' } : { ok: true };
@@ -6141,6 +6262,78 @@ class Peer extends Service {
     const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
     if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
     return row.exchange.markRefunded();
+  }
+
+  /**
+   * Buyer on the lightning rail: pay the invoice the signed terms carry
+   * through `settings.lightningPay` (for example
+   * {@link Lightning#documentExchangeHooks}), and open the ciphertexts with
+   * the preimage the payment returns. The seller is told with a funded
+   * notice. A thrown or unresolved payment leaves funding begun: the host
+   * ends it with {@link Peer#refundDocumentExchange} only once its node
+   * reports the payment failed, since a pending HTLC may still settle.
+   * @param {string} exchangeId
+   * @returns {Promise<{ ok: boolean, blobs: (Array|undefined), fraud: (Object|undefined), pending: (boolean|undefined), error: (string|undefined) }>}
+   */
+  async payDocumentExchangeLightning (exchangeId) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    const ex = row.exchange;
+    if (!ex.terms || ex.terms.rail !== 'lightning') return { ok: false, error: 'not a lightning exchange' };
+    if (typeof this.settings.lightningPay !== 'function') return { ok: false, error: 'no lightning on this peer' };
+    if (!ex.fundingStarted) {
+      const begun = ex.beginFunding();
+      if (!begun.ok) return begun;
+    }
+    let result;
+    try {
+      result = await this.settings.lightningPay({ invoice: ex.terms.invoice, paymentHashHex: ex.terms.paymentHashHex, amountMsat: ex.terms.priceSats * 1000, exchangeId: ex.exchangeId });
+    } catch (err) {
+      return { ok: false, pending: true, error: `lightning payment did not complete: ${err && err.message ? err.message : err}` };
+    }
+    const preimage = result && (result.paymentPreimage || result.payment_preimage || result.preimageHex);
+    if (!preimage) return { ok: false, pending: true, error: 'lightning payment returned no preimage' };
+    if (ex.status === 'delivered') {
+      try { ex.markFunded({}); } catch (_) {}
+    }
+    return this._afterExchangeSecret(row, ex.receiveSecret({ secretHex: String(preimage) }));
+  }
+
+  /**
+   * Seller on the lightning rail: its node reports the invoice for this
+   * exchange paid. Completes the exchange and sends a signed reveal (the
+   * buyer already has `S` from the payment; the reveal covers a lost
+   * payment result).
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  settleDocumentExchangeLightning (exchangeId) {
+    const row = this._exchangeRowById(exchangeId);
+    if (!row || row.role !== 'seller') return { ok: false, error: 'unknown exchange' };
+    try {
+      row.exchange.settleLightning();
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+    this.emit('documentExchangeLightningSettled', { exchangeId: row.exchange.exchangeId, priceSats: row.exchange.priceSats, origin: row.peer });
+    return { ok: true };
+  }
+
+  /**
+   * Seller: ask `settings.lightningInvoiceStatus` whether the exchange's
+   * invoice is paid, and settle when it is.
+   * @private
+   */
+  _checkDocumentExchangeLightning (row) {
+    if (typeof this.settings.lightningInvoiceStatus !== 'function') return;
+    const ex = row.exchange;
+    Promise.resolve()
+      .then(() => this.settings.lightningInvoiceStatus({ paymentHashHex: ex.paymentHashHex, label: `fabric-dx-${ex.exchangeId}`, amountMsat: ex.priceSats * 1000 }))
+      .then((status) => {
+        const paid = status === true || !!(status && status.paid === true);
+        if (paid && ex.status === 'quoted') this.settleDocumentExchangeLightning(ex.exchangeId);
+      })
+      .catch((err) => this.emit('warning', `[FABRIC:PEER] lightning invoice status failed: ${err && err.message ? err.message : err}`));
   }
 
   /**
@@ -6250,7 +6443,7 @@ class Peer extends Service {
     const exchanges = [];
     for (const row of [...this._documentExchanges.values(), ...this._creditReceivables.values()]) {
       if (finished.includes(row.exchange.status)) continue;
-      exchanges.push({ peer: row.peer, created: row.created, state: row.exchange.export() });
+      exchanges.push({ peer: row.peer, peerKey: row.peerKey || null, created: row.created, state: row.exchange.export() });
     }
     return { type: 'DocumentExchanges', version: 1, exchanges };
   }
@@ -6270,7 +6463,7 @@ class Peer extends Service {
         const exchange = DocumentExchange.import(item.state, { key: this._exchangeKey() });
         const id = exchange.exchangeId;
         if (!id || this._documentExchanges.has(id)) continue;
-        const row = { exchange, role: exchange.role, peer: String(item.peer), created: Number(item.created) || Date.now() };
+        const row = { exchange, role: exchange.role, peer: String(item.peer), peerKey: item.peerKey ? String(item.peerKey) : null, created: Number(item.created) || Date.now() };
         this._documentExchanges.set(id, row);
         this._bindExchange(exchange, row.peer, row);
         n++;
@@ -6337,6 +6530,16 @@ class Peer extends Service {
     if (held && held.doc) return held.doc;
     const reg = this._state.content.documentSealedBlobs || {};
     const row = reg[documentId];
+    // A listed free document whose keys were not kept (a restart): seal its
+    // plaintext again. Nothing is owed on a free listing, so new keys (and a
+    // new root in the next inventory) lose nothing.
+    if (row && !row.keys && !this._documentPriced(documentId)) {
+      const docs = this._state.content.documents || {};
+      if (Object.prototype.hasOwnProperty.call(docs, documentId) && this._listFreeDocumentForExchange(documentId, this.getDocumentBuffer(documentId))) {
+        const again = this._sealedBlobSecrets.get(documentId);
+        if (again && again.doc) return again.doc;
+      }
+    }
     if (!row || !row.record || !row.keys || !row.ciphertextsBase64) return null;
     const doc = Document.fromRecord(row.record);
     for (const b of doc.blobs) {
@@ -6428,9 +6631,10 @@ class Peer extends Service {
    */
   _sendP2pFileSendToPeer (documentId, peerAddress, opts = {}) {
     if (!isWireDocumentId(documentId)) return false;
-    // A sealed document is sold only through a negotiated exchange: its
-    // stored ciphertext, hashes, and keys never go out as such.
-    if (this._getSealedBlobDocument(documentId)) {
+    // A priced document is sold only through a negotiated exchange: its
+    // stored ciphertext, hashes, and keys never go out as such. A free one
+    // (listed for exchange too) may still be sent directly.
+    if (this._documentPriced(documentId) && this._getSealedBlobDocument(documentId)) {
       this.emit('documentRequestRefused', { documentId, peerAddress, reason: 'sold through a document exchange (openDocumentExchange)' });
       return false;
     }
@@ -6772,7 +6976,7 @@ class Peer extends Service {
    * @private
    */
   _documentRequestNamesBlob (documentId, parsed) {
-    const doc = this._getSealedBlobDocument(documentId);
+    const doc = this._documentPriced(documentId) ? this._getSealedBlobDocument(documentId) : null;
     const span = this._documentSpan(documentId);
     if (!doc && !span) return true;
     if (!parsed || parsed.blobIndex == null || parsed.blobIndex === '') return false;
@@ -6943,7 +7147,16 @@ class Peer extends Service {
       if (!out.ok) this.emit('warning', `[FABRIC:PEER] could not list ${documentId} for exchange: ${out.error}`);
       return out.ok;
     }
-    this._forgetSealedBlobDocument(documentId);
+    // Free documents are listed for exchange too (the free rail), so every
+    // buyer uses one protocol and checks each chunk as it arrives. The
+    // plaintext stays in the catalog for consent requests and direct sends.
+    // This replaces any earlier priced listing and its credit terms, which
+    // this seller could no longer serve; open exchanges keep their own bytes.
+    if (!this._listFreeDocumentForExchange(documentId, body)) {
+      this._forgetSealedBlobDocument(documentId);
+      if (this._state.content.documentSealedBlobs) delete this._state.content.documentSealedBlobs[documentId];
+      if (this._state.content.documentCreditRates) delete this._state.content.documentCreditRates[documentId];
+    }
 
     this.commit();
 

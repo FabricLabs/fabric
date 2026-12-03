@@ -113,7 +113,7 @@ Signed by the identity key.
 | `pubkey` | The identity pubkey for this audience (compressed; pairwise unless the signer chose `main`); must be the frame's author |
 | `identityId` | Fabric id of `pubkey` |
 | `signer` | `passport`, `hub`, or `gooncitizen` |
-| `device` | When a delegate signs: the pubkey of the participant that asked |
+| `device` | When a delegate signs with its main identity (`identity: 'main'`): the pubkey of the participant that asked. Left empty for a pairwise answer, so sites cannot link sign-ins by it; the challenge hash binds the answer to the request |
 | `wallet` | Only when requested and agreed to: both account xpubs for the network (depth, parent fingerprint, and child number zeroed) and their watch descriptors, no key origins, `receive: 'segwit'` |
 | `cosigner` | Only when requested and agreed to: `{ pubkey, proof }` |
 

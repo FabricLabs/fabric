@@ -1485,7 +1485,8 @@ function notificationFor (read, context = {}) {
 
 /**
  * Answer a Passport challenge request: sign the assertion for the origin the
- * requester saw, naming the requester as `device`.
+ * requester saw. With `identity: 'main'` it names the requester as `device`;
+ * a pairwise answer leaves it out (see `signAssertion`).
  * @param {Object} read An `ok` passport-scope {@link readRequest} result.
  * @param {Object} params
  * @param {string} params.signer Passport signer label (`hub`, `gooncitizen`, `passport`).
@@ -2215,24 +2216,28 @@ class Delegation extends EventEmitter {
   }
 
   /**
-   * A pending request past its own expiry can no longer be decided: mark it
-   * `expired` so it stops holding a pending slot (per grant and overall).
-   * Then drop decided requests that could no longer be replayed: past their
-   * own expiry plus clock skew (a replay would be refused as expired).
+   * One deadline governs a request: `until`, its own expiry plus clock skew,
+   * the last moment intake (and so `/sign`) would still accept it. A pending
+   * request past it can no longer be decided: mark it `expired` so it stops
+   * holding a pending slot (per grant and overall). A decided request is kept
+   * until then too, for replay refusal; after it a replay is refused as
+   * expired anyway. Entries from before `until` was stored get the longest
+   * lifetime a request may have, counted from when it was received.
    * @private
    */
   _pruneInbox (state) {
     const now = this._now();
     for (const [hash, item] of Object.entries(state.inbox)) {
       if (!item) continue;
+      const until = Number.isFinite(item.until)
+        ? item.until
+        : (Number(item.at) || 0) + DELEGATION_REQUEST_MAX_TTL_MS + DELEGATION_CLOCK_SKEW_MS;
       if (item.status === 'pending') {
-        const expiresAt = Number.isFinite(item.until) ? item.until - DELEGATION_CLOCK_SKEW_MS : Infinity;
-        if (expiresAt > now) continue;
+        if (until > now) continue;
         item.status = 'expired';
         this.emit('requestExpired', { hash });
       }
-      const until = Number.isFinite(item.until) ? item.until : (Number(item.at) || 0) + DELEGATION_REQUEST_MAX_TTL_MS + 2 * DELEGATION_CLOCK_SKEW_MS;
-      if (until < now) delete state.inbox[hash];
+      if (until <= now) delete state.inbox[hash];
     }
   }
 

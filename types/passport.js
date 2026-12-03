@@ -173,7 +173,9 @@ const SECP256K1_ORDER = BigInt('0xfffffffffffffffffffffffffffffffebaaedce6af48a0
 /**
  * The audience a pairwise identity is derived for: the site's origin (v2) or
  * the peer's key (v3). Normalized, so every spelling of one site maps to one key.
- * @param {{ origin?: string, peer?: string }} audience
+ * @param {Object} audience
+ * @param {string} [audience.origin]
+ * @param {string} [audience.peer]
  * @returns {string}
  */
 function pairwiseAudience (audience = {}) {
@@ -194,7 +196,9 @@ function pairwiseAudience (audience = {}) {
  * can tell two audiences' keys belong to one account, or compute either from
  * the other or from the main identity pubkey.
  * @param {Key} key The account's identity private key.
- * @param {{ origin?: string, peer?: string }} audience
+ * @param {Object} audience
+ * @param {string} [audience.origin]
+ * @param {string} [audience.peer]
  * @returns {Key}
  */
 function pairwiseIdentityKey (key, audience) {
@@ -615,6 +619,8 @@ function walletDisclosure (wallet, network) {
  * @param {{ segwit: { xpub: string }, standard: { xpub: string } }} [params.wallet] Needed to disclose `wallet`.
  * @param {Key} [params.cosignerKey] Needed to disclose `cosigner`.
  * @param {string} [params.device] Compressed pubkey of the participant that asked (delegated sign-ins).
+ *   Sent only with `identity: 'main'`: one device key in every site's assertion would link
+ *   the user's per-site identities. The challenge hash already binds the answer to the request.
  * @param {string} [params.clientNonce] v3: the nonce this client sent in its connect; a
  *   challenge carrying another is refused, so one connection's challenge is not signed for another.
  * @param {string} [params.identity] `pairwise` (default): sign with the identity
@@ -658,7 +664,7 @@ function signAssertion (params = {}, key) {
     if (!challenge.request.includes(item)) throw new Error(`signAssertion: the challenge did not ask for ${item}`);
   }
   let device = '';
-  if (params.device) {
+  if (params.device && mode === 'main') {
     device = String(params.device).toLowerCase();
     if (!PUBKEY_PATTERN.test(device)) throw new TypeError('device must be a compressed pubkey');
   }

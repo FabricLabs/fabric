@@ -251,14 +251,15 @@ class ChannelBook extends Book {
    */
   _autoFulfil (session) {
     // A preimage released while the counterparty holds an unrevoked
-    // tie-break alternate could be kept with the HTLC dropped (P3).
-    if (session.hasUnrevokedAlternate()) return null;
-    const ready = !session.busy && session.status === 'open';
+    // tie-break alternate could be kept with the HTLC dropped (P3): then
+    // only learn preimages (so the watchdog can still claim on chain).
+    const blocked = session.hasUnrevokedAlternate();
+    const ready = !blocked && !session.busy && session.status === 'open';
     for (const h of session.state.htlcs) {
       if (h.direction !== 'received') continue;
       const pre = session.preimageFor(h.paymentHashHex) || this.preimageFor(h.paymentHashHex, h);
       if (!pre) continue;
-      if (!session.canFulfil(h)) { session.learnPreimage(h.paymentHashHex, pre); continue; }
+      if (blocked || !session.canFulfil(h)) { session.learnPreimage(h.paymentHashHex, pre); continue; }
       if (!ready) continue;
       try {
         const body = session.fulfillHtlc(h.id, pre);
@@ -544,6 +545,28 @@ open (opts = {}) {
     this.credits.set(key, row);
     this.emit('creditExtended', Object.assign({ session }, row));
     return { ok: true, channelId: session.channelId, outstandingSats: owed + amount };
+  }
+
+  /**
+   * Seller side: drop a credit that was extended but never served (the
+   * exchange it was for failed before delivery). Only a row nothing has been
+   * paid on is released. Takes the same request as {@link ChannelBook#extendCredit},
+   * so hosts wire `sealedBlobCreditRelease: (r) => book.releaseCredit(r)`.
+   * @param {object} opts `{ counterparty, pubkeyHex?, ref }` (or `buyer`, `buyerPubkey`)
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  releaseCredit (opts = {}) {
+    const session = this._sessionOf(opts.counterparty || opts.buyer, opts.pubkeyHex || opts.buyerPubkey || null);
+    if (!session) return { ok: false, error: 'no channel with that buyer' };
+    const ref = creditRef(opts.ref);
+    if (!ref) return { ok: false, error: 'credit ref required' };
+    const key = `${session.channelId}|${ref}`;
+    const row = this.credits.get(key);
+    if (!row) return { ok: false, error: 'no such credit' };
+    if (row.settledAt || row.paidSats > 0) return { ok: false, error: 'credit already paid on' };
+    this.credits.delete(key);
+    this.emit('creditReleased', Object.assign({ session }, row));
+    return { ok: true };
   }
 
   /**

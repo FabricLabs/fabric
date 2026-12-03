@@ -5,7 +5,8 @@
  * Segwit encoding uses the native addon when built, otherwise the vendored
  * sipa reference in `functions/sipa`.
  *
- * @fileoverview Bech32 codec (`Bech32.Codec`) and Fabric payment strings (`Bech32.Payment`).
+ * @fileoverview Bech32 codec (`Bech32.Codec`), Fabric payment strings (`Bech32.Payment`),
+ * and BOLT11 Lightning invoices (`Bech32.Invoice`).
  */
 
 /**
@@ -20,6 +21,8 @@
 const fabricNativeAccel = require('../functions/fabricNativeAccel');
 const sipa = require('../functions/sipa/bech32');
 const sipaSegwit = require('../functions/sipa/segwit_addr');
+const { sha256: nobleSha256 } = require('@noble/hashes/sha2.js');
+const { secp256k1 } = require('@noble/curves/secp256k1.js');
 
 const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
 
@@ -368,6 +371,242 @@ Bech32.fromWords = fromWords;
 Bech32.convertBits = convertBits;
 Bech32.encodeSegwitAddress = encodeSegwitAddress;
 Bech32.decodeSegwitAddress = decodeSegwitAddress;
+// ---------------------------------------------------------------------------
+// BOLT11 Lightning invoices (bech32 without the 90-character limit)
+// ---------------------------------------------------------------------------
+
+/** @private */
+const INVOICE_GENERATOR = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+/**
+ * Longest invoice accepted (BOLT11 has no limit; this bounds the work).
+ * @private
+ */
+const INVOICE_MAX_LENGTH = 7089;
+/** @private */
+const INVOICE_NETWORKS = Object.freeze({ bc: 'mainnet', tb: 'testnet', tbs: 'signet', bcrt: 'regtest', sb: 'simnet' });
+/** @private */
+const INVOICE_MSAT_PER_BTC = 100000000000n;
+/** @private */
+const INVOICE_DEFAULT_EXPIRY_SECONDS = 3600;
+
+/** @private */
+function invoicePolymod (values) {
+  let chk = 1;
+  for (const v of values) {
+    const top = chk >>> 25;
+    chk = ((chk & 0x1ffffff) << 5) ^ v;
+    for (let i = 0; i < 5; i++) if ((top >>> i) & 1) chk ^= INVOICE_GENERATOR[i];
+  }
+  return chk >>> 0;
+}
+
+/** @private */
+function invoiceHrpExpand (hrp) {
+  const out = [];
+  for (let i = 0; i < hrp.length; i++) out.push(hrp.charCodeAt(i) >> 5);
+  out.push(0);
+  for (let i = 0; i < hrp.length; i++) out.push(hrp.charCodeAt(i) & 31);
+  return out;
+}
+
+/** @private */
+function invoiceWordsToBytes (words, pad) {
+  let acc = 0;
+  let bits = 0;
+  const out = [];
+  for (const w of words) {
+    acc = (acc << 5) | w;
+    bits += 5;
+    while (bits >= 8) {
+      bits -= 8;
+      out.push((acc >> bits) & 0xff);
+    }
+    acc &= (1 << bits) - 1;
+  }
+  if (pad && bits > 0) out.push((acc << (8 - bits)) & 0xff);
+  return Buffer.from(out);
+}
+
+/** @private */
+function invoiceWordsToInt (words) {
+  let n = 0;
+  for (const w of words) n = n * 32 + w;
+  return n;
+}
+
+/** @private */
+function invoiceAmountMsatOf (text) {
+  if (!text) return null;
+  const m = /^([0-9]+)([munp]?)$/.exec(text);
+  if (!m || (m[1].length > 1 && m[1][0] === '0')) throw new Error('bad invoice amount');
+  const n = BigInt(m[1]);
+  let msat;
+  switch (m[2]) {
+    case 'm': msat = n * INVOICE_MSAT_PER_BTC / 1000n; break;
+    case 'u': msat = n * INVOICE_MSAT_PER_BTC / 1000000n; break;
+    case 'n': msat = n * INVOICE_MSAT_PER_BTC / 1000000000n; break;
+    case 'p':
+      if (n % 10n !== 0n) throw new Error('bad invoice amount: sub-millisatoshi');
+      msat = n / 10n;
+      break;
+    default: msat = n * INVOICE_MSAT_PER_BTC;
+  }
+  if (msat > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('invoice amount too large');
+  return Number(msat);
+}
+
+/**
+ * Decode a BOLT11 invoice and recover its payee.
+ * @param {string} invoice
+ * @returns {Object} `{ network, amountMsat (null when open), timestamp,
+ *   expiry, expiresAt (seconds), paymentHashHex, descriptionHashHex,
+ *   payee (compressed hex) }`
+ * @private
+ */
+function decodeInvoice (invoice) {
+  const raw = String(invoice || '').trim();
+  if (!raw || raw.length > INVOICE_MAX_LENGTH) throw new Error('invoice length out of range');
+  if (raw !== raw.toLowerCase() && raw !== raw.toUpperCase()) throw new Error('invoice mixes case');
+  const str = raw.toLowerCase();
+  const sep = str.lastIndexOf('1');
+  if (sep < 3 || sep + 7 > str.length) throw new Error('not a bech32 invoice');
+  const hrp = str.slice(0, sep);
+  const words = [];
+  for (const ch of str.slice(sep + 1)) {
+    const v = CHARSET.indexOf(ch);
+    if (v < 0) throw new Error('invalid invoice character');
+    words.push(v);
+  }
+  if (invoicePolymod(invoiceHrpExpand(hrp).concat(words)) !== 1) throw new Error('bad invoice checksum');
+  const data = words.slice(0, -6);
+  const m = /^ln(bcrt|bc|tbs|tb|sb)([0-9]*[munp]?)$/.exec(hrp);
+  if (!m) throw new Error('unknown invoice prefix');
+  if (data.length < 7 + 104) throw new Error('invoice too short');
+
+  const sigWords = data.slice(-104);
+  const body = data.slice(0, -104);
+  const out = {
+    network: INVOICE_NETWORKS[m[1]],
+    amountMsat: invoiceAmountMsatOf(m[2]),
+    timestamp: invoiceWordsToInt(body.slice(0, 7)),
+    expiry: INVOICE_DEFAULT_EXPIRY_SECONDS,
+    paymentHashHex: null,
+    descriptionHashHex: null,
+    payee: null
+  };
+  let declaredPayee = null;
+  let i = 7;
+  while (i < body.length) {
+    if (i + 3 > body.length) throw new Error('truncated invoice field');
+    const type = body[i];
+    const len = body[i + 1] * 32 + body[i + 2];
+    const chunk = body.slice(i + 3, i + 3 + len);
+    if (chunk.length !== len) throw new Error('truncated invoice field');
+    i += 3 + len;
+    // Fields of the wrong length are skipped, as BOLT11 requires.
+    if (type === 1 && len === 52 && out.paymentHashHex == null) out.paymentHashHex = invoiceWordsToBytes(chunk, false).toString('hex');
+    else if (type === 23 && len === 52) out.descriptionHashHex = invoiceWordsToBytes(chunk, false).toString('hex');
+    else if (type === 6) out.expiry = invoiceWordsToInt(chunk);
+    else if (type === 19 && len === 53) declaredPayee = invoiceWordsToBytes(chunk, false).toString('hex');
+  }
+  if (!out.paymentHashHex) throw new Error('invoice has no payment hash');
+
+  const sig = invoiceWordsToBytes(sigWords, false);
+  const recovery = sig[64];
+  if (recovery > 3) throw new Error('bad invoice signature recovery id');
+  const digest = Buffer.from(nobleSha256(Buffer.concat([Buffer.from(hrp, 'utf8'), invoiceWordsToBytes(body, true)])));
+  const compact = sig.subarray(0, 64);
+  if (declaredPayee) {
+    if (!secp256k1.verify(compact, digest, Buffer.from(declaredPayee, 'hex'), { prehash: false, lowS: false })) throw new Error('bad invoice signature');
+    out.payee = declaredPayee;
+  } else {
+    const recovered = Buffer.concat([Buffer.from([recovery]), compact]);
+    const pub = secp256k1.recoverPublicKey(recovered, digest, { prehash: false });
+    out.payee = Buffer.from(pub).toString('hex');
+  }
+  out.expiresAt = out.timestamp + out.expiry;
+  return out;
+}
+
+/** @private */
+function invoiceBytesToWords (bytes) {
+  const out = [];
+  let acc = 0;
+  let bits = 0;
+  for (const b of bytes) {
+    acc = (acc << 8) | b;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      out.push((acc >> bits) & 31);
+    }
+    acc &= (1 << bits) - 1;
+  }
+  if (bits > 0) out.push((acc << (5 - bits)) & 31);
+  return out;
+}
+
+/** @private */
+function invoiceIntToWords (n, minLength = 0) {
+  const out = [];
+  let v = Math.floor(Number(n));
+  while (v > 0) {
+    out.unshift(v % 32);
+    v = Math.floor(v / 32);
+  }
+  while (out.length < minLength) out.unshift(0);
+  return out;
+}
+
+/** @private */
+function invoiceField (type, words) {
+  return [type, Math.floor(words.length / 32), words.length % 32].concat(words);
+}
+
+/**
+ * Encode and sign a BOLT11 invoice. For tests and for hosts without a node
+ * that must hand out a well-formed invoice; it carries no route hints.
+ * @param {Object} opts
+ * @param {string} opts.paymentHashHex 32-byte hex
+ * @param {number} [opts.amountMsat] whole multiple of 100 msat; omitted for an open amount
+ * @param {string} [opts.network='regtest']
+ * @param {number} [opts.timestamp] seconds, default now
+ * @param {number} [opts.expiry=3600] seconds
+ * @param {string} [opts.description='']
+ * @param {Buffer|string} privateKey payee key (32 bytes)
+ * @returns {string} bolt11
+ * @private
+ */
+function encodeInvoice (opts = {}, privateKey) {
+  const network = opts.network || 'regtest';
+  const prefix = Object.keys(INVOICE_NETWORKS).find((k) => INVOICE_NETWORKS[k] === network);
+  if (!prefix) throw new Error(`unknown network ${network}`);
+  let amount = '';
+  if (opts.amountMsat != null) {
+    const msat = Number(opts.amountMsat);
+    if (!Number.isSafeInteger(msat) || msat <= 0) throw new Error('amountMsat must be a positive integer');
+    amount = `${msat * 10}p`;
+  }
+  const hrp = `ln${prefix}${amount}`;
+  const hash = Buffer.from(String(opts.paymentHashHex || ''), 'hex');
+  if (hash.length !== 32) throw new Error('paymentHashHex must be 32 bytes');
+  const timestamp = opts.timestamp != null ? Number(opts.timestamp) : Math.floor(Date.now() / 1000);
+  let words = invoiceIntToWords(timestamp, 7);
+  words = words.concat(invoiceField(1, invoiceBytesToWords(hash)));
+  words = words.concat(invoiceField(13, invoiceBytesToWords(Buffer.from(String(opts.description || ''), 'utf8'))));
+  words = words.concat(invoiceField(6, invoiceIntToWords(opts.expiry != null ? opts.expiry : INVOICE_DEFAULT_EXPIRY_SECONDS, 1)));
+  const digest = Buffer.from(nobleSha256(Buffer.concat([Buffer.from(hrp, 'utf8'), invoiceWordsToBytes(words, true)])));
+  const priv = Buffer.isBuffer(privateKey) ? privateKey : Buffer.from(String(privateKey), 'hex');
+  const rec = Buffer.from(secp256k1.sign(digest, priv, { prehash: false, format: 'recovered' }));
+  const sig = Buffer.concat([rec.subarray(1, 65), rec.subarray(0, 1)]);
+  const data = words.concat(invoiceBytesToWords(sig));
+  const mod = invoicePolymod(invoiceHrpExpand(hrp).concat(data, [0, 0, 0, 0, 0, 0])) ^ 1;
+  const checksum = [];
+  for (let i = 0; i < 6; i++) checksum.push((mod >> (5 * (5 - i))) & 31);
+  return hrp + '1' + data.concat(checksum).map((w) => CHARSET[w]).join('');
+}
+
+
 Bech32.Payment = {
   FABRIC_ROUTED_PAYMENT_HRP,
   FABRIC_ROUTED_PAYMENT_PREFIX,
@@ -377,6 +616,18 @@ Bech32.Payment = {
   decodeFabricRoutedPayment,
   encodeFabricRoutedPaymentV0,
   isFabricRoutedPaymentString
+};
+
+/**
+ * BOLT11 invoices: {@link decodeInvoice} reads network, amount, timestamp,
+ * expiry, payment hash and the payee (recovered from the signature);
+ * {@link encodeInvoice} signs one (tests, node-less hosts). Pure: no RPC.
+ * Route hints, features and payment secrets are left to the paying node.
+ */
+Bech32.Invoice = {
+  NETWORKS: INVOICE_NETWORKS,
+  decode: decodeInvoice,
+  encode: encodeInvoice
 };
 
 module.exports = Bech32;

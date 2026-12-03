@@ -130,7 +130,7 @@ describe('@fabric/core/types/delegation', function () {
     assert.strictEqual((await passport.outboxItem(req.hash)).status, 'signed');
     const v = verifyAssertion(got.result.answer.uri, { origin: SITE, nonce: c.nonce, challengeHash: c.hash, network: 'regtest', allow: c.request, challengeExpiresAt: c.expiresAt });
     assert.strictEqual(v.ok, true, v.error);
-    assert.strictEqual(v.device, PASSPORT.identity.pubkey);
+    assert.strictEqual(v.device, null, 'a pairwise answer names no device sites could link by');
     assert.strictEqual((await hub.inboxItem(req.hash)).rule, 'goon-sign-in');
   });
 
@@ -282,6 +282,38 @@ describe('@fabric/core/types/delegation', function () {
     assert.strictEqual((await hub.pending()).length, 1);
   });
 
+  it('expires pending entries stored without `until` by an earlier version', async function () {
+    let now = Date.now();
+    const clock = () => now;
+    const passport = new Delegation({ key: PASSPORT.identity.key, now: clock });
+    const hub = new Delegation({ key: HUB.identity.key, now: clock, maxPendingPerGrant: 1 });
+    const grant = await hub.grant({ grantee: PASSPORT.identity.pubkey, scopes: ['message'] });
+    await passport.receive(grant.uri);
+    const ask = async (text) => hub.receive((await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', text]) })).uri);
+    const first = await ask('a');
+    assert.ok(first.ok);
+    delete hub._state.inbox[first.hash].until; // as written before `until` existed
+    now += 2 * 24 * 60 * 60 * 1000;
+    assert.ok((await ask('b')).ok, 'the legacy entry no longer holds the cap');
+  });
+
+  it('keeps a request actionable for as long as intake would accept it', async function () {
+    let now = Date.now();
+    const clock = () => now;
+    const passport = new Delegation({ key: PASSPORT.identity.key, now: clock });
+    const hub = new Delegation({ key: HUB.identity.key, now: clock });
+    const grant = await hub.grant({ grantee: PASSPORT.identity.pubkey, scopes: ['message'] });
+    await passport.receive(grant.uri);
+    const sent = await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', 'skew']) });
+    const first = await hub.receive(sent.uri);
+    const expiresAt = hub._state.inbox[first.hash].until - Delegation.DELEGATION_CLOCK_SKEW_MS;
+    now = expiresAt + 1000; // past its nominal expiry, inside the skew window
+    const again = await hub.receive(sent.uri);
+    assert.strictEqual(again.status, 'pending', 'a prune inside the window does not expire it');
+    const pending = (await hub.pending()).find((p) => p.hash === first.hash);
+    assert.ok((await hub.sign(first.hash, d.answerMessage(pending.read, HUB.identity.key))).uri);
+  });
+
   it('serializes concurrent writes', async function () {
     const passport = new Delegation({ key: PASSPORT.identity.key });
     const hub = new Delegation({ key: HUB.identity.key });
@@ -430,7 +462,11 @@ describe('@fabric/core/types/delegation frames', function () {
       const a = d.answerPassport(read, { signer: 'hub', network: 'regtest', wallet: HUB.wallet, now: NOW + 300 }, HUB.identity.key);
       const v = verifyAssertion(a.uri, { origin: SITE, nonce: c.nonce, challengeHash: c.hash, network: 'regtest', allow: c.request, challengeExpiresAt: c.expiresAt, now: NOW + 400 });
       assert.strictEqual(v.ok, true, v.error);
-      assert.strictEqual(v.device, PASSPORT.identity.pubkey);
+      assert.strictEqual(v.device, null, 'pairwise: no device');
+      const main = d.answerPassport(read, { signer: 'hub', network: 'regtest', identity: 'main', wallet: HUB.wallet, now: NOW + 300 }, HUB.identity.key);
+      const vm = verifyAssertion(main.uri, { origin: SITE, nonce: c.nonce, challengeHash: c.hash, network: 'regtest', allow: c.request, challengeExpiresAt: c.expiresAt, now: NOW + 400 });
+      assert.strictEqual(vm.ok, true, vm.error);
+      assert.strictEqual(vm.device, PASSPORT.identity.pubkey, 'main: names the asker');
 
       const result = d.createResult({ request: read.hash, answer: a.uri, now: NOW + 500 }, HUB.identity.key);
       const back = d.readResult(result.uri, { now: NOW + 600 });

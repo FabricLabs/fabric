@@ -667,31 +667,47 @@ describe('@fabric/core/functions/contractSidechainLocal path hardening', functio
     assert.strictEqual(again.created, false);
   });
 
-  it('buys a free exchange listing over document exchanges and refuses priced ones', function () {
+  it('buys free and priced exchange listings through one protocol (the market agent)', async function () {
+    const EventEmitter = require('events');
+    const DocumentExchange = require('../types/documentExchange');
     const opened = [];
-    const peer = {
+    const peer = Object.assign(new EventEmitter(), {
       _state: { content: { documents: {}, documentRates: {} } },
       settings: {},
+      connections: { 's:1': {} },
+      _documentExchanges: new Map(),
       openDocumentExchange (seller, opts) { opened.push({ seller, opts }); return { ok: true, exchangeId: `x${opened.length}` }; }
-    };
+    });
     const exchange = new CliDocumentExchange({
       getPeer: () => peer,
       getFilesystem: () => null,
-      getSettings: () => ({ network: 'regtest' }),
+      getSettings: () => ({ network: 'regtest', documentMarketTickMs: 0 }),
       getNetworkName: () => 'regtest'
     });
-    const DocumentExchange = require('../types/documentExchange');
-    let offers = [{ documentId: 'doc', exchange: true, sellerAddress: 's:1', sellerId: 's', rateSats: 0, blobTotal: DocumentExchange.MAX_EXCHANGE_BLOBS + 1 }];
-    exchange.offerBook = { listOffers: () => offers, rankOffers: (o) => o };
-    const out = exchange.buy('doc');
-    assert.ok(out.ok, out.error);
-    assert.strictEqual(opened.length, 2);
+    const blobTotal = DocumentExchange.MAX_EXCHANGE_BLOBS + 1;
+    const offers = [{ documentId: 'doc', exchange: true, sellerAddress: 's:1', sellerId: 's', rateSats: 0, blobTotal }];
+    const book = exchange.offerBook;
+    book.listOffers = (f = {}) => offers.filter((o) => !f.documentId || o.documentId === f.documentId);
+    book.rankOffers = (o) => o;
+
+    const free = exchange.buy('doc');
+    assert.ok(free.ok, free.error);
+    assert.match(free.message, /free/);
+    await exchange.market().tick();
+    assert.ok(opened.length >= 1, 'a free exchange is opened');
     assert.ok(opened.every((o) => o.opts.rail === 'free' && o.opts.maxSats === 0));
 
-    offers = [Object.assign({}, offers[0], { rateSats: 1000 })];
-    const priced = exchange.buy('doc');
-    assert.strictEqual(priced.ok, false);
-    assert.match(priced.error, /market agent/);
-    assert.strictEqual(opened.length, 2);
+    offers.push({ documentId: 'paid', exchange: true, sellerAddress: 's:1', sellerId: 's', rateSats: 1000, blobTotal: 1 });
+    const before = opened.length;
+    const refused = exchange.buy('paid', 'auto', 0);
+    assert.strictEqual(refused.ok, false, 'a priced listing needs a cap above 0');
+    const paid = exchange.buy('paid');
+    assert.ok(paid.ok, paid.error);
+    assert.match(paid.message, /up to 1000 sats/);
+    await exchange.market().tick();
+    const mine = opened.slice(before);
+    assert.ok(mine.length >= 1, 'the priced listing opens an exchange too');
+    assert.ok(mine.every((o) => o.opts.documentId === 'paid' && o.opts.rail !== 'free' && o.opts.maxSats <= 1000));
+    await exchange.market().stop();
   });
 });

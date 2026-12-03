@@ -1677,7 +1677,10 @@ class FabricShell extends Service {
     // Only `settings.key`: the Peer builds its key from that alone, so
     // top-level `xprv` / `private` / `mnemonic` would leave a random node key.
     const given = settings.key;
-    const configured = given instanceof Key ? !!given.private : Codec.hasKeyMaterial(given);
+    // A string is taken as the Peer takes it (`{ seed: key }`): a stable key.
+    const configured = given instanceof Key
+      ? !!given.private
+      : (typeof given === 'string' ? given.trim() !== '' : Codec.hasKeyMaterial(given));
     if (configured && node && node.key && node.key.private) {
       return Store.openEncrypted(Object.assign({}, settings, { key: node.key }));
     }

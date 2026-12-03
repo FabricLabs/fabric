@@ -18,9 +18,19 @@
  * 3. **Delivery**: the buyer keeps each `C'_i` whose hash the terms commit to.
  * 4. **Funded** (buyer → seller, `DocumentExchangeFunded`): an HTLC (L1 or
  *    channel) locked to `paymentHash`, or a credit transfer reference.
+ *    On the `lightning` rail the buyer pays the BOLT11 invoice in the terms
+ *    instead; the notice is informational.
  * 5. **Reveal**: `S` reaches the buyer by the seller's HTLC claim, a channel
- *    fulfil, or `DocumentExchangeReveal`. The buyer derives every `K'_i` and
- *    opens what it already holds.
+ *    fulfil, the Lightning payment's preimage, or `DocumentExchangeReveal`.
+ *    The buyer derives every `K'_i` and opens what it already holds.
+ *
+ * Lightning rail: the seller's Lightning node issues an invoice locked to
+ * the preimage `S` itself (`paymentHash = SHA256(S)`), and the signed terms
+ * carry it. The buyer checks that the invoice pays exactly that hash and
+ * `priceSats`, and that it outlives the terms, before paying. Paying
+ * releases `S` to the buyer atomically, through the Lightning Network; the
+ * seller's {@link DocumentExchange#settleLightning} then completes its side
+ * once its node reports the invoice paid. Fabric channels are not involved.
  *
  * What it guarantees: delivery of decryptable committed ciphertext. The
  * buyer pays only for ciphertext it holds and the terms commit to, and the
@@ -51,6 +61,7 @@ const EventEmitter = require('events');
 const { schnorr } = require('@noble/curves/secp256k1.js');
 const { stableStringify, jsonSafe } = require('../functions/fabricCanonicalJson');
 const HKDF = require('./hkdf');
+const Bolt11 = require('./bech32').Invoice;
 const Key = require('./key');
 
 const EXCHANGE_VERSION = 1;
@@ -65,8 +76,13 @@ const TYPES = Object.freeze({
   ABORT: 'DocumentExchangeAbort'
 });
 
-/** How the buyer pays: an L1 HTLC, a channel HTLC, credit (secret first, transfer after), or nothing. */
-const RAILS = Object.freeze(['htlc', 'channel', 'credit', 'free']);
+/**
+ * How the buyer pays: an L1 HTLC, a Fabric channel HTLC, a BOLT11 invoice on
+ * the Lightning Network, credit (secret first, transfer after), or nothing.
+ */
+const RAILS = Object.freeze(['htlc', 'channel', 'lightning', 'credit', 'free']);
+/** Longest BOLT11 invoice terms may carry (one frame). */
+const MAX_INVOICE_LENGTH = 2048;
 
 /** Most blobs one exchange may cover: its terms (about 130 bytes a blob) fit one frame. A bigger document takes several exchanges. */
 const MAX_EXCHANGE_BLOBS = 128;
@@ -354,6 +370,25 @@ function readOpen (body, options = {}) {
 }
 
 /**
+ * Check a BOLT11 invoice against the terms it is carried in: it pays exactly
+ * `paymentHashHex` and `priceSats`, and can still be paid until `expiresAt`.
+ * @param {string} invoice
+ * @param {Object} expect `{ paymentHashHex, priceSats, expiresAt, network? }`
+ * @returns {Object} decoded invoice
+ * @private
+ */
+function lightningInvoiceOf (invoice, expect) {
+  const s = String(invoice == null ? '' : invoice).trim();
+  if (!s || s.length > MAX_INVOICE_LENGTH) throw new Error('the lightning rail needs an invoice');
+  const decoded = Bolt11.decode(s);
+  if (decoded.paymentHashHex !== expect.paymentHashHex) throw new Error('the invoice pays another payment hash');
+  if (decoded.amountMsat !== expect.priceSats * 1000) throw new Error('the invoice amount is not the price');
+  if (decoded.expiresAt * 1000 < expect.expiresAt) throw new Error('the invoice expires before the terms');
+  if (expect.network && decoded.network !== expect.network) throw new Error(`the invoice is for ${decoded.network}, not ${expect.network}`);
+  return decoded;
+}
+
+/**
  * Seller: terms for an open. `sealed` is {@link sealExchange} output for the
  * open's blobs; only hashes, sizes, and IVs go into the terms.
  * @param {Object} params
@@ -362,6 +397,7 @@ function readOpen (body, options = {}) {
  * @param {number} params.priceSats total for every blob
  * @param {number} [params.expiresAt] default the open's
  * @param {number} [params.refundLocktime] L1 HTLC refund height (htlc rail)
+ * @param {string} [params.invoice] BOLT11 locked to `sealed.paymentHashHex` (lightning rail)
  * @param {Buffer|string|Key} sellerPriv
  * @returns {Object} signed `DocumentExchangeTerms`
  */
@@ -378,6 +414,8 @@ function createTerms (params = {}, sellerPriv) {
   const priceSats = satsOf('priceSats', params.priceSats);
   if (priceSats > open.maxSats) throw new Error('price is above the buyer\'s maxSats');
   if (open.rail === 'free' && priceSats !== 0) throw new Error('the free rail has no price');
+  if (open.rail === 'lightning' && priceSats < 1) throw new Error('the lightning rail needs a price');
+  if (open.rail !== 'lightning' && params.invoice != null) throw new Error('only the lightning rail carries an invoice');
   const body = {
     type: TYPES.TERMS,
     v: EXCHANGE_VERSION,
@@ -393,13 +431,18 @@ function createTerms (params = {}, sellerPriv) {
     expiresAt: params.expiresAt != null ? Math.min(timeOf('expiresAt', params.expiresAt), open.expiresAt) : open.expiresAt
   };
   if (params.refundLocktime != null) body.refundLocktime = satsOf('refundLocktime', params.refundLocktime);
+  if (open.rail === 'lightning') {
+    lightningInvoiceOf(params.invoice, body);
+    body.invoice = String(params.invoice).trim();
+  }
   return signBody(body, sellerPriv);
 }
 
 /**
  * Buyer: check terms against the open it sent.
  * @param {Object} body
- * @param {Object} options `{ open, seller?, now? }` — `seller` pins the expected x-only key
+ * @param {Object} options `{ open, seller?, now?, network? }` — `seller` pins the expected x-only key;
+ *   `network` pins a lightning invoice's network
  * @returns {{ ok: boolean, terms: (Object|undefined), id: (string|undefined), error: (string|undefined) }}
  */
 function readTerms (body, options = {}) {
@@ -429,11 +472,17 @@ function readTerms (body, options = {}) {
       signature: String(body.signature || '').toLowerCase()
     };
     if (body.refundLocktime != null) terms.refundLocktime = satsOf('refundLocktime', body.refundLocktime);
+    if (body.invoice != null) terms.invoice = String(body.invoice);
     if (terms.exchangeId !== open.exchangeId || terms.open !== bodyId(open)) return fail('the terms answer another open');
     if (terms.documentId !== open.documentId || terms.rail !== open.rail || terms.buyer !== open.buyer) return fail('the terms change the open');
     if (blobs.length !== open.blobs.length || blobs.some((b, i) => b.index !== open.blobs[i])) return fail('the terms cover other blobs');
     if (terms.priceSats > open.maxSats) return fail('the price is above maxSats');
     if (terms.rail === 'free' && terms.priceSats !== 0) return fail('the free rail has no price');
+    if (terms.rail !== 'lightning' && terms.invoice != null) return fail('only the lightning rail carries an invoice');
+    if (terms.rail === 'lightning') {
+      if (terms.priceSats < 1) return fail('the lightning rail needs a price');
+      lightningInvoiceOf(terms.invoice, Object.assign({ network: options.network }, terms));
+    }
     if (terms.expiresAt > open.expiresAt) return fail('the terms outlive the open');
     const now = options.now != null ? Number(options.now) : Date.now();
     if (terms.expiresAt <= now) return fail('the terms have expired');
@@ -598,6 +647,8 @@ class DocumentExchange extends EventEmitter {
     this._priv = privOf(settings.key);
     this.pubkey = xOnlyFromPriv(this._priv);
     this._now = typeof settings.now === 'function' ? settings.now : () => Date.now();
+    // Lightning rail: the network a buyer accepts invoices for (any when unset).
+    this._lightningNetwork = settings.lightningNetwork || null;
     this._state = {
       status: 'new',
       open: null,
@@ -644,12 +695,26 @@ class DocumentExchange extends EventEmitter {
   }
 
   /** @private */
+  /**
+   * Whether the buyer began funding: a start time is recorded. Compared with
+   * `null`, so a clock reading 0 still counts.
+   * @private
+   */
+  _fundingBegun () {
+    return this._state.fundingStarted != null;
+  }
+
   _expired () {
     // A buyer whose payment has started (or is recorded) is not expired by
     // the clock: the terms deadline is not proof of a refund. It stays until
     // the secret opens it, fraud, or the host records the refund
     // (`markRefunded`).
-    if (this.role === 'buyer' && (this._state.fundingStarted || this._state.status === 'funded')) return false;
+    if (this.role === 'buyer' && (this._fundingBegun() || this._state.status === 'funded')) return false;
+    // A seller that accepted a funded notice keeps its secret past the terms
+    // deadline while its host verifies the payment: the buyer's HTLC is
+    // funded, and expiring here would leave the seller unable to reveal or
+    // claim it.
+    if (this.role === 'seller' && this._state.status === 'funded') return false;
     const t = this._state.terms || this._state.open;
     return !!(t && t.expiresAt <= this._now());
   }
@@ -679,7 +744,7 @@ class DocumentExchange extends EventEmitter {
    */
   receiveTerms (body, options = {}) {
     if (this.role !== 'buyer' || this._state.status !== 'opened') return fail(`terms are not expected while ${this._state.status}`);
-    const read = readTerms(body, { open: this._state.open, seller: options.seller, now: this._now() });
+    const read = readTerms(body, { open: this._state.open, seller: options.seller, now: this._now(), network: options.network || this._lightningNetwork || undefined });
     if (!read.ok) return read;
     this._state.terms = read.terms;
     this._state.termsId = read.id;
@@ -723,7 +788,7 @@ class DocumentExchange extends EventEmitter {
    */
   canFund () {
     if (this.role !== 'buyer') return fail('only a buyer funds');
-    if (this._state.fundingStarted) return fail('funding already started');
+    if (this._fundingBegun()) return fail('funding already started');
     if (this._state.status === 'delivered' && this._expired()) this._to('expired');
     if (this._state.status !== 'delivered') return fail(`cannot fund while ${this._state.status}`);
     return { ok: true };
@@ -744,7 +809,7 @@ class DocumentExchange extends EventEmitter {
 
   /** Buyer: a payment has started (see {@link beginFunding}). */
   get fundingStarted () {
-    return !!this._state.fundingStarted;
+    return this._fundingBegun();
   }
 
   /**
@@ -757,7 +822,7 @@ class DocumentExchange extends EventEmitter {
    */
   markFunded (details = {}) {
     if (this.role !== 'buyer') throw new Error('only a buyer funds');
-    if (!this._state.fundingStarted || this._state.status !== 'delivered') {
+    if (!this._fundingBegun() || this._state.status !== 'delivered') {
       const can = this.canFund();
       if (!can.ok) throw new Error(can.error);
     }
@@ -852,7 +917,9 @@ class DocumentExchange extends EventEmitter {
    * @param {number} offer.priceSats total for the requested blobs (0 on the free rail)
    * @param {number} [offer.refundLocktime]
    * @param {number} [offer.expiresAt]
-   * @param {string} [offer.secret] fixed secret (tests)
+   * @param {string} [offer.secret] fixed secret: the preimage the lightning
+   *   rail's invoice is locked to (random otherwise; fixed in tests)
+   * @param {string} [offer.invoice] BOLT11 locked to `SHA256(offer.secret)` (lightning rail)
    * @returns {{ ok: boolean, terms: (Object|undefined), deliveries: (Array|undefined), error: (string|undefined) }}
    */
   quote (body, offer = {}) {
@@ -870,7 +937,7 @@ class DocumentExchange extends EventEmitter {
     let sealed;
     try {
       sealed = sealExchange({ exchangeId: open.exchangeId, blobs: plaintexts, secret: offer.secret });
-      terms = createTerms({ open, sealed, priceSats: offer.priceSats, refundLocktime: offer.refundLocktime, expiresAt: offer.expiresAt }, this._priv);
+      terms = createTerms({ open, sealed, priceSats: offer.priceSats, refundLocktime: offer.refundLocktime, expiresAt: offer.expiresAt, invoice: offer.invoice }, this._priv);
     } catch (err) {
       return fail(err.message);
     }
@@ -898,11 +965,27 @@ class DocumentExchange extends EventEmitter {
     const read = readFunded(body, { terms: this._state.terms });
     if (!read.ok) return read;
     this._state.funded = read.funded;
+    // Lightning: the notice is a claim. Only the seller's own node saying
+    // the invoice is paid moves the exchange (settleLightning).
+    if (this._state.terms.rail === 'lightning') return read;
     // Credit: the secret went first. A signed notice says who claims to have
     // paid, not that the transfer happened: the exchange stays `revealed`
     // until the host confirms the ledger transfer (confirmCredit).
     if (this._state.status !== 'revealed') this._to('funded');
     return read;
+  }
+
+  /**
+   * Seller on the lightning rail: the host's Lightning node reports the
+   * terms' invoice paid (which already released `S` to the buyer through
+   * the network). Records the payment and sends a signed reveal as well, so
+   * a buyer that lost the payment result can still open its ciphertexts.
+   * @returns {Object} signed reveal (also emitted as `send`)
+   */
+  settleLightning () {
+    if (this.role !== 'seller' || !this._state.terms || this._state.terms.rail !== 'lightning') throw new Error('not a lightning exchange');
+    if (this._state.status === 'quoted') this._to('funded', { rail: 'lightning' });
+    return this.reveal();
   }
 
   /**
@@ -919,8 +1002,8 @@ class DocumentExchange extends EventEmitter {
   }
 
   /**
-   * Seller: release the secret to the buyer. After payment on the htlc and
-   * channel rails; at once on credit (pay after verify) and free.
+   * Seller: release the secret to the buyer. After payment on the htlc,
+   * channel and lightning rails; at once on credit (pay after verify) and free.
    * @returns {Object} signed reveal (also emitted as `send`)
    */
   reveal () {
@@ -956,7 +1039,7 @@ class DocumentExchange extends EventEmitter {
     const allowed = TRANSITIONS[this.role][this._state.status] || [];
     if (!allowed.includes('aborted') || !this.exchangeId) return null;
     // A buyer's payment is under way: keep the ciphertexts its secret opens.
-    if (this.role === 'buyer' && this._state.fundingStarted) return null;
+    if (this.role === 'buyer' && this._fundingBegun()) return null;
     const body = createAbort({ exchangeId: this.exchangeId, reason }, this._priv);
     this._state.reason = String(reason || '');
     this._to('aborted', { reason: this._state.reason });
@@ -973,7 +1056,7 @@ class DocumentExchange extends EventEmitter {
     if (!read.ok) return read;
     const allowed = TRANSITIONS[this.role][this._state.status] || [];
     if (!allowed.includes('aborted')) return fail(`cannot abort while ${this._state.status}`);
-    if (this.role === 'buyer' && this._state.fundingStarted) return fail('payment under way: kept until it settles');
+    if (this.role === 'buyer' && this._fundingBegun()) return fail('payment under way: kept until it settles');
     this._state.reason = read.reason;
     this._to('aborted', { reason: read.reason, by: 'counterparty' });
     return { ok: true };
@@ -988,8 +1071,10 @@ class DocumentExchange extends EventEmitter {
   markRefunded () {
     if (this.role !== 'buyer') return fail('only a buyer refunds');
     const status = this._state.status;
-    if (status !== 'funded' && !(status === 'delivered' && this._state.fundingStarted)) return fail(`nothing to refund while ${status}`);
+    if (status !== 'funded' && !(status === 'delivered' && this._fundingBegun())) return fail(`nothing to refund while ${status}`);
     this._to('expired', { reason: 'refunded' });
+    // Refunded: the secret will never open these; keep only the metadata.
+    this._state.ciphertexts = new Map();
     return { ok: true };
   }
 
@@ -1021,7 +1106,7 @@ class DocumentExchange extends EventEmitter {
       terms: this._state.terms,
       secretHex: this._state.secretHex,
       funded: this._state.funded,
-      fundingStarted: this._state.fundingStarted || null,
+      fundingStarted: this._fundingBegun() ? this._state.fundingStarted : null,
       paid: this._state.paid,
       ciphertexts: [...this._state.ciphertexts.entries()].map(([index, ct]) => ({ index, ciphertext: ct.toString('hex') })),
       fraud: this._state.fraud,
@@ -1047,7 +1132,7 @@ class DocumentExchange extends EventEmitter {
       termsId: data.terms ? bodyId(data.terms) : null,
       secretHex: data.secretHex || null,
       funded: data.funded || null,
-      fundingStarted: Number(data.fundingStarted) || null,
+      fundingStarted: data.fundingStarted != null && Number.isFinite(Number(data.fundingStarted)) ? Number(data.fundingStarted) : null,
       paid: !!data.paid,
       ciphertexts: new Map((data.ciphertexts || []).map((c) => [Number(c.index), Buffer.from(c.ciphertext, 'hex')])),
       fraud: data.fraud || null,
@@ -1077,6 +1162,7 @@ DocumentExchange.VERSION = EXCHANGE_VERSION;
 DocumentExchange.TAG = EXCHANGE_TAG;
 DocumentExchange.TYPES = TYPES;
 DocumentExchange.RAILS = RAILS;
+DocumentExchange.MAX_INVOICE_LENGTH = MAX_INVOICE_LENGTH;
 DocumentExchange.BUYER_STATES = BUYER_STATES;
 DocumentExchange.SELLER_STATES = SELLER_STATES;
 DocumentExchange.TRANSITIONS = TRANSITIONS;
