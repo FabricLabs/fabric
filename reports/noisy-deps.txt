@@ -1,29 +1,29 @@
 Analyzing package update frequency...
 
 Most Frequently Updated Current Dependencies:
-══════════════════════════
-1.  @noble/hashes     │ 11 updates
-2.  node-addon-api    │ 10 updates
-3.  zeromq            │  9 updates
-4.  mocha             │  7 updates
-5.  path-to-regexp    │  7 updates
-6.  honkit            │  7 updates
-7.  jayson            │  6 updates
-8.  merkletreejs      │  6 updates
-9.  commander         │  5 updates
-10. @noble/curves     │  5 updates
-11. chai              │  4 updates
-12. ecpair            │  4 updates
-13. jsdoc             │  4 updates
-14. jsdoc-to-markdown │  4 updates
-15. eslint            │  4 updates
-16. c8                │  4 updates
-17. elliptic          │  4 updates
-18. js-beautify       │  4 updates
-19. buffer            │  4 updates
-20. node-gyp          │  3 updates
-21. redis             │  3 updates
-22. bn.js             │  3 updates
-23. bitcoinjs-lib     │  3 updates
-24. cross-env         │  3 updates
-25. fast-json-patch   │  3 updates
+════════════════════════
+1.  @noble/hashes   │ 13 updates
+2.  node-addon-api  │ 13 updates
+3.  mocha           │ 11 updates
+4.  zeromq          │ 10 updates
+5.  eslint          │  9 updates
+6.  jayson          │  8 updates
+7.  redis           │  8 updates
+8.  commander       │  7 updates
+9.  @noble/curves   │  7 updates
+10. bitcoinjs-lib   │  6 updates
+11. node-gyp        │  6 updates
+12. c8              │  5 updates
+13. js-beautify     │  5 updates
+14. content-type    │  4 updates
+15. fast-json-patch │  4 updates
+16. bn.js           │  4 updates
+17. cross-env       │  4 updates
+18. jsdoc           │  4 updates
+19. buffer          │  4 updates
+20. ts-morph        │  2 updates
+21. level           │  2 updates
+22. docco           │  2 updates
+23. cross-fetch     │  2 updates
+24. debug-trace     │  2 updates
+25. json-pointer    │  2 updates

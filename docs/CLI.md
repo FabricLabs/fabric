@@ -1,7 +1,11 @@
-# Fabric CLI (terminal)
-The Fabric TUI (`types/cli.js`) is a slash-command shell over a local Fabric peer,
-optional Bitcoin/Lightning services, and contract-driven workflows (document
-exchange, HTLCs, programs, …).
+# Fabric TUI (terminal interface)
+The TUI is the terminal interface, and it includes the UI. `types/cli.js` is the
+slash-command shell over a local Fabric peer, optional Bitcoin/Lightning services,
+and contract-driven workflows (document exchange, HTLCs, programs, …).
+
+The CLI is the `fabric` binary. It is interactive: `fabric setup` is a CLI command
+that opens the setup UI on a TTY. Only `fabric run` streams. See
+[CLI-BINARY.md](CLI-BINARY.md).
 
 ## Setup (environment keys)
 `fabric setup` is a Blessed screen (`types/setup.js`). The wallet

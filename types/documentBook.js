@@ -19,6 +19,7 @@ const crypto = require('crypto');
 const { contentHashHexFromObject } = require('../functions/documentPaymentHash');
 const { stableStringify, jsonSafe } = require('../functions/fabricCanonicalJson');
 const Document = require('./document');
+const { sealDiscovery, openDiscovery } = Document;
 const {
   INVENTORY_RESPONSE_PAGE_BYTES,
   MAX_DOCUMENT_BLOBS,
@@ -200,6 +201,58 @@ function safeInteger (v) {
 function selectorHex (buf) {
   if (!Buffer.isBuffer(buf) || buf.length !== 32 || buf.equals(Buffer.alloc(32))) return null;
   return buf.toString('hex');
+}
+
+/** Prefix on a bid or ask `document` string whose selectors are sealed. */
+const DISCOVERY_PREFIX = 'fsk1:';
+
+/**
+ * Private key bytes from a Key, a Buffer, or hex.
+ * @param {*} key
+ * @returns {Buffer|string|null}
+ * @private
+ */
+function privateOf (key) {
+  if (key == null) return null;
+  if (Buffer.isBuffer(key) || typeof key === 'string') return key;
+  return key.private || null;
+}
+
+/**
+ * `fsk1:` token sealing the document id, tree, and leaf to one recipient.
+ * @param {Object} opts
+ * @returns {string}
+ * @private
+ */
+function discoveryDocument (opts) {
+  const recipient = Key.pubkeyCompressed(opts.recipientPubkey);
+  if (!recipient) throw new Error('recipient pubkey required');
+  const sealed = sealDiscovery({
+    senderPrivateKey: opts.senderPrivateKey,
+    recipientPubkey: recipient,
+    documentId: opts.documentId,
+    merkleRootHex: opts.merkleRootHex,
+    blobHashHex: opts.blobHashHex,
+    blobIndex: opts.blobIndex
+  });
+  return DISCOVERY_PREFIX + sealed.token;
+}
+
+/**
+ * Open a discovery document field. Not a party, or no key, leaves it sealed.
+ * @param {string} documentField
+ * @param {*} key
+ * @returns {{ ok: true, documentId: string, merkleRootHex: (string|null), blobHashHex: (string|null), blobIndex: number, senderPubkey: string } | { ok: false, sealed: true }}
+ * @private
+ */
+function readDiscovery (documentField, key) {
+  if (typeof documentField !== 'string' || !documentField.startsWith(DISCOVERY_PREFIX)) return null;
+  const priv = privateOf(key);
+  if (!priv) return { ok: false, sealed: true };
+  const opened = openDiscovery({ token: documentField.slice(DISCOVERY_PREFIX.length), privateKey: priv });
+  if (opened.error === 'invalid discovery blobIndex') return opened;
+  if (!opened.ok) return { ok: false, sealed: true };
+  return opened;
 }
 
 /**
@@ -463,13 +516,46 @@ class DocumentBook extends Book {
 
   /**
    * Verify a `FraudProof` body (`types/witness`) and penalize the offender
+   * locally, then returns a gossip body any peer may broadcast. The body names
+   * the offender and carries the signed penalty transaction. It does not carry
+   * the proof's artifacts, so a content key in the evidence stays out of the
+   * flood. The first confirmed broadcast of `penaltyTxHex` spends the output.
+   * @param {Object} body `CONTRACT_MESSAGE` body
+   * @param {Object} [ctx] chain view / epoch for the proof kind
+   * @param {string} penaltyTxHex signed penalty transaction
+   * @returns {{ ok: boolean, offender: string|null, reason: string|null, penalized: string[], duplicate: (boolean|undefined), announcement: (Object|null) }}
+   */
+  gossipPenalty (body, ctx = {}, penaltyTxHex) {
+    const tx = String(penaltyTxHex || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{2,}$/.test(tx) || tx.length % 2 !== 0) {
+      return { ok: false, offender: null, reason: 'penalty transaction required', penalized: [], announcement: null };
+    }
+    const { FraudProof } = require('./witness');
+    const proof = body instanceof FraudProof ? body : FraudProof.fromBody(body);
+    const evidenceIds = proof && typeof proof.evidenceIds === 'function' ? proof.evidenceIds().slice() : [];
+    const kind = proof && proof.kind ? String(proof.kind) : null;
+    const verdict = this.ingestFraudProof(body, ctx);
+    if (!verdict.ok) return Object.assign({ announcement: null }, verdict);
+    return Object.assign({
+      announcement: {
+        type: 'PenaltyGossip',
+        offender: verdict.offender,
+        kind,
+        evidenceIds,
+        penaltyTxHex: tx
+      }
+    }, verdict);
+  }
+
+  /**
+   * Verify a `FraudProof` body (`types/witness`) and penalize the offender
    * locally. The penalty lands on the offender's x-only key and sticks: every
    * seller whose offers carry that key as their verified AMP signer
    * (`ampSignerPubkey`, from `signerPubkeyHex` at ingest) scores with it, now
    * and on later ingests. Self-asserted `sellerPubkey` / `sellerId` never
    * route a penalty. Each evidence id counts once; verdicts that name no
-   * offender (`reputational: false`) penalize nobody. Reputation stays local
-   * (decision 4).
+   * offender (`reputational: false`) penalize nobody. Gossip of a proven
+   * penalty is {@link DocumentBook#gossipPenalty}.
    * @param {Object} body `CONTRACT_MESSAGE` body
    * @param {Object} [ctx] chain view / epoch for the proof kind
    * @returns {{ ok: boolean, offender: string|null, reason: string|null, penalized: string[], duplicate: (boolean|undefined) }}
@@ -885,80 +971,131 @@ class DocumentBook extends Book {
    * @param {string} [opts.blobHashHex] only a chunk with this leaf hash
    * @param {number} [opts.ttlSeconds=600] at most `DOCUMENT_BID_MAX_TTL_SECONDS`
    * @param {number} [opts.now] unix seconds
-   * @param {Key} [opts.key] signer
-   * @returns {{ message: Message, bid: object }}
-   */
-  static createBid (opts = {}) {
-    const fail = (reason) => { throw new Error(`DocumentBook.createBid: ${reason}`); };
-    const documentId = documentIdOf(opts.documentId);
-    if (!documentId) fail(`documentId must be 1..${MAX_DOCUMENT_ID_LENGTH} characters`);
-    const blobIndex = Number(opts.blobIndex);
-    if (!Number.isSafeInteger(blobIndex) || blobIndex < 0 || blobIndex >= MAX_DOCUMENT_BLOBS) fail('blobIndex out of range');
-    const maxSats = Number(opts.maxSats);
-    if (!Number.isSafeInteger(maxSats) || maxSats < 1) fail('maxSats must be a whole number of sats, at least 1');
-    const root = opts.merkleRootHex != null ? hex64(opts.merkleRootHex) : null;
-    if (opts.merkleRootHex != null && !root) fail('merkleRootHex must be 64 hex characters');
-    const leaf = opts.blobHashHex != null ? hex64(opts.blobHashHex) : null;
-    if (opts.blobHashHex != null && !leaf) fail('blobHashHex must be 64 hex characters');
-    const ttl = opts.ttlSeconds != null ? Number(opts.ttlSeconds) : DEFAULT_BID_TTL_SECONDS;
-    if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > DOCUMENT_BID_MAX_TTL_SECONDS) {
-      fail(`ttlSeconds must be 1..${DOCUMENT_BID_MAX_TTL_SECONDS}`);
-    }
-    const now = nowSeconds(opts.now);
-    const message = Message.fromFields(BID_TYPE, {
-      document: documentId,
-      merkleRoot: root || Buffer.alloc(32),
-      blobIndex,
-      blobHash: leaf || Buffer.alloc(32),
-      maxSats,
-      expiresAt: now + ttl,
-      nonce: crypto.randomBytes(32)
-    }).signWithKey(opts.key || new Key());
-    const read = DocumentBook.readBid(message, { now, verify: false });
-    if (!read.ok) fail(read.error);
-    return { message, bid: read.bid };
+ * @param {Key} [opts.key] signer. Also the recipient when `recipientPubkey` is omitted, so only the signer can read the selectors.
+ * @param {string} [opts.recipientPubkey] compressed or x-only pubkey the selectors are sealed to
+ * @returns {{ message: Message, bid: object, key: Key }}
+ */
+static createBid (opts = {}) {
+  const fail = (reason) => { throw new Error(`DocumentBook.createBid: ${reason}`); };
+  const documentId = documentIdOf(opts.documentId);
+  if (!documentId) fail(`documentId must be 1..${MAX_DOCUMENT_ID_LENGTH} characters`);
+  const blobIndex = Number(opts.blobIndex);
+  if (!Number.isSafeInteger(blobIndex) || blobIndex < 0 || blobIndex >= MAX_DOCUMENT_BLOBS) fail('blobIndex out of range');
+  const maxSats = Number(opts.maxSats);
+  if (!Number.isSafeInteger(maxSats) || maxSats < 1) fail('maxSats must be a whole number of sats, at least 1');
+  const root = opts.merkleRootHex != null ? hex64(opts.merkleRootHex) : null;
+  if (opts.merkleRootHex != null && !root) fail('merkleRootHex must be 64 hex characters');
+  const leaf = opts.blobHashHex != null ? hex64(opts.blobHashHex) : null;
+  if (opts.blobHashHex != null && !leaf) fail('blobHashHex must be 64 hex characters');
+  const ttl = opts.ttlSeconds != null ? Number(opts.ttlSeconds) : DEFAULT_BID_TTL_SECONDS;
+  if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > DOCUMENT_BID_MAX_TTL_SECONDS) {
+    fail(`ttlSeconds must be 1..${DOCUMENT_BID_MAX_TTL_SECONDS}`);
   }
+  const now = nowSeconds(opts.now);
+  const key = opts.key || new Key();
+  let documentField;
+  try {
+    documentField = discoveryDocument({
+      senderPrivateKey: key.private,
+      recipientPubkey: opts.recipientPubkey || key.pubkey,
+      documentId,
+      merkleRootHex: root,
+      blobHashHex: leaf,
+      blobIndex
+    });
+  } catch (err) {
+    fail(err && err.message ? err.message : String(err));
+  }
+  const message = Message.fromFields(BID_TYPE, {
+    document: documentField,
+    merkleRoot: Buffer.alloc(32),
+    blobIndex,
+    blobHash: Buffer.alloc(32),
+    maxSats,
+    expiresAt: now + ttl,
+    nonce: crypto.randomBytes(32)
+  }).signWithKey(key);
+  const read = DocumentBook.readBid(message, { now, verify: false, key });
+  if (!read.ok) fail(read.error);
+  return { message, bid: read.bid, key };
+}
 
   /**
    * Read and check a bid. Pure apart from the clock.
    * @param {Message|Buffer} message
    * @param {Object} [opts]
    * @param {number} [opts.now] unix seconds
-   * @param {boolean} [opts.verify=true] check the author signature (Peer already has)
-   * @returns {{ ok: true, bid: object } | { ok: false, error: string }}
-   */
-  static readBid (message, opts = {}) {
-    const no = (error) => ({ ok: false, error });
-    const msg = asMessage(message);
-    if (!msg) return no('unparseable frame');
-    if (msg.type !== BID_TYPE) return no(`not a ${BID_TYPE}`);
-    if (opts.verify !== false && !Message.verifyFrameAuthor(msg.toBuffer()).ok) return no('signature invalid');
-    const f = msg.toFields();
-    if (!f) return no('malformed body');
-    const documentId = documentIdOf(f.document);
-    if (!documentId) return no('invalid document id');
-    if (!(f.blobIndex < MAX_DOCUMENT_BLOBS)) return no('blobIndex out of range');
-    const maxSats = safeInteger(f.maxSats);
-    if (!maxSats) return no('maxSats must be at least 1');
-    const expiresAt = safeInteger(f.expiresAt);
-    const now = nowSeconds(opts.now);
-    if (expiresAt == null || expiresAt <= now) return no('expired');
-    if (expiresAt > now + DOCUMENT_BID_MAX_TTL_SECONDS + BID_CLOCK_SKEW_SECONDS) return no('expires too far ahead');
-    return {
-      ok: true,
-      bid: {
-        id: DocumentBook.bidId(msg),
-        author: msg.author,
-        documentId,
-        merkleRootHex: selectorHex(f.merkleRoot),
-        blobIndex: f.blobIndex,
-        blobHashHex: selectorHex(f.blobHash),
-        maxSats,
-        expiresAt,
-        nonce: Buffer.isBuffer(f.nonce) ? f.nonce.toString('hex') : null
+ * @param {boolean} [opts.verify=true] check the author signature (Peer already has)
+ * @param {Key|Buffer|string} [opts.key] open the sealed selectors when this key is a party
+ * @returns {{ ok: true, bid: object } | { ok: false, error: string }}
+ */
+static readBid (message, opts = {}) {
+  const no = (error) => ({ ok: false, error });
+  const msg = asMessage(message);
+  if (!msg) return no('unparseable frame');
+  if (msg.type !== BID_TYPE) return no(`not a ${BID_TYPE}`);
+  if (opts.verify !== false && !Message.verifyFrameAuthor(msg.toBuffer()).ok) return no('signature invalid');
+  const f = msg.toFields();
+  if (!f) return no('malformed body');
+  const discovered = readDiscovery(f.document, opts.key);
+  let documentId;
+  let merkleRootHex;
+  let blobHashHex;
+  let blobIndex = f.blobIndex;
+  let replyPubkey = null;
+  if (discovered) {
+    if (discovered.error) return no(discovered.error);
+    if (discovered.ok) {
+      documentId = documentIdOf(discovered.documentId);
+      if (!documentId) return no('invalid document id');
+      if (discovered.merkleRootHex) {
+        merkleRootHex = hex64(discovered.merkleRootHex);
+        if (!merkleRootHex) return no('invalid merkle root pin');
+      } else merkleRootHex = null;
+      if (discovered.blobHashHex) {
+        blobHashHex = hex64(discovered.blobHashHex);
+        if (!blobHashHex) return no('invalid chunk hash pin');
+      } else blobHashHex = null;
+      if (f.blobIndex !== discovered.blobIndex) {
+        return no('chunk index does not match the sealed bid');
       }
-    };
+      blobIndex = discovered.blobIndex;
+      replyPubkey = discovered.senderPubkey;
+    } else {
+      documentId = null;
+      merkleRootHex = null;
+      blobHashHex = null;
+    }
+  } else {
+    documentId = documentIdOf(f.document);
+    if (!documentId) return no('invalid document id');
+    merkleRootHex = selectorHex(f.merkleRoot);
+    blobHashHex = selectorHex(f.blobHash);
   }
+  if (!(blobIndex < MAX_DOCUMENT_BLOBS)) return no('blobIndex out of range');
+  const maxSats = safeInteger(f.maxSats);
+  if (!maxSats) return no('maxSats must be at least 1');
+  const expiresAt = safeInteger(f.expiresAt);
+  const now = nowSeconds(opts.now);
+  if (expiresAt == null || expiresAt <= now) return no('expired');
+  if (expiresAt > now + DOCUMENT_BID_MAX_TTL_SECONDS + BID_CLOCK_SKEW_SECONDS) return no('expires too far ahead');
+  return {
+    ok: true,
+    bid: {
+      id: DocumentBook.bidId(msg),
+      author: msg.author,
+      documentId,
+      merkleRootHex,
+      blobIndex,
+      blobHashHex,
+      replyPubkey,
+      sealed: !!discovered,
+      maxSats,
+      expiresAt,
+      nonce: Buffer.isBuffer(f.nonce) ? f.nonce.toString('hex') : null
+    }
+  };
+}
 
   /**
    * Build a seller's signed answer to a bid for a chunk it holds. The ask is a
@@ -985,19 +1122,35 @@ class DocumentBook extends Book {
     if (!Number.isSafeInteger(priceSats) || priceSats < 0) fail('priceSats must be a whole number of sats');
     const expiresAt = opts.expiresAt != null ? Number(opts.expiresAt) : bid.expiresAt;
     if (!Number.isSafeInteger(expiresAt) || expiresAt < 0) fail('expiresAt must be unix seconds');
-    const message = Message.fromFields(ASK_TYPE, {
-      bid: bid.id,
-      document: bid.documentId,
-      merkleRoot: root,
-      blobIndex: bid.blobIndex,
-      blobHash: leaf,
-      priceSats,
-      expiresAt
-    }).signWithKey(opts.key);
-    const read = DocumentBook.readAsk(message, { bid, now: opts.now, verify: false });
-    if (!read.ok) fail(read.error);
-    return { message, ask: read.ask };
+  if (!bid.documentId) fail('bid selectors are sealed');
+  if (!bid.replyPubkey) fail('bid has no reply key');
+  let documentField;
+  try {
+    documentField = discoveryDocument({
+      senderPrivateKey: opts.key.private,
+      recipientPubkey: bid.replyPubkey,
+      documentId: bid.documentId,
+      merkleRootHex: root,
+      blobHashHex: leaf,
+      blobIndex: bid.blobIndex
+    });
+  } catch (err) {
+    fail(err && err.message ? err.message : String(err));
   }
+  const message = Message.fromFields(ASK_TYPE, {
+    bid: bid.id,
+    document: documentField,
+    merkleRoot: Buffer.alloc(32),
+    blobIndex: bid.blobIndex,
+    blobHash: Buffer.alloc(32),
+    priceSats,
+    expiresAt
+  }).signWithKey(opts.key);
+  const read = DocumentBook.readAsk(message, { bid, key: opts.key, now: opts.now, verify: false });
+  if (!read.ok) fail(read.error);
+  if (!read.ask.documentId) fail('ask seal did not open');
+  return { message, ask: read.ask };
+}
 
   /**
    * Read and check an ask; with `opts.bid`, also that it answers that bid:
@@ -1007,51 +1160,78 @@ class DocumentBook extends Book {
    * @param {Object} [opts]
    * @param {object} [opts.bid] from {@link DocumentBook.readBid}
    * @param {number} [opts.now] unix seconds
-   * @param {boolean} [opts.verify=true] check the author signature (Peer already has)
-   * @returns {{ ok: true, ask: object } | { ok: false, error: string }}
-   */
-  static readAsk (message, opts = {}) {
-    const no = (error) => ({ ok: false, error });
-    const msg = asMessage(message);
-    if (!msg) return no('unparseable frame');
-    if (msg.type !== ASK_TYPE) return no(`not a ${ASK_TYPE}`);
-    if (opts.verify !== false && !Message.verifyFrameAuthor(msg.toBuffer()).ok) return no('signature invalid');
-    const f = msg.toFields();
-    if (!f) return no('malformed body');
-    const bidId = selectorHex(f.bid);
-    if (!bidId) return no('names no bid');
-    const documentId = documentIdOf(f.document);
-    if (!documentId) return no('invalid document id');
-    const merkleRootHex = selectorHex(f.merkleRoot);
-    if (!merkleRootHex) return no('names no merkleRoot');
-    const blobHashHex = selectorHex(f.blobHash);
-    if (!blobHashHex) return no('names no blobHash');
-    const priceSats = safeInteger(f.priceSats);
-    if (priceSats == null) return no('priceSats out of range');
-    const expiresAt = safeInteger(f.expiresAt);
-    if (expiresAt == null || expiresAt <= nowSeconds(opts.now)) return no('expired');
-    const ask = {
-      bidId,
-      seller: msg.author,
-      documentId,
-      merkleRootHex,
-      blobIndex: f.blobIndex,
-      blobHashHex,
-      priceSats,
-      expiresAt
-    };
-    const bid = opts.bid;
-    if (bid) {
-      if (bidId !== bid.id) return no('answers another bid');
-      if (documentId !== bid.documentId) return no('names another document');
-      if (ask.blobIndex !== bid.blobIndex) return no('names another chunk');
-      if (bid.merkleRootHex && merkleRootHex !== bid.merkleRootHex) return no('names another document tree');
-      if (bid.blobHashHex && blobHashHex !== bid.blobHashHex) return no('names another leaf hash');
-      if (priceSats > bid.maxSats) return no('price over the bid');
-      if (expiresAt > bid.expiresAt) return no('outlives the bid');
+ * @param {boolean} [opts.verify=true] check the author signature (Peer already has)
+ * @param {Key|Buffer|string} [opts.key] open the sealed selectors when this key is a party
+ * @returns {{ ok: true, ask: object } | { ok: false, error: string }}
+ */
+static readAsk (message, opts = {}) {
+  const no = (error) => ({ ok: false, error });
+  const msg = asMessage(message);
+  if (!msg) return no('unparseable frame');
+  if (msg.type !== ASK_TYPE) return no(`not a ${ASK_TYPE}`);
+  if (opts.verify !== false && !Message.verifyFrameAuthor(msg.toBuffer()).ok) return no('signature invalid');
+  const f = msg.toFields();
+  if (!f) return no('malformed body');
+  const bidId = selectorHex(f.bid);
+  if (!bidId) return no('names no bid');
+  const discovered = readDiscovery(f.document, opts.key);
+  let documentId;
+  let merkleRootHex;
+  let blobHashHex;
+  let blobIndex = f.blobIndex;
+  if (discovered) {
+    if (discovered.error) return no(discovered.error);
+    if (discovered.ok) {
+      documentId = documentIdOf(discovered.documentId);
+      if (!documentId) return no('invalid document id');
+      merkleRootHex = discovered.merkleRootHex ? hex64(discovered.merkleRootHex) : null;
+      if (discovered.merkleRootHex && !merkleRootHex) return no('names no merkleRoot');
+      blobHashHex = discovered.blobHashHex ? hex64(discovered.blobHashHex) : null;
+      if (discovered.blobHashHex && !blobHashHex) return no('names no blobHash');
+      if (f.blobIndex !== discovered.blobIndex) {
+        return no('chunk index does not match the sealed ask');
+      }
+      blobIndex = discovered.blobIndex;
+    } else {
+      documentId = null;
+      merkleRootHex = null;
+      blobHashHex = null;
     }
-    return { ok: true, ask };
+  } else {
+    documentId = documentIdOf(f.document);
+    if (!documentId) return no('invalid document id');
+    merkleRootHex = selectorHex(f.merkleRoot);
+    if (!merkleRootHex) return no('names no merkleRoot');
+    blobHashHex = selectorHex(f.blobHash);
+    if (!blobHashHex) return no('names no blobHash');
   }
+  const priceSats = safeInteger(f.priceSats);
+  if (priceSats == null) return no('priceSats out of range');
+  const expiresAt = safeInteger(f.expiresAt);
+  if (expiresAt == null || expiresAt <= nowSeconds(opts.now)) return no('expired');
+  const ask = {
+    bidId,
+    seller: msg.author,
+    documentId,
+    merkleRootHex,
+    blobIndex,
+    blobHashHex,
+    sealed: !!discovered,
+    priceSats,
+    expiresAt
+  };
+  const bid = opts.bid;
+  if (bid) {
+    if (bidId !== bid.id) return no('answers another bid');
+    if (documentId && bid.documentId && documentId !== bid.documentId) return no('names another document');
+    if (ask.blobIndex !== bid.blobIndex) return no('names another chunk');
+    if (bid.merkleRootHex && merkleRootHex && merkleRootHex !== bid.merkleRootHex) return no('names another document tree');
+    if (bid.blobHashHex && blobHashHex && blobHashHex !== bid.blobHashHex) return no('names another leaf hash');
+    if (priceSats > bid.maxSats) return no('price over the bid');
+    if (expiresAt > bid.expiresAt) return no('outlives the bid');
+  }
+  return { ok: true, ask };
+}
 
   /**
    * Insert or refresh a row; past `maxOffers` the oldest row goes.
@@ -1870,7 +2050,7 @@ class DocumentBlobTransferBook extends Book {
   }
 
   /**
-   * Unsolicited assembly rows. Pinned expectations are not in this count.
+   * Maximum number of unsolicited assembly rows (`maxPending`). Pinned expectations are not counted against this maximum.
    * @returns {number}
    */
   get capacity () {

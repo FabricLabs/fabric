@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const documentContentKey = require('../functions/documentSealedExchange');
+const documentContentKey = require('../types/document');
 
 describe('functions/documentSealedExchange (content key)', function () {
   it('seal and open round-trip', function () {

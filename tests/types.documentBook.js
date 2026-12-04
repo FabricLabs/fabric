@@ -17,8 +17,8 @@ const DocumentBlobTransferBook = require('../types/documentBook').DocumentBlobTr
 const { MAX_DOCUMENT_BLOBS } = require('../constants');
 const Market = require('../services/market');
 const { DOCUMENT_L1_BATCH_BLOBS } = require('../constants');
-const { createBlobBatch, openBlobBatch } = require('../functions/documentSealedExchange');
-const { BLOB_QUOTE_TYPE, wrapBlobKey, unwrapBlobKey, createBlobQuote, isWellFormedBlobQuote, checkBlobQuote, paymentHashHexFromKey, advertiseSealedDocument, prepareSealedSale } = require('../functions/documentSealedExchange');
+const { createBlobBatch, openBlobBatch } = require('../types/document');
+const { BLOB_QUOTE_TYPE, wrapBlobKey, unwrapBlobKey, createBlobQuote, isWellFormedBlobQuote, checkBlobQuote, paymentHashHexFromKey, advertiseSealedDocument, prepareSealedSale } = require('../types/document');
 
 const H = (c) => String(c).repeat(32);
 
@@ -262,11 +262,19 @@ describe('@fabric/core chunk bids (P2P_DOCUMENT_BID / P2P_DOCUMENT_ASK)', functi
 
   describe('DocumentBook statics', function () {
     it('round-trips a bid through the wire with open selectors as null', function () {
-      const { message, bid } = DocumentBook.createBid({ documentId: 'doc-1', blobIndex: 4, maxSats: 1500, ttlSeconds: 120 });
+      const { message, bid, key } = DocumentBook.createBid({ documentId: 'doc-1', blobIndex: 4, maxSats: 1500, ttlSeconds: 120 });
       const back = Message.fromBuffer(message.toBuffer());
       assert.strictEqual(back.type, 'P2P_DOCUMENT_BID');
-      const read = DocumentBook.readBid(back);
+      const fields = back.toFields();
+      assert.ok(String(fields.document).startsWith('fsk1:'));
+      assert.notStrictEqual(fields.document, 'doc-1');
+      assert.ok(fields.merkleRoot.equals(Buffer.alloc(32)));
+      assert.ok(fields.blobHash.equals(Buffer.alloc(32)));
+      const hidden = DocumentBook.readBid(back);
+      assert.strictEqual(hidden.bid.documentId, null);
+      const read = DocumentBook.readBid(back, { key });
       assert.ok(read.ok, read.error);
+      assert.strictEqual(read.bid.documentId, 'doc-1');
       assert.deepStrictEqual(read.bid, bid);
       assert.strictEqual(bid.merkleRootHex, null);
       assert.strictEqual(bid.blobHashHex, null);
@@ -318,7 +326,12 @@ describe('@fabric/core chunk bids (P2P_DOCUMENT_BID / P2P_DOCUMENT_ASK)', functi
       const { bid } = DocumentBook.createBid({ documentId: 'doc', blobIndex: 2, maxSats: 1000, merkleRootHex: ROOT });
       const seller = new Key();
       const { message, ask } = DocumentBook.createAsk(bid, { key: seller, merkleRootHex: ROOT, blobHashHex: LEAF, priceSats: 900 });
-      const read = DocumentBook.readAsk(Message.fromBuffer(message.toBuffer()), { bid });
+      const wire = Message.fromBuffer(message.toBuffer()).toFields();
+      assert.ok(String(wire.document).startsWith('fsk1:'));
+      assert.notStrictEqual(wire.document, 'doc');
+      assert.ok(wire.merkleRoot.equals(Buffer.alloc(32)));
+      assert.ok(wire.blobHash.equals(Buffer.alloc(32)));
+      const read = DocumentBook.readAsk(message, { bid, key: seller });
       assert.ok(read.ok, read.error);
       assert.deepStrictEqual(read.ask, ask);
       assert.strictEqual(ask.seller, message.author);
@@ -437,7 +450,7 @@ describe('@fabric/core chunk bids (P2P_DOCUMENT_BID / P2P_DOCUMENT_ASK)', functi
     it('a seller answers only when asked to, at its rate or a price it picks', function () {
       const quiet = sellerWith();
       const writesQuiet = wire(quiet.peer, ['buyer']);
-      const first = DocumentBook.createBid({ documentId: quiet.documentId, blobIndex: 1, maxSats: 1000 });
+      const first = DocumentBook.createBid({ documentId: quiet.documentId, blobIndex: 1, maxSats: 1000, recipientPubkey: quiet.peer.key.pubkey });
       const bids = [];
       quiet.peer.on('documentBid', (ev) => bids.push(ev));
       quiet.peer._handleFabricMessage(first.message.toBuffer(), { name: 'buyer' }, null);
@@ -446,7 +459,7 @@ describe('@fabric/core chunk bids (P2P_DOCUMENT_BID / P2P_DOCUMENT_ASK)', functi
       const manual = quiet.peer.askDocumentBid(first.bid.id, { priceSats: 650 });
       assert.ok(manual.ok, manual.error);
       assert.strictEqual(writesQuiet.buyer.length, 1);
-      const sent = DocumentBook.readAsk(writesQuiet.buyer[0], { bid: first.bid });
+      const sent = DocumentBook.readAsk(writesQuiet.buyer[0], { bid: first.bid, key: quiet.peer.key });
       assert.ok(sent.ok, sent.error);
       assert.strictEqual(sent.ask.priceSats, 650);
       assert.strictEqual(sent.ask.merkleRootHex, quiet.doc.merkleRootHex);
@@ -456,21 +469,21 @@ describe('@fabric/core chunk bids (P2P_DOCUMENT_BID / P2P_DOCUMENT_ASK)', functi
 
       const auto = sellerWith({ answerDocumentBids: true });
       const writesAuto = wire(auto.peer, ['buyer']);
-      const cheap = DocumentBook.createBid({ documentId: auto.documentId, blobIndex: 0, maxSats: 500 });
+      const cheap = DocumentBook.createBid({ documentId: auto.documentId, blobIndex: 0, maxSats: 500, recipientPubkey: auto.peer.key.pubkey });
       auto.peer._handleFabricMessage(cheap.message.toBuffer(), { name: 'buyer' }, null);
       assert.strictEqual(writesAuto.buyer.length, 0, 'listed rate over the bid');
-      const fair = DocumentBook.createBid({ documentId: auto.documentId, blobIndex: 0, maxSats: 800 });
+      const fair = DocumentBook.createBid({ documentId: auto.documentId, blobIndex: 0, maxSats: 800, recipientPubkey: auto.peer.key.pubkey });
       auto.peer._handleFabricMessage(fair.message.toBuffer(), { name: 'buyer' }, null);
       assert.strictEqual(writesAuto.buyer.length, 1);
       assert.strictEqual(DocumentBook.readAsk(writesAuto.buyer[0], { bid: fair.bid }).ask.priceSats, 800);
-      const otherTree = DocumentBook.createBid({ documentId: auto.documentId, blobIndex: 0, maxSats: 800, merkleRootHex: ROOT });
+      const otherTree = DocumentBook.createBid({ documentId: auto.documentId, blobIndex: 0, maxSats: 800, merkleRootHex: ROOT, recipientPubkey: auto.peer.key.pubkey });
       auto.peer._handleFabricMessage(otherTree.message.toBuffer(), { name: 'buyer' }, null);
       assert.strictEqual(writesAuto.buyer.length, 1, 'not held under that root');
 
       const priced = sellerWith({ answerDocumentBids: (bid, held) => (bid.blobIndex === 0 ? null : held.rateSats - 100) });
       const writesPriced = wire(priced.peer, ['buyer']);
       for (const blobIndex of [0, 1]) {
-        const b = DocumentBook.createBid({ documentId: priced.documentId, blobIndex, maxSats: 1000 });
+        const b = DocumentBook.createBid({ documentId: priced.documentId, blobIndex, maxSats: 1000, recipientPubkey: priced.peer.key.pubkey });
         priced.peer._handleFabricMessage(b.message.toBuffer(), { name: 'buyer' }, null);
       }
       assert.strictEqual(writesPriced.buyer.length, 1);
@@ -534,7 +547,7 @@ describe('@fabric/core chunk bids (P2P_DOCUMENT_BID / P2P_DOCUMENT_ASK)', functi
         await waitUntil(() => Object.keys(seller.connections || {}).length >= 1, 15000);
 
         const book = new DocumentBook();
-        const bid = buyer.bidForDocumentChunk({ documentId, blobIndex: 2, maxSats: 5000, book });
+        const bid = buyer.bidForDocumentChunk({ documentId, blobIndex: 2, maxSats: 5000, book, recipientPubkey: seller.key.pubkey });
         await waitUntil(() => asks.length >= 1, 15000);
 
         assert.strictEqual(relayed.length, 1);

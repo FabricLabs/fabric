@@ -32,7 +32,7 @@ decisions), not Yao GC/OT. New blinded-execution publishes set
 | Document exchange | `@fabric/core/functions/cliDocumentExchange` | Headless + CLI packs |
 | HTLC | `@fabric/core/types/htlc` | P2TR claim / refund HTLC (`Htlc`) |
 | Spend policy | `@fabric/core/types/policy` | Contract failover ladder → P2TR, leaves, PSBTs (`Policy`) |
-| Sealed delivery | `@fabric/core/functions/documentSealedExchange` | AES-GCM + content key (convergent by default, or random) |
+| Sealed delivery | `@fabric/core/types/document` | AES-GCM + content key (convergent by default, or random) |
 | Sealed document | `@fabric/core/types/document` | Per-chunk sealed Tree (`Document.seal`, `fromRecord`) |
 | Publish envelope | `@fabric/core/functions/publishedDocumentEnvelope` | DocumentPublish binding |
 | Payment hash | `@fabric/core/functions/documentPaymentHash` | `contentHashHex` |

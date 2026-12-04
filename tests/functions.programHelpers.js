@@ -12,7 +12,7 @@ const {
   epochCommitmentDigestHex,
   verifyFederationWitnessOnMessage,
   BEACON_EPOCH_SIGNING_KIND
-} = require('../functions/beaconFederationSigning');
+} = require('../types/beacon');
 const { parseProgramManifestV1 } = require('../functions/fabricProgramManifest');
 const SIGNING_TAGS = require('../types/key').TAGS;
 

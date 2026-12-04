@@ -57,7 +57,7 @@ const {
   addSignature,
   roundMeetsThreshold,
   messageBufferForPayload
-} = require('../functions/beaconFederationSigning');
+} = require('../types/beacon');
 const { NetworkHarness } = require('./simulator/lib/network');
 const { waitUntil } = require('./helpers/peer');
 const { isolatedManagedRegtestSettings } = require('./helpers/bitcoinRegtest');

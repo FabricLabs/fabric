@@ -5,7 +5,7 @@ const Key = require('../types/key');
 const {
   signingStringForBeaconEpoch,
   verifyFederationWitnessOnMessage
-} = require('../functions/beaconFederationSigning');
+} = require('../types/beacon');
 const Chain = require('../types/chain');
 const Block = require('../types/block');
 const SIGNING_TAGS = require('../types/key').TAGS;

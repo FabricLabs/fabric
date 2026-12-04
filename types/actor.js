@@ -544,6 +544,40 @@ class Actor extends EventEmitter {
       return Object.assign({}, input);
     }
   }
+
+  /**
+   * The contract clock counts Machine steps. That integer is the channel
+   * state number. Bitcoin restrictions are block heights, not step counts.
+   * @param {Object} [opts]
+   * @param {number} opts.machineClock steps the Machine has taken
+   * @param {number} opts.channelNumber channel state number for that step
+   */
+  static assertContractClock (opts = {}) {
+    const clock = Number(opts.machineClock);
+    const number = Number(opts.channelNumber);
+    if (!Number.isInteger(clock) || clock < 0) {
+      throw new Error('contract clock must be a step count');
+    }
+    if (!Number.isInteger(number) || number < 0) {
+      throw new Error('channel state must be a state number');
+    }
+    if (clock !== number) {
+      throw new Error(`contract clock ${clock} does not match channel state ${number}`);
+    }
+  }
+
+  /**
+   * A Bitcoin lock is a block height. Unix-time locktimes are not a contract step.
+   * @param {*} height
+   * @returns {number}
+   */
+  static assertBitcoinHeightLock (height) {
+    const h = Number(height);
+    if (!Number.isInteger(h) || h < 1 || h >= 500000000) {
+      throw new Error('bitcoin restriction must be a block height');
+    }
+    return h;
+  }
 }
 
 module.exports = Actor;

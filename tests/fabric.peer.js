@@ -1274,7 +1274,7 @@ describe('@fabric/core/types/peer', function () {
           prepareSealedSale,
           buildKeyRevealMessage,
           KEY_REVEAL_TYPE
-        } = require('../functions/documentSealedExchange');
+        } = require('../types/document');
         const buyer = new Peer({ listen: false, peersDb: null });
         const attacker = new Key();
         const seller = new Key();

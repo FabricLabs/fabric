@@ -13,7 +13,7 @@
  */
 
 const { purchaseContentHashHex } = require('./publishedDocumentEnvelope');
-const { paymentHashHexFromKey } = require('./documentSealedExchange');
+const { paymentHashHexFromKey } = require('../types/document');
 const { blobPaymentHash } = require('../types/document');
 
 const HEX64 = /^[0-9a-f]{64}$/;

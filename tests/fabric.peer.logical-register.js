@@ -243,7 +243,7 @@ describe('@fabric/core Peer logical first-writer-wins registration', function ()
   });
 
   it('DocumentContentKeyReveal duplicate is no-op', function () {
-    const { paymentHashHexFromKey } = require('../functions/documentSealedExchange');
+    const { paymentHashHexFromKey } = require('../types/document');
     const peer = offlinePeer();
     const keyHex = '11'.repeat(32);
     const reveal = {
@@ -262,7 +262,7 @@ describe('@fabric/core Peer logical first-writer-wins registration', function ()
   });
 
   it('DocumentContentKeyReveal junk paymentHash does not claim logical slot', function () {
-    const { paymentHashHexFromKey } = require('../functions/documentSealedExchange');
+    const { paymentHashHexFromKey } = require('../types/document');
     const peer = offlinePeer();
     const realKey = '33'.repeat(32);
     const realPay = paymentHashHexFromKey(realKey);

@@ -657,9 +657,10 @@ function assertSegwitFunding (fundedTxHex) {
 }
 
 /**
- * P2TR funding output: `cooperative` 2-of-2 leaf (every commitment and the
- * cooperative close spend through it) plus a `refund` leaf for the funder
- * after `expireAfter` (block height) so funds never strand.
+ * P2TR funding output. The key path is the MuSig2 aggregate of the two
+ * channel keys, so one signature is indistinguishable from two. The
+ * `cooperative` 2-of-2 leaf and the funder's `refund` leaf stay for the
+ * script-path spends commitments already use. `expireAfter` is a block height.
  * @param {object} opts `{ network, localPubkey, remotePubkey, expireAfter, capacitySats, funder?, toSelfDelay?, fundingTxid?, fundingVout? }`
  * @returns {object} `ChannelFunding` record (`_leaves` carries scripts; drop before gossip)
  */
@@ -684,10 +685,14 @@ Channel.buildFunding = function buildFunding (opts = {}) {
     buildSpendLeaf({ id: 'cooperative', keys: [local, remote], threshold: 2 }),
     buildSpendLeaf({ id: 'refund', keys: [funder], threshold: 1, after: expireAfter })
   ];
-  const tree = composeTaprootTree({ network, leaves });
+  const { aggregateXonly } = require('../functions/musig2');
+  const internal = aggregateXonly([local, remote]);
+  if (!internal || internal.length !== 32) throw new Error('buildFunding: could not aggregate the channel keys');
+  const tree = composeTaprootTree({ network, leaves, internalPubkeyHex: internal.toString('hex') });
   const funding = {
     type: 'ChannelFunding',
     version: 2,
+    internalKeyMode: 'musig2',
     network,
     localPubkey: local,
     remotePubkey: remote,

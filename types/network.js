@@ -401,7 +401,7 @@ function listPublicGossipFloodNames () {
  * @param {Buffer|Uint8Array} buffer
  * @param {Object} [opts]
  * @param {number} [opts.maxBodySize]
- * @returns {{ ok: boolean, type?: string, policy?: string, flood?: boolean, signerPubkeyHex?: string, error?: string }}
+ * @returns {Object} `ok`; `type`, `policy`, `flood`, and `signerPubkeyHex` when the frame is valid; `error` when refused
  */
 function validateGossipFrame (buffer, opts = {}) {
   const Message = require('./message');

@@ -2908,7 +2908,7 @@ function authorHasReadToken (doc, authorXOnly, tokenString) {
  * @param {string} authorXOnly
  * @param {object} [meta]
  * @param {object} [bodyObject]
- * @returns {{ ok: boolean, error?: string }}
+ * @returns {Object} `ok`, and `error` when refused
  */
 function authorizeIngest (doc, type, authorXOnly, meta = {}, bodyObject = null) {
   if (!messageTypeAllowed(doc, type, meta)) {
@@ -3348,19 +3348,18 @@ function tipFromDoc (doc) {
  * @param {{ get: Function, put: Function }} store
  * @param {string} contractId
  * @param {Buffer|string} bufferOrPaste Buffer or fabric:/hex paste
- * @param {{
- *   origin?: string,
- *   genesis?: object,
- *   signers?: string[],
- *   readers?: string[],
- *   primitives?: object,
- *   bitcoinAnchor?: object,
- *   bitcoinBlockHash?: string,
- *   bitcoinHeight?: number,
- *   capabilityToken?: string,
- *   token?: string
- * }} [meta]
- * @returns {{ accepted: boolean, duplicate: boolean, entry: object|null, tip: object, error?: string }}
+ * @param {Object} [meta]
+ * @param {string} [meta.origin]
+ * @param {Object} [meta.genesis]
+ * @param {string[]} [meta.signers]
+ * @param {string[]} [meta.readers]
+ * @param {Object} [meta.primitives]
+ * @param {Object} [meta.bitcoinAnchor]
+ * @param {string} [meta.bitcoinBlockHash]
+ * @param {number} [meta.bitcoinHeight]
+ * @param {string} [meta.capabilityToken]
+ * @param {string} [meta.token]
+ * @returns {Object} `accepted`, `duplicate`, `entry`, `tip`, and `error` when refused
  */
 function ingestMessageBuffer (store, contractId, bufferOrPaste, meta = {}) {
   const id = sidechainStateApi().normalizeContractId(contractId);
@@ -3531,7 +3530,7 @@ function ingestMessageBuffer (store, contractId, bufferOrPaste, meta = {}) {
  * @param {{ get: Function, put: Function }} store
  * @param {Buffer|string} bufferOrPaste
  * @param {object} [meta]
- * @returns {{ accepted: boolean, duplicate: boolean, contractId: string|null, genesis: object|null, error?: string }}
+ * @returns {Object} `accepted`, `duplicate`, `contractId`, `genesis`, and `error` when refused
  */
 function ingestContractPublishBuffer (store, bufferOrPaste, meta = {}) {
   let buffer;
@@ -3696,8 +3695,12 @@ function trimQueueDoc (doc) {
  * @param {{ get: Function, put: Function }} store
  * @param {string} contractId
  * @param {Buffer|string} bufferOrPaste
- * @param {{ origin?: string, maxEntries?: number, type?: string, author?: string }} [meta]
- * @returns {{ accepted: boolean, duplicate: boolean, entry: object|null, error?: string }}
+ * @param {Object} [meta]
+ * @param {string} [meta.origin]
+ * @param {number} [meta.maxEntries]
+ * @param {string} [meta.type]
+ * @param {string} [meta.author]
+ * @returns {Object} `accepted`, `duplicate`, `entry`, and `error` when refused
  */
 function enqueueMessageBuffer (store, contractId, bufferOrPaste, meta = {}) {
   let id;
@@ -3766,9 +3769,13 @@ function enqueueMessageBuffer (store, contractId, bufferOrPaste, meta = {}) {
 /**
  * @param {{ get: Function, put: Function }} store
  * @param {string} contractId
- * @param {{ limit?: number, includeDelivered?: boolean, peerKey?: string, recipient?: string, ref?: string, slot?: string }} [opts]
- *   `recipient`, `ref`, and `slot` match the CONTRACT_MESSAGE index fields.
- *   The JSON payload is not parsed.
+ * @param {Object} [opts] `recipient`, `ref`, and `slot` match the CONTRACT_MESSAGE index fields. The JSON payload is not parsed.
+ * @param {number} [opts.limit]
+ * @param {boolean} [opts.includeDelivered]
+ * @param {string} [opts.peerKey]
+ * @param {string} [opts.recipient]
+ * @param {string} [opts.ref]
+ * @param {string} [opts.slot]
  * @returns {object[]}
  */
 function listQueuedMessages (store, contractId, opts = {}) {

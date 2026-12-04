@@ -16,7 +16,7 @@ const CANONICAL_REQUIRES = [
   '@fabric/core/constants',
   '@fabric/core/functions/cliDocumentExchange',
   '@fabric/core/types/htlc',
-  '@fabric/core/functions/documentSealedExchange',
+  '@fabric/core/types/document',
   '@fabric/core/functions/publishedDocumentEnvelope',
   '@fabric/core/functions/documentPaymentHash',
   '@fabric/core/types/program',

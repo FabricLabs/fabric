@@ -1,7 +1,5 @@
 'use strict';
 
-const { tryParsePersistedJson } = require('../functions/wireJson');
-
 // Dependencies
 const fs = require('fs');
 const path = require('path');
@@ -12,45 +10,83 @@ const mkdirp = require('mkdirp');
 const Actor = require('./actor');
 const Hash256 = require('./hash256');
 const Key = require('./key');
+const Message = require('./message');
 const Store = require('./store');
 const Tree = require('./tree');
+const { indexPath, normalizeRate } = require('../functions/documentLibrary');
 
-// Event records live beside user content so a key named documents stays the
-// caller's value. Older STATE files stored them on the content object.
-const EVENT_ENVELOPE = 'fabricEvents';
+const ZERO_ROOT = Buffer.alloc(32);
 
-function isEventMap (value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const names = Object.keys(value);
-  if (!names.length) return false;
-  for (let i = 0; i < names.length; i++) {
-    const row = value[names[i]];
-    if (!row || typeof row !== 'object' || Array.isArray(row) || typeof row.type !== 'string') return false;
+/**
+ * Counted list of event id, type, and content. Not JSON.
+ * @param {Object} documents
+ * @param {string[]} log
+ * @returns {Buffer}
+ * @private
+ */
+function encodeEventLog (documents, log) {
+  const ids = Array.isArray(log) ? log : [];
+  const parts = [Buffer.alloc(4)];
+  parts[0].writeUInt32BE(ids.length, 0);
+  for (let i = 0; i < ids.length; i++) {
+    const id = String(ids[i]);
+    const row = documents && documents[id] ? documents[id] : {};
+    const type = row && typeof row.type === 'string' ? row.type : '';
+    const content = row && row.object && typeof row.object.content === 'string'
+      ? row.object.content
+      : '';
+    for (const text of [id, type, content]) {
+      const raw = Buffer.from(text, 'utf8');
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(raw.length, 0);
+      parts.push(len, raw);
+    }
   }
-  return true;
-}
-
-function liftFilesystemEvents (loaded) {
-  const content = Object.assign({}, loaded);
-  let documents = null;
-  let log = null;
-  const envelope = content[EVENT_ENVELOPE];
-  if (envelope && typeof envelope === 'object' && !Array.isArray(envelope)) {
-    if (isEventMap(envelope.documents)) documents = envelope.documents;
-    if (Array.isArray(envelope.log)) log = envelope.log.slice();
-    delete content[EVENT_ENVELOPE];
-  } else if (Array.isArray(content.log) && isEventMap(content.documents)) {
-    documents = content.documents;
-    log = content.log.slice();
-    delete content.documents;
-    delete content.log;
-  }
-  return { content, documents, log };
+  return Buffer.concat(parts);
 }
 
 /**
- * A {@link Store} whose engine is a directory. Level stays closed.
- * Path containment, publish, and the <code>.fabric</code> STATE file stay here.
+ * @param {Buffer} buffer
+ * @returns {{ documents: Object, log: string[] }|null}
+ * @private
+ */
+function decodeEventLog (buffer) {
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.alloc(0);
+  if (buf.length < 4) return { documents: {}, log: [] };
+  const count = buf.readUInt32BE(0);
+  const documents = {};
+  const log = [];
+  let offset = 4;
+  for (let i = 0; i < count; i++) {
+    const fields = [];
+    for (let f = 0; f < 3; f++) {
+      if (offset + 4 > buf.length) return null;
+      const len = buf.readUInt32BE(offset);
+      offset += 4;
+      if (offset + len > buf.length) return null;
+      fields.push(buf.subarray(offset, offset + len).toString('utf8'));
+      offset += len;
+    }
+    const row = { type: fields[1] };
+    if (fields[2]) row.object = { content: fields[2] };
+    documents[fields[0]] = row;
+    log.push(fields[0]);
+  }
+  return { documents, log };
+}
+
+/**
+ * @param {Buffer} root
+ * @returns {boolean}
+ * @private
+ */
+function rootIsZero (root) {
+  return !root || !Buffer.isBuffer(root) || root.length !== 32 || root.equals(ZERO_ROOT);
+}
+
+/**
+ * A {@link Store} whose engine is a directory of raw files. Level stays closed.
+ * <code>.fabric/STATE</code> is the hex of a signed <code>P2P_STATE_COMMITTMENT</code>.
  */
 class Filesystem extends Store {
   /**
@@ -70,8 +106,13 @@ class Filesystem extends Store {
       persistent: true
     }, settings));
 
-    // Ensure path is absolute. Disk stores do not open Level.
-    this.settings.path = path.resolve(this.settings.path);
+    // Absolute, and the real path when the directory already exists, so a
+    // symlinked parent (`/var` → `/private/var`) still contains its own files.
+    let root = path.resolve(this.settings.path);
+    try {
+      if (fs.existsSync(root)) root = fs.realpathSync(root);
+    } catch (_) { /* keep the resolved path */ }
+    this.settings.path = root;
 
     // Initialize signing key
     this.key = this.settings.key ? new Key(this.settings.key) : new Key();
@@ -92,6 +133,13 @@ class Filesystem extends Store {
       metadata: {},
       indices: {}
     };
+    this._log = [];
+    this._stagedRoot = null;
+    this._stagedPath = '';
+    this._stagedName = '';
+    this._stagedRate = 0;
+    this._stagedChunk = 0;
+    this._stagedMax = 0;
 
     return this;
   }
@@ -114,11 +162,25 @@ class Filesystem extends Store {
   }
 
   get leaves () {
-    const self = this;
-    return self.files.map(f => {
-      const content = self.readFile(f);
-      if (!content) return null;
-      const hash = Hash256.digest(content);
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    return this.files.map(f => {
+      const resolved = this._resolveContained(f);
+      const safe = resolved && this._nofollowContained(resolved, { mustExist: true });
+      if (!safe) return null;
+      let fd;
+      let hash;
+      try {
+        if (!fs.lstatSync(safe).isFile()) return null;
+        fd = fs.openSync(safe, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        const digest = require('crypto').createHash('sha256');
+        let count;
+        while ((count = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) digest.update(chunk.subarray(0, count));
+        hash = digest.digest('hex');
+      } catch {
+        return null;
+      } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+      }
       const key = [f, hash].join(':');
       return Hash256.digest(key);
     }).filter(leaf => leaf !== null);
@@ -331,35 +393,8 @@ class Filesystem extends Store {
   _loadFromDisk () {
     return new Promise((resolve, reject) => {
       try {
-        // Check for STATE file in .fabric directory
-        const statePath = path.join(this.path, '.fabric', 'STATE');
-        if (fs.existsSync(statePath)) {
-          const stateHex = fs.readFileSync(statePath, 'utf8').trim();
-          if (stateHex.length > 0) {
-            try {
-              const stateBuffer = Buffer.from(stateHex, 'hex');
-              const stateStr = stateBuffer.toString('utf8');
-              if (stateStr.length > 0) {
-                const pr = tryParsePersistedJson(stateStr);
-                if (!pr.ok) throw pr.error;
-                if (pr.value && typeof pr.value === 'object' && !Array.isArray(pr.value)) {
-                  const lifted = liftFilesystemEvents(pr.value);
-                  this._state.content = lifted.content;
-                  if (lifted.documents) this._state.documents = lifted.documents;
-                  if (lifted.log) this._log = lifted.log;
-                } else {
-                  this._state.content = pr.value;
-                }
-              }
-            } catch (parseErr) {
-              // STATE file is empty, truncated, or corrupted; use default state
-              if (this.settings.debug) {
-                console.debug('[FILESYSTEM]', 'STATE file invalid, using default:', parseErr.message);
-              }
-            }
-          }
-        }
-
+        this._applyStateMessage(this._readStateMessage());
+        if (!fs.existsSync(this.path)) this.touchDir(this.path);
         const files = fs.readdirSync(this.path);
         if (!this._state.content || typeof this._state.content !== 'object' || Array.isArray(this._state.content)) {
           this._state.content = {};
@@ -373,6 +408,73 @@ class Filesystem extends Store {
         reject(exception);
       }
     });
+  }
+
+  /**
+   * Hex text of the signed state message, or null when the file is missing
+   * or is not that message (including an older hex-of-JSON state).
+   * @returns {import('./message')|null}
+   * @private
+   */
+  _readStateMessage () {
+    const statePath = path.join(this.path, '.fabric', 'STATE');
+    if (!fs.existsSync(statePath)) return null;
+    try {
+      const text = fs.readFileSync(statePath, 'utf8').trim();
+      if (!/^[0-9a-fA-F]+$/.test(text) || text.length % 2 !== 0) return null;
+      const message = Message.fromBuffer(Buffer.from(text, 'hex'));
+      const code = message && message.raw && message.raw.type && message.raw.type.readUInt32BE(0);
+      if (!message || Message.canonicalTypeName(code) !== 'P2P_STATE_COMMITTMENT') return null;
+      const fields = message.toFields();
+      if (!fields) return null;
+      message._filesystemFields = fields;
+      return message;
+    } catch (err) {
+      if (this.settings.debug) {
+        console.debug('[FILESYSTEM]', 'STATE is not a state message:', err.message);
+      }
+      return null;
+    }
+  }
+
+  /**
+   * @param {import('./message')|null} message
+   * @private
+   */
+  _applyStateMessage (message) {
+    this._stagedRoot = null;
+    this._stagedPath = '';
+    this._stagedName = '';
+    this._stagedRate = 0;
+    this._stagedChunk = 0;
+    this._stagedMax = 0;
+    this._state.documents = {};
+    this._log = [];
+    if (!message) return;
+    const fields = message._filesystemFields;
+    if (!rootIsZero(fields.directoryRoot)) {
+      this._stagedRoot = fields.directoryRoot.toString('hex');
+      this._stagedPath = typeof fields.stagedPath === 'string' ? fields.stagedPath : '';
+      this._stagedName = typeof fields.stagedName === 'string' ? fields.stagedName : '';
+    }
+    const rate = typeof fields.rateSats === 'bigint' ? Number(fields.rateSats) : Number(fields.rateSats) || 0;
+    this._stagedRate = Number.isSafeInteger(rate) && rate >= 0 ? rate : 0;
+    this._stagedChunk = Number(fields.chunkBytes) || 0;
+    this._stagedMax = Number(fields.maxDocumentBytes) || 0;
+    const events = decodeEventLog(fields.eventLog);
+    if (!events) return;
+    this._state.documents = events.documents;
+    this._log = events.log;
+  }
+
+  /**
+   * 32-byte root over the current file leaves. Empty when the tree has no files.
+   * @returns {Buffer}
+   */
+  treeRoot () {
+    const leaves = this.leaves.slice().sort();
+    if (!leaves.length) return Buffer.alloc(32);
+    return Buffer.from(Hash256.digest(leaves.join('\n')), 'hex');
   }
 
   async ingest (document, _name = null) {
@@ -409,19 +511,16 @@ class Filesystem extends Store {
   }
 
   async publish (name, document) {
-    const content = typeof document === 'string' ? document : JSON.stringify(document, null, '  ');
-    const actor = new Actor(document);
-    const hash = Hash256.digest(content);
-
-    if (!this.writeFile(name, content)) {
+    if (typeof document !== 'string' && !Buffer.isBuffer(document)) {
+      throw new Error('Filesystem.publish writes raw bytes');
+    }
+    const raw = Buffer.isBuffer(document) ? document : Buffer.from(document, 'utf8');
+    if (!this.writeFile(name, document)) {
       throw new Error(`Could not publish ${name}`);
     }
     this._notePublishedName(name);
-
-    return {
-      id: actor.id,
-      document: hash
-    };
+    const hash = Hash256.digest(raw);
+    return { id: hash, document: hash };
   }
 
   async start () {
@@ -434,6 +533,8 @@ class Filesystem extends Store {
     this.touchDir(fabricPath);
 
     this.touchDir(this.path); // ensure exists
+
+    this.settings.path = fs.realpathSync(this.path);
 
     // Load from disk
     await this._loadFromDisk();
@@ -495,34 +596,131 @@ class Filesystem extends Store {
   }
 
   commit () {
-    const content = Object.assign({}, this._state.content || {});
-    delete content[EVENT_ENVELOPE];
-    const documents = this._state.documents;
-    const log = Array.isArray(this._log) ? this._log.slice() : [];
-    const hasEvents = (documents && Object.keys(documents).length) || log.length;
-    if (hasEvents) {
-      content[EVENT_ENVELOPE] = {
-        documents: documents || {},
-        log
-      };
-    }
-    const serialized = JSON.stringify(content);
-
-    // Write state to STATE file using absolute path
+    const directoryRoot = this._stagedRoot
+      ? Buffer.from(this._stagedRoot, 'hex')
+      : Buffer.alloc(32);
+    const message = Message.fromFields('P2P_STATE_COMMITTMENT', {
+      treeRoot: this.treeRoot(),
+      directoryRoot,
+      rateSats: this._stagedRate || 0,
+      chunkBytes: this._stagedChunk || 0,
+      maxDocumentBytes: this._stagedMax || 0,
+      stagedPath: this._stagedPath || '',
+      stagedName: this._stagedName || '',
+      eventLog: encodeEventLog(this._state.documents, this._log)
+    });
+    message.signWithKey(this.key);
+    const raw = message.toBuffer();
+    const hex = raw.toString('hex');
     const statePath = path.resolve(this.path, '.fabric', 'STATE');
-    const stateHex = Buffer.from(serialized).toString('hex');
-    this.writeFile(statePath, stateHex);
-    this.writeFile(statePath + '.json', serialized);
-
-    // Local record of the write (never sent to peers): the state digest,
-    // signed when the key can sign.
-    const id = Hash256.digest(serialized);
-    const commit = { type: 'COMMIT', id, state: serialized, signatures: [] };
-    if (this.key && this.key.xprv) {
-      commit.signatures.push(this.key.sign(Buffer.from(id, 'hex')));
+    this.touchDir(path.dirname(statePath));
+    if (!this.writeFile(statePath, hex + '\n')) {
+      throw new Error('Could not write filesystem state');
     }
+    const jsonPath = statePath + '.json';
+    if (fs.existsSync(jsonPath)) fs.unlinkSync(jsonPath);
+    this.emit('commit', {
+      type: 'P2P_STATE_COMMITTMENT',
+      id: Hash256.digest(raw),
+      state: hex
+    });
+  }
 
-    this.emit('commit', commit);
+  /**
+   * Copy raw bytes into this filesystem. Symlinks are refused.
+   * @param {string} from absolute source
+   * @param {string} rel destination relative to the filesystem root
+   * @private
+   */
+  _copyRaw (from, rel) {
+    const stat = fs.lstatSync(from);
+    if (stat.isSymbolicLink()) throw new Error('refusing to follow a symlink');
+    if (stat.isFile()) {
+      if (!this.writeFile(rel, fs.readFileSync(from))) {
+        throw new Error(`Could not copy ${rel}`);
+      }
+      return;
+    }
+    if (!stat.isDirectory()) throw new Error(`${rel} is not a file or directory`);
+    const dest = this._resolveContained(rel);
+    if (!dest || !this._nofollowContained(dest)) throw new Error('path escapes filesystem root');
+    mkdirp.sync(dest);
+    const names = fs.readdirSync(from);
+    for (let i = 0; i < names.length; i++) {
+      if (names[i] === '.fabric') continue;
+      this._copyRaw(path.join(from, names[i]), path.join(rel, names[i]));
+    }
+  }
+
+  /**
+   * Stage a file or directory into the state message. Bytes already inside
+   * this filesystem stay where they are. The Directory root is committed;
+   * chunk rows are rebuilt from the files by {@link Filesystem#staged}.
+   * @param {string} target
+   * @param {Object} [opts]
+   * @param {number} [opts.rateSats] sats per Fabric chunk
+   * @param {string} [opts.directoryName]
+   * @param {number} [opts.chunkBytes]
+   * @param {number} [opts.maxDocumentBytes]
+   * @returns {Object} the indexed library
+   */
+  stage (target, opts = {}) {
+    const resolved = path.resolve(String(target));
+    const stat = fs.lstatSync(resolved);
+    if (stat.isSymbolicLink()) throw new Error('refusing to follow a symlink');
+    if (!stat.isFile() && !stat.isDirectory()) throw new Error('stage target must be a file or directory');
+    const rate = normalizeRate(opts.rateSats);
+    let rel;
+    if (this._isInsideRoot(resolved)) {
+      rel = path.relative(this.path, resolved);
+      if (!rel) rel = '.';
+    } else {
+      rel = path.basename(resolved);
+      const from = fs.realpathSync(resolved);
+      const relative = path.relative(from, path.resolve(this.path, rel));
+      if (stat.isDirectory() && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) {
+        throw new Error('cannot copy a directory into itself');
+      }
+      this._copyRaw(resolved, rel);
+    }
+    const stagedName = opts.directoryName || (rel === '.' ? path.basename(this.path) : path.basename(resolved));
+    const full = rel === '.' ? this.path : path.resolve(this.path, rel);
+    const library = indexPath(full, {
+      directoryName: stagedName,
+      rateSats: rate,
+      chunkBytes: opts.chunkBytes,
+      maxDocumentBytes: opts.maxDocumentBytes
+    });
+    this._notePublishedName(rel);
+    this._stagedRoot = library.directory.merkleRootHex;
+    this._stagedPath = rel;
+    this._stagedName = stagedName;
+    this._stagedRate = rate;
+    this._stagedChunk = opts.chunkBytes ? Number(opts.chunkBytes) : 0;
+    this._stagedMax = opts.maxDocumentBytes ? Number(opts.maxDocumentBytes) : 0;
+    this.commit();
+    return library;
+  }
+
+  /**
+   * Rebuild the staged library from the raw files and check its root.
+   * @returns {Object|null}
+   */
+  staged () {
+    if (!this._stagedRoot) return null;
+    const full = !this._stagedPath || this._stagedPath === '.'
+      ? this.path
+      : path.resolve(this.path, this._stagedPath);
+    const library = indexPath(full, {
+      directoryName: this._stagedName || undefined,
+      rateSats: this._stagedRate,
+      chunkBytes: this._stagedChunk || undefined,
+      maxDocumentBytes: this._stagedMax || undefined
+    });
+    if (library.directory.merkleRootHex !== this._stagedRoot) {
+      throw new Error('staged directory root does not match the state message');
+    }
+    return library;
   }
 
   /**

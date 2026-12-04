@@ -86,7 +86,7 @@ async function writeNetworkBinding (fs, network) {
   };
   const payload = JSON.stringify(binding, null, 2);
   if (typeof fs.publish === 'function') {
-    await fs.publish(BEACON_NETWORK_PATH, binding);
+    await fs.publish(BEACON_NETWORK_PATH, payload);
   } else if (typeof fs.writeFile === 'function') {
     fs.writeFile(BEACON_NETWORK_PATH, payload);
   } else {
@@ -241,7 +241,7 @@ async function resetBeaconNetworkStores (fs, opts = {}) {
       } catch (_) { /* fall through */ }
     }
     if (typeof fs.publish === 'function') {
-      await fs.publish(path, path === BEACON_CHAIN_PATH ? { messages: [], merkle: null } : {});
+      await fs.publish(path, JSON.stringify(path === BEACON_CHAIN_PATH ? { messages: [], merkle: null } : {}, null, 2));
       cleared.push(path);
       return;
     }

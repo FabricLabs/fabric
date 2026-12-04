@@ -3,13 +3,13 @@
 /**
  * Contract-namespace tip attestation (k-of-n Schnorr).
  *
- * Same witness shape as {@link beaconFederationSigning}: members / validators
+ * Same witness shape as {@link Beacon}: members / validators
  * Schnorr-sign a canonical tip string. Used by group Federation Statechain
  * catch-up (`GroupJournalBatch`) and related ContractStateTip attestations.
  * journals today; Hub contract sidechains SHOULD reuse this when sealing
  * per-namespace tips (keep Hub docs / RPC in sync if the tip kind changes).
  *
- * @see functions/beaconFederationSigning.js
+ * @see types/beacon.js
  * @see docs/APPLICATION_NAMESPACES.md
  * @see docs/DISTRIBUTED_EXECUTION.md
  */
@@ -17,7 +17,9 @@
 const crypto = require('crypto');
 const Key = require('../types/key');
 const fabricCanonicalJson = require('./fabricCanonicalJson');
-const { verifyFederationWitnessOnMessage } = require('./beaconFederationSigning');
+function beaconSigning () {
+  return require('../types/beacon');
+}
 
 const CONTRACT_STATE_TAG = require('../types/key').TAGS.CONTRACT_STATE;
 
@@ -95,7 +97,7 @@ function verifyContractStateTip (
     && typeof signaturesOrWitness.signatures === 'object'
     ? signaturesOrWitness
     : { signatures: signaturesOrWitness || {} };
-  return verifyFederationWitnessOnMessage(
+  return beaconSigning().verifyFederationWitnessOnMessage(
     tipMessageBuffer(contractId, clock, stateDigest),
     witness,
     validatorPubkeys,

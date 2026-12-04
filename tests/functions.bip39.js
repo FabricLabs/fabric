@@ -22,7 +22,7 @@ const { sortInputs, sortOutputs, sortTransaction, compareInputs, prevoutHashDisp
 const { fromBase58 } = require('../functions/bip32');
 const { BIP85_PURPOSE, bip85Path, entropyFromPrivateKey, truncateEntropy, deriveBip85Entropy, deriveBip85Mnemonic, deriveBip85Hex, deriveBip85Xprv, deriveBip85Wif } = require('../functions/bip85');
 const { BIP125_SEQUENCE_FINAL, BIP125_SEQUENCE_LOCKTIME_ONLY, BIP125_SEQUENCE_RBF, sequenceSignalsOptInRbf, transactionSignalsOptInRbf } = require('../types/policy');
-const { sealPlaintext, openCiphertext, paymentHashHexFromKey } = require('../functions/documentSealedExchange');
+const { sealPlaintext, openCiphertext, paymentHashHexFromKey } = require('../types/document');
 const { documentPublishEnvelopeBuffer, inventoryHtlcPreimage32, purchaseContentHashHex } = require('../functions/publishedDocumentEnvelope');
 const Document = require('../types/document');
 

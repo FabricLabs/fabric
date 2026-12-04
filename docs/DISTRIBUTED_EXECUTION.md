@@ -21,7 +21,7 @@ Hub’s longer narrative (Beacon, delegation, signing rounds): hub.fabric.pub
 | Module | Role |
 |--------|------|
 | `fabricCanonicalJson` | Deterministic digests (Actor / sidechain / Program) |
-| `beaconFederationSigning` | Epoch commitment strings + federation witness verify (Schnorr, or BLS when `signatureScheme` is `bls`) |
+| `Beacon` | Epoch commitment strings + federation witness verify (Schnorr, or BLS when `signatureScheme` is `bls`) |
 | `bls` | BLS12-381 sign / verify / aggregate and federation bundles |
 | `contractStateSigning` | Contract-namespace tip Schnorr (`ContractStateTip`); same witness shape as Beacon |
 | `Policy` (`types/policy`) | Failover ladder → P2TR (`policy.address` / `toTaprootContract`); `after`/`until` decay + migrate; off-chain `when` predicates for tier activation |

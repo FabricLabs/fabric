@@ -74,7 +74,7 @@ const {
 const { individualPk } = require('../functions/musig2');
 const musig2Session = require('../functions/musig2Session');
 const sidechainState = require('../functions/sidechainState');
-const { epochCommitmentDigestHex } = require('../functions/beaconFederationSigning');
+const { epochCommitmentDigestHex } = require('./beacon');
 const Federation = require('./federation');
 
 /**
@@ -578,6 +578,8 @@ const {
   paginateInventoryItems
 } = DocumentBook;
 const DocumentBlobTransferBook = require('./documentBook').DocumentBlobTransferBook;
+const Document = require('./document');
+const { prepareLibrary, readLibraryBlob } = require('../functions/documentLibrary');
 const {
   KEY_REVEAL_TYPE,
   BLOB_QUOTE_TYPE,
@@ -599,7 +601,7 @@ const {
   requestUnlocksContentKey,
   CONVERGENT_SCHEME,
   isConvergentKey
-} = require('../functions/documentSealedExchange');
+} = Document;
 
 // Strict JSON
 const {
@@ -611,7 +613,6 @@ const {
 
 // Fabric Types
 const Actor = require('./actor');
-const Document = require('./document');
 const Hash256 = require('./hash256');
 const Identity = require('./identity');
 const Bech32 = require('./bech32');
@@ -820,8 +821,11 @@ class Peer extends Service {
       // When false (default), DOCUMENT_REQUEST queues for operator approve/deny.
       // When true, auto-sends P2P_FILE_SEND if held (convenient but amplifies egress).
       autoFulfillDocumentRequests: false,
-      // When true (default), priced publishes seal AES-GCM; HTLC preimage = content key.
+      // When true (default), priced publishes seal AES-GCM.
       sealPricedDocuments: true,
+      // 'private' (default) does not reveal K for SHA256(K). 'static' is the
+      // legacy HTLC preimage. 'perBuyer' fulfills a quote secret only.
+      sealedBlobPaymentMode: 'private',
       // Attach P2TR HTLC fields on offerBtc inventory responses.
       attachInventoryHtlc: false,
       inventoryHtlcLocktimeHeight: null,
@@ -5091,8 +5095,9 @@ class Peer extends Service {
    * @returns {object[]}
    */
   _collectDocumentCatalogInventoryItems (_req) {
-    const docs = this._state.content.documents;
-    if (!docs || typeof docs !== 'object') return [];
+    const docs = this._state.content.documents && typeof this._state.content.documents === 'object'
+      ? this._state.content.documents
+      : {};
     const collections = this._state.content.collections && typeof this._state.content.collections.documents === 'object'
       ? this._state.content.collections.documents
       : {};
@@ -5100,13 +5105,28 @@ class Peer extends Service {
     /** @type {object[]} */
     const items = [];
     for (const docId of Object.keys(docs)) {
-      const body = docs[docId];
-      const parsed = this._buildDocumentParsedForPublish(docId, body);
       const row = collections[docId];
+      if (row && (row.retained || !row.published)) continue;
+      const body = docs[docId];
+      if (row && row.directory) {
+        const bytes = Buffer.from(String(body == null ? '' : body), 'utf8');
+        items.push({
+          id: docId,
+          sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+          name: row.name || docId,
+          mime: 'application/json',
+          size: bytes.length,
+          created: row.created || new Date().toISOString(),
+          published: true,
+          directory: true,
+          merkleRootHex: docId
+        });
+        continue;
+      }
+      const parsed = this._buildDocumentParsedForPublish(docId, body);
       const purchaseFromCollection = row && Number(row.purchasePriceSats) > 0 ? Math.round(Number(row.purchasePriceSats)) : null;
       const rateSats = Object.prototype.hasOwnProperty.call(rates, docId) ? rates[docId] : 0;
       const purchasePriceSats = purchaseFromCollection != null ? purchaseFromCollection : (Number(rateSats) > 0 ? Math.round(Number(rateSats)) : undefined);
-      if (row && (row.retained || !row.published)) continue;
       items.push({
         id: parsed.id,
         sha256: parsed.sha256 || parsed.id,
@@ -5122,6 +5142,31 @@ class Peer extends Service {
         ...(row && row.bitcoinBlockHash ? { bitcoinBlockHash: String(row.bitcoinBlockHash) } : {}),
         ...(row && row.bitcoinTxid ? { bitcoinTxid: String(row.bitcoinTxid) } : {})
       });
+    }
+    const spans = this._state.content.documentSpans;
+    if (spans && typeof spans === 'object') {
+      for (const docId of Object.keys(spans)) {
+        const span = spans[docId];
+        if (!span || span.documentId !== docId) continue;
+        const spanRow = collections[docId];
+        if (spanRow && (spanRow.retained || spanRow.published === false)) continue;
+        const rate = Number(span.rateSats) || 0;
+        items.push({
+          id: span.documentId,
+          sha256: span.contentSha256,
+          name: span.name || span.documentId,
+          mime: 'application/octet-stream',
+          size: span.size,
+          created: span.indexedAt || new Date().toISOString(),
+          published: true,
+          merkleRootHex: span.merkleRootHex,
+          blobCount: Array.isArray(span.blobs) ? span.blobs.length : 0,
+          chunkBytes: span.chunkBytes,
+          part: span.part,
+          parts: span.parts,
+          ...(rate > 0 ? { rateSats: rate, purchasePriceSats: rate } : {})
+        });
+      }
     }
     return items;
   }
@@ -5486,7 +5531,9 @@ class Peer extends Service {
       if (paid != null && !quote.fundedAt) quote.fundedAt = now;
       return { documentId: quote.documentId, blobIndex: quote.blobIndex, preimageHex: quote.secretHex, keyHex: quote.secretHex, perBuyer: true, priceSats: quote.priceSats };
     }
-    if (this.settings.sealedBlobPaymentMode === 'perBuyer') return null;
+    // Quotes still settle. The static content-key hash does not, unless this
+    // Peer was opted into the legacy rail.
+    if ((this.settings.sealedBlobPaymentMode || 'private') !== 'static') return null;
     const hit = this._sealedBlobByPaymentHash.get(ph);
     if (!hit) return null;
     const doc = this._getSealedBlobDocument(hit.documentId);
@@ -5511,7 +5558,7 @@ class Peer extends Service {
 
   /**
    * Seller: issue a per-buyer quote for one blob (see
-   * `functions/documentSealedExchange.js` `createBlobQuote`). The buyer funds
+   * `Document.createBlobQuote`). The buyer funds
    * an HTLC to `quote.paymentHashHex`; fulfilling it reveals `s`, which
    * unwraps `K_i` only for the holder of `quote.wrappedKeyHex`. Quotes live
    * in a bounded private map until `expiresAt`.
@@ -5823,6 +5870,8 @@ class Peer extends Service {
     if (!isWireDocumentId(documentId)) return false;
     const sealedBlobDoc = this._getSealedBlobDocument(documentId);
     if (sealedBlobDoc) return this._sendSealedBlobsToPeer(sealedBlobDoc, documentId, peerAddress, opts);
+    const span = this._documentSpan(documentId);
+    if (span) return this._sendSpanToPeer(span, documentId, peerAddress, opts);
     const docs = this._state.content.documents;
     if (!docs || !Object.prototype.hasOwnProperty.call(docs, documentId)) return false;
     const conn = peerAddress && this.connections[peerAddress];
@@ -7373,11 +7422,12 @@ class Peer extends Service {
   }
 
   /**
-   * Record that settlement for a sealed document was verified so a matching
+   * Record that settlement for a disk span or sealed document was verified so a matching
    * DocumentRequest may receive the AES content key (not merely the ciphertext).
    * @param {object} opts
    * @param {string} opts.documentId
    * @param {string} opts.contentHashHex payment hash SHA256(K)
+   * @param {string} [opts.peerAddress] Paying connection (required for disk spans).
    * @param {string} [opts.settlementId]
    * @param {string} [opts.txid]
    * @returns {Object} `{ ok, error?, key? }`
@@ -7395,7 +7445,10 @@ class Peer extends Service {
     if (!settlementId && !txid) {
       return { ok: false, error: 'settlementId or txid required to authorize key reveal' };
     }
-    const key = `${documentId}|${contentHashHex}`;
+    // A disk span is plaintext. Scope its delivery to the paying connection.
+    const span = this._documentSpan(documentId);
+    if (span && !opts.peerAddress) return { ok: false, error: 'peerAddress required for a span settlement' };
+    const key = span ? JSON.stringify([documentId, contentHashHex, opts.peerAddress]) : `${documentId}|${contentHashHex}`;
     this._authorizedDocumentKeyReveals.set(key, {
       documentId,
       contentHashHex,
@@ -7440,9 +7493,9 @@ class Peer extends Service {
   }
 
   /**
-   * A DocumentRequest for a per-blob sealed document must name one held blob:
-   * answering an index-less request would send every blob (up to
-   * `MAX_DOCUMENT_BLOBS` frames) for one small message.
+   * A request for a per-blob sealed document, or a Directory file kept on
+   * disk, must name one blob. An index-less request would send every chunk
+   * of a multi-gigabyte part for one small message.
    * @param {string} documentId
    * @param {Object} parsed DocumentRequest body
    * @returns {boolean} true when the request may be served
@@ -7450,10 +7503,13 @@ class Peer extends Service {
    */
   _documentRequestNamesBlob (documentId, parsed) {
     const doc = this._getSealedBlobDocument(documentId);
-    if (!doc) return true;
+    const span = this._documentSpan(documentId);
+    if (!doc && !span) return true;
     if (!parsed || parsed.blobIndex == null || parsed.blobIndex === '') return false;
     const idx = Number(parsed.blobIndex);
-    return Number.isInteger(idx) && !!doc.blob(idx);
+    if (!Number.isInteger(idx)) return false;
+    if (doc) return !!doc.blob(idx);
+    return !!(span.blobs && span.blobs[idx]);
   }
 
   /**
@@ -7762,6 +7818,115 @@ class Peer extends Service {
   }
 
   /**
+   * A file span registered by {@link Peer#publishLibrary}. Bytes stay on disk.
+   * @param {string} documentId
+   * @returns {object|null}
+   * @private
+   */
+  _documentSpan (documentId) {
+    const spans = this._state.content.documentSpans;
+    if (!spans || !spans[documentId]) return null;
+    return spans[documentId];
+  }
+
+  /**
+   * Publish a Directory library. Directory records are the market tree (JSON
+   * buyers fetch and check). File chunks stay on disk and are sold by their
+   * document root; the price is sats per chunk, paid over Bitcoin, and is not
+   * the BitTorrent infohash the bytes may have arrived with.
+   * @param {object} library from {@link module:functions/documentLibrary.indexPath}
+   * @returns {{ root: string, documents: number, directories: number }}
+   */
+  publishLibrary (library) {
+    const checked = prepareLibrary(library);
+    if (!this._state.content.collections || typeof this._state.content.collections !== 'object') {
+      this._state.content.collections = {};
+    }
+    if (!this._state.content.collections.documents || typeof this._state.content.collections.documents !== 'object') {
+      this._state.content.collections.documents = {};
+    }
+    if (!this._state.content.documentSpans || typeof this._state.content.documentSpans !== 'object') {
+      this._state.content.documentSpans = {};
+    }
+    if (!this._state.content.documentRates || typeof this._state.content.documentRates !== 'object') {
+      this._state.content.documentRates = {};
+    }
+    const spans = checked.documents;
+    for (const id of Object.keys(spans)) {
+      this._state.content.documentSpans[id] = spans[id];
+      this._state.content.documentRates[id] = spans[id].rateSats;
+    }
+    for (const id of Object.keys(checked.directories)) {
+      const record = checked.directories[id];
+      const body = fabricCanonicalJson(record);
+      this._publishDocument(id, body, 0);
+      const prev = this._state.content.collections.documents[id] || {};
+      this._state.content.collections.documents[id] = Object.assign({}, prev, {
+        published: true,
+        retained: false,
+        directory: true,
+        name: record.name,
+        created: checked.indexedAt || prev.created || new Date().toISOString()
+      });
+    }
+    this.commit();
+    return {
+      root: checked.directory.merkleRootHex,
+      documents: Object.keys(spans).length,
+      directories: Object.keys(checked.directories).length
+    };
+  }
+
+  /**
+   * Send one on-disk chunk (or every chunk of that part) as `P2P_FILE_SEND`.
+   * @param {object} span
+   * @param {string} documentId
+   * @param {string} peerAddress
+   * @param {object} [opts]
+   * @returns {boolean}
+   * @private
+   */
+  _sendSpanToPeer (span, documentId, peerAddress, opts = {}) {
+    const conn = peerAddress && this.connections[peerAddress];
+    if (!conn || !conn._writeFabric) return false;
+    const only = opts.blobIndex != null ? Math.round(Number(opts.blobIndex)) : null;
+    const blobs = Array.isArray(span.blobs) ? span.blobs : [];
+    if (span.rateSats > 0) {
+      const blob = blobs[only];
+      if (!Number.isSafeInteger(opts.blobIndex) || !blob ||
+          !this._authorizedDocumentKeyReveals.has(JSON.stringify([documentId, blob.contentHash, peerAddress]))) return false;
+    }
+    let wrote = 0;
+    for (let i = 0; i < blobs.length; i++) {
+      if (only != null && blobs[i].index !== only) continue;
+      let bytes;
+      try {
+        bytes = readLibraryBlob(span, blobs[i].index);
+      } catch (err) {
+        this.emit('warning', `[FABRIC:PEER] Cannot read ${documentId} blob ${blobs[i].index}: ${err && err.message ? err.message : err}`);
+        return false;
+      }
+      const fileObj = {
+        name: documentId,
+        body: bytes.toString('base64'),
+        blobIndex: blobs[i].index,
+        blobTotal: blobs.length,
+        blobHashHex: blobs[i].blobHashHex,
+        merkleRootHex: span.merkleRootHex,
+        contentSha256: span.contentSha256,
+        chunkBytes: span.chunkBytes
+      };
+      if (opts.routeId) fileObj.routeId = String(opts.routeId);
+      const reply = Message.fromLegacyBody('P2P_FILE_SEND', fileObj);
+      reply.signWithKey(this.key);
+      const buf = reply.toBuffer();
+      if (this._refuseDocumentFrame(conn, buf, documentId, peerAddress)) break;
+      if (conn._writeFabric(buf) !== false) wrote += 1;
+    }
+    return wrote > 0;
+  }
+
+  /**
    * Buyer: flood a signed bid to buy one chunk of a document, so peers holding
    * it can answer with a `P2P_DOCUMENT_ASK` routed back along the bid's path.
    * Each answer is emitted as `documentAsk` and, with `opts.book`, ranked there.
@@ -7770,10 +7935,11 @@ class Peer extends Service {
    * @returns {object} the bid ({@link DocumentBook.readBid} shape; `id` names it)
    */
   bidForDocumentChunk (opts = {}) {
-    const { message, bid } = DocumentBook.createBid(opts);
+    const { message, bid, key } = DocumentBook.createBid(opts);
     this._sweepDocumentBids();
     this._documentBids.set(bid.id, {
       bid,
+      key,
       sentAt: Date.now(),
       book: opts.book || null,
       sellers: new Set()
@@ -7812,15 +7978,42 @@ class Peer extends Service {
     const doc = this._getSealedBlobDocument(bid.documentId);
     const root = doc && doc.merkleRootHex ? String(doc.merkleRootHex).toLowerCase() : null;
     const leaf = root ? doc.blob(bid.blobIndex) : null;
-    if (!leaf || !leaf.blobHashHex) return null;
-    if (bid.merkleRootHex && bid.merkleRootHex !== root) return null;
-    if (bid.blobHashHex && bid.blobHashHex !== leaf.blobHashHex) return null;
+    if (leaf && leaf.blobHashHex) {
+      if (bid.merkleRootHex && bid.merkleRootHex !== root) return this._heldSpanChunkForBid(bid);
+      if (bid.blobHashHex && bid.blobHashHex !== leaf.blobHashHex) return this._heldSpanChunkForBid(bid);
+      return {
+        documentId: bid.documentId,
+        blobIndex: bid.blobIndex,
+        merkleRootHex: root,
+        blobHashHex: leaf.blobHashHex,
+        rateSats: this._sealedBlobPriceSats(bid.documentId)
+      };
+    }
+    return this._heldSpanChunkForBid(bid);
+  }
+
+  /**
+   * The same bid against a Directory file whose chunks are on disk.
+   * A missing selector matches any root or chunk, as a sealed hold does.
+   * @param {object} bid
+   * @returns {object|null}
+   * @private
+   */
+  _heldSpanChunkForBid (bid) {
+    const span = this._documentSpan(bid && bid.documentId);
+    if (!span) return null;
+    const root = String(span.merkleRootHex || '').toLowerCase();
+    const index = Math.round(Number(bid.blobIndex));
+    const blob = Number.isInteger(index) && Array.isArray(span.blobs) ? span.blobs[index] : null;
+    if (!blob || !blob.blobHashHex) return null;
+    if (bid.merkleRootHex && String(bid.merkleRootHex).toLowerCase() !== root) return null;
+    if (bid.blobHashHex && String(bid.blobHashHex).toLowerCase() !== String(blob.blobHashHex).toLowerCase()) return null;
     return {
-      documentId: bid.documentId,
-      blobIndex: bid.blobIndex,
+      documentId: span.documentId,
+      blobIndex: index,
       merkleRootHex: root,
-      blobHashHex: leaf.blobHashHex,
-      rateSats: this._sealedBlobPriceSats(bid.documentId)
+      blobHashHex: blob.blobHashHex,
+      rateSats: Number(span.rateSats) || 0
     };
   }
 
@@ -7920,7 +8113,7 @@ class Peer extends Service {
   _handleDocumentBidWire (message, origin, socket, options = null) {
     const delivery = meshDeliveryContext(options, origin && origin.name);
     const originName = origin && origin.name ? origin.name : null;
-    const read = DocumentBook.readBid(message, { verify: false });
+    const read = DocumentBook.readBid(message, { verify: false, key: this.key });
     if (!read.ok) {
       this.emit('debug', `[FABRIC:PEER] dropping bid from ${originName || 'unknown'}: ${read.error}`);
       return;
@@ -7961,7 +8154,7 @@ class Peer extends Service {
     const route = own ? null : this._documentBidRoutes.get(bidId);
     const entry = own || route;
     if (!entry) return;
-    const read = DocumentBook.readAsk(message, { bid: entry.bid, verify: false });
+    const read = DocumentBook.readAsk(message, { bid: entry.bid, key: entry.key, verify: false });
     if (!read.ok) {
       this.emit('debug', `[FABRIC:PEER] dropping ask from ${originName || 'unknown'}: ${read.error}`);
       return;
@@ -8011,8 +8204,10 @@ class Peer extends Service {
 
     const docs = this._state.content.documents;
     const sealedBlobs = this._state.content.documentSealedBlobs;
+    const spans = this._state.content.documentSpans;
     const held = !!(docs && Object.prototype.hasOwnProperty.call(docs, docId)) ||
-      !!(sealedBlobs && Object.prototype.hasOwnProperty.call(sealedBlobs, docId));
+      !!(sealedBlobs && Object.prototype.hasOwnProperty.call(sealedBlobs, docId)) ||
+      !!(spans && Object.prototype.hasOwnProperty.call(spans, docId));
     let pendingKey = null;
     // Only queue TCP fulfill when the TCP hop is a trustworthy delivery target.
     if (held && delivery.allowTcpOriginSideEffects &&

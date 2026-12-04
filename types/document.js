@@ -19,7 +19,7 @@
  * like any other chunk. See `docs/L1_DOCUMENT_EXCHANGE.md`.
  *
  * Per-blob key reveal reuses the existing `DocumentContentKeyReveal` body
- * (`functions/documentSealedExchange.js` `buildKeyRevealMessage`) once per blob
+ * (`Document.buildKeyRevealMessage`) once per blob
  * — the same message, more of them. No new opcodes.
  *
  * **Document tree** (`Document.rootHex`): domain-separated SHA-256.
@@ -44,6 +44,9 @@
  */
 
 const crypto = require('crypto');
+const { secp256k1 } = require('@noble/curves/secp256k1.js');
+const taggedHash = require('./hash256').tagged;
+const { ecdhSharedX } = require('../functions/groupChatSeal');
 
 const {
   MAX_MESSAGE_SIZE,
@@ -54,14 +57,6 @@ const {
   DOCUMENT_GCM_TAG_BYTES
 } = require('../constants');
 const State = require('./state');
-const {
-  CONVERGENT_SCHEME,
-  sealPlaintext,
-  openCiphertext,
-  isConvergentKey,
-  paymentHashHexFromKey,
-  buildKeyRevealMessage
-} = require('../functions/documentSealedExchange');
 
 // Chunk sizes and the file cap live in `constants.js` so the blob count is
 // exactly the number of sealed plaintext chunks in a 2^32 − 1 byte file.
@@ -2390,3 +2385,953 @@ Document.parseDocumentContractFrame = document_revisions.parseDocumentContractFr
 Document.foldDocumentRevisions = document_revisions.foldDocumentRevisions;
 Document.documentProvenance = document_revisions.documentProvenance;
 Document.verifyDocumentProvenance = document_revisions.verifyDocumentProvenance;
+
+// Sealed sale, quote, batch, and discovery. Formerly functions/documentSealedExchange.js.
+const SCHEME = 'aes-256-gcm-content';
+const BUYER_SEAL_SCHEME = 'aes-256-gcm-ecdh-buyer';
+const BUYER_SEAL_LABEL = 'Fabric/DocumentBuyerKey/v1';
+const DISCOVERY_SEAL_LABEL = 'Fabric/DocumentDiscovery/v1';
+const CONVERGENT_SCHEME = 'aes-256-gcm-convergent';
+const CONVERGENT_KEY_TAG = 'Fabric/DocumentConvergentKey';
+const CONVERGENT_IV_TAG = 'Fabric/DocumentConvergentIv';
+const SEALED_SCHEMES = Object.freeze([SCHEME, CONVERGENT_SCHEME]);
+
+/**
+ * Normalize a convergence secret to 32 bytes (`SHA256` of whatever was given).
+ * @param {Buffer|string|null|undefined} secret
+ * @returns {Buffer|null}
+ * @private
+ */
+function _convergenceSecret (secret) {
+  if (secret == null || secret === '') return null;
+  const buf = Buffer.isBuffer(secret) ? secret : Buffer.from(String(secret), 'utf8');
+  if (!buf.length) return null;
+  return crypto.createHash('sha256').update(buf).digest();
+}
+
+/**
+ * Content-derived key for one chunk. A leading mode byte keeps the public
+ * and secret-scoped namespaces disjoint.
+ * @param {Buffer|string} plaintext
+ * @param {Buffer|string} [secret] convergence secret (community scope)
+ * @returns {Buffer} 32-byte key
+ */
+function convergentKey (plaintext, secret) {
+  const plain = Buffer.isBuffer(plaintext) ? plaintext : Buffer.from(plaintext == null ? '' : plaintext);
+  const scope = _convergenceSecret(secret);
+  const head = scope ? Buffer.concat([Buffer.from([1]), scope]) : Buffer.from([0]);
+  return taggedHash(CONVERGENT_KEY_TAG, Buffer.concat([head, plain]));
+}
+
+/**
+ * IV for a convergent key (a key is only ever used for one plaintext).
+ * @param {Buffer|string} key32
+ * @returns {Buffer} 12-byte IV
+ */
+function convergentIv (key32) {
+  const key = Buffer.isBuffer(key32) ? key32 : Buffer.from(String(key32), 'hex');
+  if (key.length !== 32) throw new Error('content key must be 32 bytes');
+  return taggedHash(CONVERGENT_IV_TAG, key).subarray(0, 12);
+}
+
+/**
+ * True when `keyHex` (and `iv`, when given) are the convergent derivation of
+ * `plaintext` — the chunk is the canonical one for its content.
+ * @param {Buffer} plaintext
+ * @param {Buffer|string} keyHex
+ * @param {Object} [opts]
+ * @param {Buffer|string} [opts.iv] base64 or Buffer
+ * @param {Buffer|string} [opts.secret]
+ * @returns {boolean}
+ */
+function isConvergentKey (plaintext, keyHex, opts = {}) {
+  const key = Buffer.isBuffer(keyHex) ? keyHex : Buffer.from(String(keyHex || ''), 'hex');
+  if (key.length !== 32) return false;
+  const derived = convergentKey(plaintext, opts.secret);
+  if (!crypto.timingSafeEqual(derived, key)) return false;
+  if (opts.iv == null) return true;
+  const iv = Buffer.isBuffer(opts.iv) ? opts.iv : Buffer.from(String(opts.iv), 'base64');
+  return iv.length === 12 && iv.equals(convergentIv(key));
+}
+
+/**
+ * @param {Buffer} plaintext
+ * @param {Object} [opts]
+ * @param {boolean} [opts.convergent] derive key and IV from the content
+ * @param {Buffer|string} [opts.secret] convergence secret (with `convergent`)
+ * @returns {{ key: Buffer, iv: Buffer, ciphertext: Buffer, contentSha256: string, encryption: object }}
+ */
+function sealPlaintext (plaintext, opts = {}) {
+  const buf = Buffer.isBuffer(plaintext) ? plaintext : Buffer.from(plaintext);
+  const convergent = opts.convergent === true;
+  const key = convergent ? convergentKey(buf, opts.secret) : crypto.randomBytes(32);
+  const iv = convergent ? convergentIv(key) : crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(buf), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const ciphertext = Buffer.concat([enc, tag]);
+  const contentSha256 = crypto.createHash('sha256').update(ciphertext).digest('hex');
+  return {
+    key,
+    iv,
+    ciphertext,
+    contentSha256,
+    encryption: {
+      scheme: convergent ? CONVERGENT_SCHEME : SCHEME,
+      iv: iv.toString('base64'),
+      contentSha256
+    }
+  };
+}
+
+/**
+ * @param {Buffer} ciphertextWithTag
+ * @param {Buffer} key32
+ * @param {Buffer|string} iv - 12-byte Buffer or base64 string
+ * @returns {Buffer}
+ */
+function openCiphertext (ciphertextWithTag, key32, iv) {
+  const ct = Buffer.isBuffer(ciphertextWithTag) ? ciphertextWithTag : Buffer.from(ciphertextWithTag);
+  const key = Buffer.isBuffer(key32) ? key32 : Buffer.from(String(key32), 'hex');
+  if (key.length !== 32) throw new Error('content key must be 32 bytes');
+  const ivBuf = Buffer.isBuffer(iv) ? iv : Buffer.from(String(iv), 'base64');
+  if (ivBuf.length !== 12) throw new Error('IV must be 12 bytes');
+  if (ct.length < 16) throw new Error('ciphertext too short');
+  const tag = ct.subarray(ct.length - 16);
+  const data = ct.subarray(0, ct.length - 16);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, ivBuf);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(data), decipher.final()]);
+}
+
+/**
+ * @param {Buffer|string} key32
+ * @returns {string} lowercase hex SHA-256(K)
+ */
+function paymentHashHexFromKey (key32) {
+  const key = Buffer.isBuffer(key32) ? key32 : Buffer.from(String(key32), 'hex');
+  return crypto.createHash('sha256').update(key).digest('hex');
+}
+
+/**
+ * @param {object|null|undefined} doc
+ * @returns {boolean}
+ */
+function isSealedDocument (doc) {
+  return !!(doc && doc.encryption && SEALED_SCHEMES.includes(doc.encryption.scheme));
+}
+
+/**
+ * Hub filesystem path for the content key (never published).
+ * @param {string} documentId
+ * @returns {string}
+ */
+function contentKeyStorePath (documentId) {
+  return `documents/${String(documentId)}.content-key`;
+}
+
+/**
+ * @param {{ readFile: Function }} fs
+ * @param {string} documentId
+ * @returns {Buffer|null}
+ */
+function readContentKey (fs, documentId) {
+  if (!fs || typeof fs.readFile !== 'function') return null;
+  try {
+    const raw = fs.readFile(contentKeyStorePath(documentId));
+    if (!raw) return null;
+    let parsed = raw;
+    if (Buffer.isBuffer(raw)) {
+      try {
+        parsed = JSON.parse(raw.toString('utf8'));
+      } catch (_) {
+        const hex = raw.toString('utf8').trim();
+        if (/^[0-9a-fA-F]{64}$/.test(hex)) return Buffer.from(hex, 'hex');
+        return null;
+      }
+    } else if (typeof raw === 'string') {
+      try {
+        parsed = JSON.parse(raw);
+      } catch (_) {
+        if (/^[0-9a-fA-F]{64}$/.test(raw.trim())) return Buffer.from(raw.trim(), 'hex');
+        return null;
+      }
+    }
+    const hex = parsed && (parsed.keyHex || parsed.preimageHex || parsed.key);
+    if (!hex || !/^[0-9a-fA-F]{64}$/.test(String(hex))) return null;
+    return Buffer.from(String(hex), 'hex');
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * @param {{ publish: Function }} fs
+ * @param {string} documentId
+ * @param {Buffer} key32
+ * @returns {Promise<void>}
+ */
+async function writeContentKey (fs, documentId, key32) {
+  const key = Buffer.isBuffer(key32) ? key32 : Buffer.from(String(key32), 'hex');
+  if (key.length !== 32) throw new Error('content key must be 32 bytes');
+  await fs.publish(contentKeyStorePath(documentId), JSON.stringify({
+    type: 'DocumentContentKey',
+    documentId: String(documentId),
+    keyHex: key.toString('hex'),
+    scheme: SCHEME,
+    created: new Date().toISOString()
+  }, null, 2));
+}
+
+const KEY_REVEAL_TYPE = 'DocumentContentKeyReveal';
+
+/**
+ * @param {Buffer|string} plaintext
+ * @returns {{
+ *   key: Buffer,
+ *   keyHex: string,
+ *   paymentHashHex: string,
+ *   ciphertext: Buffer,
+ *   encryption: object,
+ *   plaintextSha256: string
+ * }}
+ */
+function prepareSealedSale (plaintext) {
+  const plain = Buffer.isBuffer(plaintext) ? plaintext : Buffer.from(plaintext == null ? '' : plaintext);
+  const sealed = sealPlaintext(plain);
+  return {
+    key: sealed.key,
+    keyHex: sealed.key.toString('hex'),
+    paymentHashHex: paymentHashHexFromKey(sealed.key),
+    ciphertext: sealed.ciphertext,
+    encryption: sealed.encryption,
+    plaintextSha256: crypto.createHash('sha256').update(plain).digest('hex')
+  };
+}
+
+/**
+ * Inventory + blob advertisement over **ciphertext** with HTLC hash = SHA256(K).
+ * @param {object} sale from {@link prepareSealedSale}
+ * @param {object} [opts]
+ */
+function advertiseSealedDocument (sale, opts = {}) {
+  const documentId = opts.documentId != null ? String(opts.documentId) : undefined;
+  const rateSats = Number(opts.rateSats) || 0;
+  const pay = String(sale.paymentHashHex).toLowerCase();
+  const advertised = Document.advertise(sale.ciphertext, {
+    documentId,
+    chunkBytes: opts.chunkBytes,
+    rateSats,
+    // Sealed sales bind one HTLC to SHA256(K) — never per-blob tagged hashes.
+    includePaymentHashes: false
+  });
+  // Every leaf commits SHA256(K): the root binds the ciphertext to the key sold.
+  const merkleRootHex = Document.rootHexFromBlobHashes(
+    (advertised.blobs || []).map((b) => b.blobHashHex),
+    { paymentHashHex: pay }
+  );
+  advertised.merkleRootHex = merkleRootHex;
+  if (advertised.index) advertised.index.merkleRootHex = merkleRootHex;
+  for (const b of advertised.itemBlobs || []) {
+    b.contentHash = pay;
+    b.contentHashHex = pay;
+  }
+  if (advertised.index && Array.isArray(advertised.index.blobs)) {
+    for (const b of advertised.index.blobs) {
+      b.contentHash = pay;
+      b.contentHashHex = pay;
+    }
+  }
+  // No plaintextSha256: a public plaintext digest is a confirmation oracle
+  // for guessable content. It travels only with the key reveal.
+  return {
+    ...advertised,
+    contentHash: pay,
+    contentHashHex: pay,
+    paymentHashHex: pay,
+    sealed: true,
+    encryption: sale.encryption
+  };
+}
+
+const BLOB_QUOTE_TYPE = 'DocumentBlobQuote';
+const BLOB_BATCH_TYPE = 'DocumentBlobBatch';
+const BLOB_KEY_WRAP_TAG = 'Fabric/DocumentBlobKeyWrap';
+
+/**
+ * @param {*} v
+ * @param {string} name
+ * @returns {Buffer}
+ * @private
+ */
+function _key32 (v, name) {
+  const s = Buffer.isBuffer(v) ? v.toString('hex') : String(v == null ? '' : v).trim().toLowerCase();
+  if (!HEX64.test(s)) throw new Error(`${name} must be 64 hex chars`);
+  return Buffer.from(s, 'hex');
+}
+
+/**
+ * Key-wrap pad for one blob: `HMAC-SHA256(s, tag || 0 || documentId || 0 || root || uint32be(blobIndex))`.
+ * @param {Buffer} secret
+ * @param {Object} opts `{ documentId, merkleRootHex, blobIndex }`
+ * @returns {Buffer}
+ * @private
+ */
+function _blobKeyWrapPad (secret, opts = {}) {
+  const index = Math.round(Number(opts.blobIndex));
+  if (!Number.isInteger(index) || index < 0) throw new Error('blobIndex must be >= 0');
+  const root = String(opts.merkleRootHex || '').trim().toLowerCase();
+  const count = Buffer.alloc(4);
+  count.writeUInt32BE(index >>> 0, 0);
+  return crypto.createHmac('sha256', secret).update(Buffer.concat([
+    Buffer.from(BLOB_KEY_WRAP_TAG, 'utf8'),
+    Buffer.from([0]),
+    Buffer.from(String(opts.documentId || ''), 'utf8'),
+    Buffer.from([0]),
+    HEX64.test(root) ? Buffer.from(root, 'hex') : Buffer.alloc(0),
+    count
+  ])).digest();
+}
+
+/**
+ * Wrap `K_i` under a per-buyer secret `s` (see the file overview).
+ * @param {Object} opts
+ * @param {string} opts.keyHex `K_i`
+ * @param {string} opts.secretHex `s` (the HTLC preimage)
+ * @param {string} opts.documentId
+ * @param {string} [opts.merkleRootHex]
+ * @param {number} opts.blobIndex
+ * @returns {string} wrapped key (64 hex)
+ */
+function wrapBlobKey (opts = {}) {
+  const key = _key32(opts.keyHex, 'keyHex');
+  const pad = _blobKeyWrapPad(_key32(opts.secretHex, 'secretHex'), opts);
+  const out = Buffer.alloc(32);
+  for (let i = 0; i < 32; i++) out[i] = key[i] ^ pad[i];
+  return out.toString('hex');
+}
+
+/**
+ * Recover `K_i` from a wrapped key once `s` is known.
+ * @param {Object} opts `{ wrappedKeyHex, secretHex, documentId, merkleRootHex?, blobIndex, keyHashHex? }`
+ * @returns {{ ok: boolean, keyHex: (string|undefined), error: (string|undefined) }}
+ */
+function unwrapBlobKey (opts = {}) {
+  try {
+    const keyHex = wrapBlobKey(Object.assign({}, opts, { keyHex: opts.wrappedKeyHex }));
+    const want = opts.keyHashHex ? String(opts.keyHashHex).trim().toLowerCase() : null;
+    if (want && paymentHashHexFromKey(keyHex) !== want) return { ok: false, error: 'unwrapped key does not match keyHashHex' };
+    return { ok: true, keyHex };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+}
+
+/**
+ * AES key for a buyer-sealed content key. Domain-separated from the raw ECDH X.
+ * @param {Buffer} sharedX
+ * @returns {Buffer}
+ * @private
+ */
+function _buyerSealKey (sharedX) {
+  return crypto.createHmac('sha256', BUYER_SEAL_LABEL).update(sharedX).digest();
+}
+
+/**
+ * Compressed pubkey for a 32-byte secp256k1 private key.
+ * @param {Buffer} priv
+ * @returns {string}
+ * @private
+ */
+function _compressedPubkey (priv) {
+  return Buffer.from(secp256k1.getPublicKey(priv, true)).toString('hex');
+}
+
+/**
+ * Opaque channel-transfer ref. Not derived from the document, the tree, or K.
+ * Fits Channel `transferRef` (≤ 256 printable characters).
+ * @returns {string}
+ * @private
+ */
+function _opaqueTransferRef () {
+  return crypto.randomBytes(16).toString('hex');
+}
+
+/**
+ * AES key for a discovery seal. Domain-separated from a buyer-sealed content key.
+ * @param {Buffer} sharedX
+ * @returns {Buffer}
+ * @private
+ */
+function _discoveryKey (sharedX) {
+  return crypto.createHmac('sha256', DISCOVERY_SEAL_LABEL).update(sharedX).digest();
+}
+
+/**
+ * Seal a bid or ask's document selectors to one recipient. The token carries
+ * both compressed pubkeys and the ciphertext. The document id, tree, and leaf
+ * are only inside the ciphertext.
+ * @param {Object} opts
+ * @param {string|Buffer} opts.senderPrivateKey
+ * @param {string} opts.recipientPubkey compressed secp256k1
+ * @param {string} opts.documentId
+ * @param {string|null} [opts.merkleRootHex]
+ * @param {string|null} [opts.blobHashHex]
+ * @param {number} opts.blobIndex
+ * @returns {{ token: string }}
+ */
+function sealDiscovery (opts = {}) {
+  const senderPriv = _key32(opts.senderPrivateKey, 'senderPrivateKey');
+  const recipient = String(opts.recipientPubkey || '').toLowerCase();
+  if (!/^0[23][0-9a-f]{64}$/.test(recipient)) throw new Error('recipientPubkey must be compressed');
+  const documentId = String(opts.documentId || '').trim();
+  if (!documentId) throw new Error('documentId required');
+  const blobIndex = Math.round(Number(opts.blobIndex));
+  if (!Number.isInteger(blobIndex) || blobIndex < 0) throw new Error('blobIndex required');
+  const shared = ecdhSharedX(senderPriv, recipient);
+  const iv = crypto.randomBytes(12);
+  const payload = Buffer.from(JSON.stringify({
+    documentId,
+    merkleRootHex: opts.merkleRootHex || null,
+    blobHashHex: opts.blobHashHex || null,
+    blobIndex
+  }), 'utf8');
+  const cipher = crypto.createCipheriv('aes-256-gcm', _discoveryKey(shared), iv);
+  const body = Buffer.concat([cipher.update(payload), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const senderPubkey = _compressedPubkey(senderPriv);
+  const packed = Buffer.concat([iv, tag, body]).toString('base64url');
+  return { token: `${senderPubkey}.${recipient}.${packed}` };
+}
+
+/**
+ * Open a discovery seal. Either party can open: the private key is matched
+ * to the sender or recipient pubkey embedded in the token.
+ * @param {Object} opts
+ * @param {string} opts.token
+ * @param {string|Buffer} opts.privateKey
+ * @returns {{ ok: boolean, documentId: (string|undefined), merkleRootHex: (string|null|undefined), blobHashHex: (string|null|undefined), blobIndex: (number|undefined), senderPubkey: (string|undefined), error: (string|undefined) }}
+ */
+function openDiscovery (opts = {}) {
+  try {
+    const parts = String(opts.token || '').split('.');
+    if (parts.length !== 3) return { ok: false, error: 'malformed discovery seal' };
+    const senderPubkey = parts[0];
+    const recipientPubkey = parts[1];
+    const packed = Buffer.from(parts[2], 'base64url');
+    if (packed.length < 28) return { ok: false, error: 'malformed discovery seal' };
+    const priv = _key32(opts.privateKey, 'privateKey');
+    const mine = _compressedPubkey(priv);
+    const other = mine === senderPubkey ? recipientPubkey : (mine === recipientPubkey ? senderPubkey : null);
+    if (!other) return { ok: false, error: 'not a party' };
+    const shared = ecdhSharedX(priv, other);
+    const iv = packed.subarray(0, 12);
+    const tag = packed.subarray(12, 28);
+    const data = packed.subarray(28);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', _discoveryKey(shared), iv);
+    decipher.setAuthTag(tag);
+    const payload = JSON.parse(Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8'));
+    const documentId = String(payload.documentId || '').trim();
+    if (!documentId) return { ok: false, error: 'invalid document id' };
+    if (!Number.isSafeInteger(payload.blobIndex) || payload.blobIndex < 0 || payload.blobIndex >= MAX_DOCUMENT_BLOBS) {
+      return { ok: false, error: 'invalid discovery blobIndex' };
+    }
+    return {
+      ok: true,
+      documentId,
+      merkleRootHex: payload.merkleRootHex || null,
+      blobHashHex: payload.blobHashHex || null,
+      blobIndex: payload.blobIndex,
+      senderPubkey
+    };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+}
+
+/**
+ * Seal `K` to one buyer. The cleartext package carries the seller pubkey, the
+ * IV, the ciphertext, and the opaque ref used as AES-GCM additional data.
+ * The document id and `K` are only inside the ciphertext.
+ * @param {Object} opts
+ * @param {string|Buffer} opts.keyHex
+ * @param {string} opts.documentId
+ * @param {string} [opts.merkleRootHex]
+ * @param {number} opts.blobIndex
+ * @param {string} opts.buyerPubkey compressed secp256k1
+ * @param {string|Buffer} opts.sellerPrivateKey
+ * @param {string} opts.ref opaque transfer ref (additional data)
+ * @returns {Object}
+ */
+function sealKeyForBuyer (opts = {}) {
+  const key = _key32(opts.keyHex, 'keyHex');
+  const sellerPriv = _key32(opts.sellerPrivateKey, 'sellerPrivateKey');
+  const ref = String(opts.ref || '');
+  if (!ref || ref.length > 256) throw new Error('ref must be 1–256 characters');
+  const documentId = String(opts.documentId || '').trim();
+  if (!documentId) throw new Error('documentId required');
+  const blobIndex = Math.round(Number(opts.blobIndex));
+  if (!Number.isInteger(blobIndex) || blobIndex < 0) throw new Error('blobIndex required');
+  const merkleRootHex = opts.merkleRootHex ? String(opts.merkleRootHex).trim().toLowerCase() : '';
+  const shared = ecdhSharedX(sellerPriv, opts.buyerPubkey);
+  const iv = crypto.randomBytes(12);
+  const payload = Buffer.from(JSON.stringify({
+    key: key.toString('hex'),
+    documentId,
+    merkleRootHex,
+    blobIndex
+  }), 'utf8');
+  const cipher = crypto.createCipheriv('aes-256-gcm', _buyerSealKey(shared), iv);
+  cipher.setAAD(Buffer.from(ref, 'utf8'));
+  const body = Buffer.concat([cipher.update(payload), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    scheme: BUYER_SEAL_SCHEME,
+    sellerPubkey: _compressedPubkey(sellerPriv),
+    iv: iv.toString('base64'),
+    ciphertext: Buffer.concat([body, tag]).toString('base64'),
+    ref
+  };
+}
+
+/**
+ * Open a buyer-sealed content key and check it against the chunk the buyer
+ * already holds. `ref` is the additional data; a different ref fails the tag.
+ * @param {Object} opts
+ * @param {Object} opts.sealed
+ * @param {string|Buffer} opts.buyerPrivateKey
+ * @param {string} [opts.ref] defaults to `sealed.ref`
+ * @param {Buffer|string} opts.ciphertext held chunk
+ * @param {Buffer|string} opts.iv chunk IV
+ * @param {string} [opts.blobHashHex] SHA-256 of the held ciphertext
+ * @returns {{ ok: boolean, keyHex: (string|undefined), documentId: (string|undefined), merkleRootHex: (string|undefined), blobIndex: (number|undefined), plaintext: (Buffer|undefined), error: (string|undefined) }}
+ */
+function openKeyForBuyer (opts = {}) {
+  try {
+    const sealed = opts.sealed;
+    if (!sealed || sealed.scheme !== BUYER_SEAL_SCHEME) return { ok: false, error: 'unrecognized seal' };
+    const ref = String(opts.ref != null ? opts.ref : sealed.ref || '');
+    if (!ref) return { ok: false, error: 'ref required' };
+    const buyerPriv = _key32(opts.buyerPrivateKey, 'buyerPrivateKey');
+    const shared = ecdhSharedX(buyerPriv, sealed.sellerPubkey);
+    const iv = Buffer.from(String(sealed.iv || ''), 'base64');
+    const packed = Buffer.from(String(sealed.ciphertext || ''), 'base64');
+    if (iv.length !== 12 || packed.length < 16) return { ok: false, error: 'malformed seal' };
+    const tag = packed.subarray(packed.length - 16);
+    const data = packed.subarray(0, packed.length - 16);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', _buyerSealKey(shared), iv);
+    decipher.setAAD(Buffer.from(ref, 'utf8'));
+    decipher.setAuthTag(tag);
+    const payload = JSON.parse(Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8'));
+    const keyHex = String(payload.key || '').toLowerCase();
+    if (!HEX64.test(keyHex)) return { ok: false, error: 'invalid key' };
+    const ct = Buffer.isBuffer(opts.ciphertext) ? opts.ciphertext : Buffer.from(opts.ciphertext || '');
+    if (!ct.length) return { ok: false, error: 'ciphertext required' };
+    if (opts.blobHashHex) {
+      const got = crypto.createHash('sha256').update(ct).digest('hex');
+      if (got !== String(opts.blobHashHex).trim().toLowerCase()) {
+        return { ok: false, error: 'blob hash mismatch' };
+      }
+    }
+    const plaintext = openCiphertext(ct, keyHex, opts.iv);
+    return {
+      ok: true,
+      keyHex,
+      documentId: payload.documentId,
+      merkleRootHex: payload.merkleRootHex,
+      blobIndex: payload.blobIndex,
+      plaintext
+    };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+}
+
+/**
+ * One private chunk payment: an opaque channel transfer plus `K` sealed to the
+ * buyer. Does not build an HTLC and does not put `K` or the document id on the
+ * transfer. The buyer opens the package and checks the chunk before proposing
+ * the transfer.
+ * @param {Object} opts
+ * @param {number} opts.amountSats
+ * @param {string|Buffer} opts.keyHex
+ * @param {string} opts.documentId
+ * @param {string} [opts.merkleRootHex]
+ * @param {number} opts.blobIndex
+ * @param {string} opts.buyerPubkey
+ * @param {string|Buffer} opts.sellerPrivateKey
+ * @returns {{ transfer: { amountSats: number, ref: string }, sealed: Object }}
+ */
+function privateChunkPayment (opts = {}) {
+  const amountSats = Math.floor(Number(opts.amountSats));
+  if (!Number.isSafeInteger(amountSats) || amountSats < 1) {
+    throw new Error('amountSats must be a positive integer');
+  }
+  const ref = _opaqueTransferRef();
+  const sealed = sealKeyForBuyer({
+    keyHex: opts.keyHex,
+    documentId: opts.documentId,
+    merkleRootHex: opts.merkleRootHex,
+    blobIndex: opts.blobIndex,
+    buyerPubkey: opts.buyerPubkey,
+    sellerPrivateKey: opts.sellerPrivateKey,
+    ref
+  });
+  return { transfer: { amountSats, ref }, sealed };
+}
+
+/**
+ * Seller side: a per-buyer quote for one sealed blob. Keep `secretHex`
+ * private (it is the HTLC preimage); send only `quote` to the buyer, over a
+ * signed message so a bad `wrappedKeyHex` is attributable.
+ * @param {Object} opts
+ * @param {string} opts.documentId
+ * @param {string} [opts.merkleRootHex]
+ * @param {number} opts.blobIndex
+ * @param {string} [opts.blobHashHex]
+ * @param {string} opts.keyHex `K_i`
+ * @param {number} [opts.amountSats]
+ * @param {number} [opts.expiresAt] epoch ms
+ * @param {string} [opts.secretHex] fixed `s` (tests); random by default
+ * @returns {{ quote: Object, secretHex: string }}
+ */
+function createBlobQuote (opts = {}) {
+  const documentId = String(opts.documentId || '').trim();
+  if (!documentId) throw new Error('documentId required');
+  const key = _key32(opts.keyHex, 'keyHex');
+  const secret = opts.secretHex ? _key32(opts.secretHex, 'secretHex') : crypto.randomBytes(32);
+  const merkleRootHex = opts.merkleRootHex ? String(opts.merkleRootHex).toLowerCase() : null;
+  const blobIndex = Math.round(Number(opts.blobIndex));
+  const quote = {
+    type: BLOB_QUOTE_TYPE,
+    documentId,
+    merkleRootHex,
+    blobIndex,
+    blobHashHex: opts.blobHashHex ? String(opts.blobHashHex).toLowerCase() : null,
+    keyHashHex: paymentHashHexFromKey(key),
+    paymentHashHex: paymentHashHexFromKey(secret),
+    wrappedKeyHex: wrapBlobKey({ keyHex: key, secretHex: secret, documentId, merkleRootHex, blobIndex }),
+    amountSats: Math.max(0, Math.floor(Number(opts.amountSats) || 0)),
+    expiresAt: Number(opts.expiresAt) > 0 ? Number(opts.expiresAt) : null
+  };
+  return { quote, secretHex: secret.toString('hex') };
+}
+
+/**
+ * One L1 preimage `S` wraps every key in a consecutive blob range.
+ * `K_i` is recovered with {@link unwrapBlobKey} once `S` is revealed.
+ * The wraps travel only on this object, which is sent to the buyer, not
+ * placed on a public inventory item.
+ * @param {Object} opts
+ * @param {string} opts.documentId
+ * @param {string} [opts.merkleRootHex]
+ * @param {Array<{ blobIndex: number, blobHashHex: string, keyHex: string }>} opts.blobs
+ * @param {number} [opts.amountSats]
+ * @param {number} [opts.expiresAt]
+ * @param {string} [opts.secretHex]
+ * @returns {{ batch: Object, secretHex: string }}
+ */
+function createBlobBatch (opts = {}) {
+  const documentId = String(opts.documentId || '').trim();
+  if (!documentId) throw new Error('documentId required');
+  const blobs = Array.isArray(opts.blobs) ? opts.blobs : [];
+  if (!blobs.length) throw new Error('batch needs at least one blob');
+  const secret = opts.secretHex ? _key32(opts.secretHex, 'secretHex') : crypto.randomBytes(32);
+  const secretHex = secret.toString('hex');
+  const merkleRootHex = opts.merkleRootHex ? String(opts.merkleRootHex).toLowerCase() : null;
+  let start = Infinity;
+  let end = -1;
+  for (const b of blobs) {
+    const blobIndex = Math.round(Number(b.blobIndex));
+    if (blobIndex < start) start = blobIndex;
+    if (blobIndex > end) end = blobIndex;
+  }
+  const wrapped = blobs.map((b) => {
+    const blobIndex = Math.round(Number(b.blobIndex));
+    const key = _key32(b.keyHex, 'keyHex');
+    return {
+      blobIndex,
+      blobHashHex: b.blobHashHex ? String(b.blobHashHex).toLowerCase() : null,
+      keyHashHex: paymentHashHexFromKey(key),
+      wrappedKeyHex: wrapBlobKey({ keyHex: key, secretHex, documentId, merkleRootHex, blobIndex })
+    };
+  });
+  return {
+    secretHex,
+    batch: {
+      type: BLOB_BATCH_TYPE,
+      documentId,
+      merkleRootHex,
+      start,
+      end,
+      paymentHashHex: paymentHashHexFromKey(secret),
+      amountSats: Math.max(0, Math.floor(Number(opts.amountSats) || 0)),
+      expiresAt: Number(opts.expiresAt) > 0 ? Number(opts.expiresAt) : null,
+      blobs: wrapped
+    }
+  };
+}
+
+/**
+ * @param {Object} batch
+ * @returns {boolean}
+ */
+function isWellFormedBlobBatch (batch) {
+  if (!batch || batch.type !== BLOB_BATCH_TYPE) return false;
+  if (!String(batch.documentId || '').trim()) return false;
+  if (!HEX64.test(String(batch.paymentHashHex || '').toLowerCase())) return false;
+  if (!Number.isInteger(Number(batch.start)) || !Number.isInteger(Number(batch.end)) || Number(batch.end) < Number(batch.start)) return false;
+  if (!Array.isArray(batch.blobs) || !batch.blobs.length) return false;
+  return batch.blobs.every((b) => Number.isInteger(Number(b.blobIndex)) &&
+    HEX64.test(String(b.keyHashHex || '').toLowerCase()) &&
+    HEX64.test(String(b.wrappedKeyHex || '').toLowerCase()));
+}
+
+/**
+ * Recover one chunk key from a batch once `S` is known.
+ * @param {Object} opts
+ * @param {Object} opts.batch
+ * @param {string} opts.preimageHex
+ * @param {number} opts.blobIndex
+ * @returns {{ ok: boolean, keyHex: (string|undefined), error: (string|undefined), fraud: (boolean|undefined) }}
+ */
+function openBlobBatch (opts = {}) {
+  const batch = opts.batch;
+  if (!isWellFormedBlobBatch(batch)) return { ok: false, error: 'malformed batch' };
+  let pre;
+  try {
+    pre = _key32(opts.preimageHex, 'preimageHex');
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+  if (paymentHashHexFromKey(pre) !== String(batch.paymentHashHex).toLowerCase()) {
+    return { ok: false, error: 'preimage does not match batch paymentHashHex' };
+  }
+  const blobIndex = Math.round(Number(opts.blobIndex));
+  const leaf = batch.blobs.find((b) => Number(b.blobIndex) === blobIndex);
+  if (!leaf) return { ok: false, error: 'blob is not in this batch' };
+  const out = unwrapBlobKey({
+    wrappedKeyHex: leaf.wrappedKeyHex,
+    secretHex: pre,
+    documentId: batch.documentId,
+    merkleRootHex: batch.merkleRootHex,
+    blobIndex,
+    keyHashHex: leaf.keyHashHex
+  });
+  return out.ok ? out : Object.assign(out, { fraud: true });
+}
+
+function isWellFormedBlobQuote (quote) {
+  if (!quote || typeof quote !== 'object') return false;
+  if (!String(quote.documentId || '').trim()) return false;
+  if (!Number.isInteger(Number(quote.blobIndex)) || Number(quote.blobIndex) < 0) return false;
+  for (const k of ['keyHashHex', 'paymentHashHex', 'wrappedKeyHex']) {
+    if (!HEX64.test(String(quote[k] || '').toLowerCase())) return false;
+  }
+  return String(quote.keyHashHex).toLowerCase() !== String(quote.paymentHashHex).toLowerCase();
+}
+
+/**
+ * Buyer side, after payment: recover `K_i` from a quote with the revealed
+ * preimage `s`. `ok: false` with `fraud: true` means `s` is the paid
+ * preimage but the quote's wrapped key does not open to `keyHashHex` — the
+ * signed quote plus `s` prove the seller cheated.
+ * @param {Object} opts
+ * @param {Object} opts.quote from {@link createBlobQuote}
+ * @param {string} opts.preimageHex `s`
+ * @param {string} [opts.keyHashHex] committed `SHA256(K_i)` (defaults to `quote.keyHashHex`)
+ * @returns {{ ok: boolean, keyHex: (string|undefined), error: (string|undefined), fraud: (boolean|undefined) }}
+ */
+function checkBlobQuote (opts = {}) {
+  const quote = opts.quote;
+  if (!isWellFormedBlobQuote(quote)) return { ok: false, error: 'malformed quote' };
+  let pre;
+  try {
+    pre = _key32(opts.preimageHex, 'preimageHex');
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+  if (paymentHashHexFromKey(pre) !== String(quote.paymentHashHex).toLowerCase()) {
+    return { ok: false, error: 'preimage does not match quote paymentHashHex' };
+  }
+  const keyHashHex = String(opts.keyHashHex || quote.keyHashHex).toLowerCase();
+  if (keyHashHex !== String(quote.keyHashHex).toLowerCase()) {
+    return { ok: false, error: 'quote keyHashHex is not the committed key hash', fraud: true };
+  }
+  const out = unwrapBlobKey({
+    wrappedKeyHex: quote.wrappedKeyHex,
+    secretHex: pre,
+    documentId: quote.documentId,
+    merkleRootHex: quote.merkleRootHex,
+    blobIndex: quote.blobIndex,
+    keyHashHex
+  });
+  return out.ok ? out : Object.assign(out, { fraud: true });
+}
+
+/**
+ * @param {object} opts
+ * @returns {object} GenericMessage-shaped body
+ */
+function buildKeyRevealMessage (opts = {}) {
+  const documentId = String(opts.documentId || '').trim();
+  const keyHex = String(opts.keyHex || '').trim().toLowerCase();
+  const paymentHashHex = String(opts.paymentHashHex || '').trim().toLowerCase();
+  if (!documentId) throw new Error('documentId required');
+  if (!/^[0-9a-f]{64}$/.test(keyHex)) throw new Error('keyHex must be 64 hex chars');
+  if (!/^[0-9a-f]{64}$/.test(paymentHashHex)) throw new Error('paymentHashHex must be 64 hex chars');
+  if (paymentHashHexFromKey(keyHex) !== paymentHashHex) {
+    throw new Error('paymentHashHex does not match key');
+  }
+  return {
+    type: KEY_REVEAL_TYPE,
+    object: {
+      documentId,
+      keyHex,
+      paymentHashHex,
+      iv: opts.iv != null ? String(opts.iv) : null,
+      scheme: opts.scheme || SCHEME,
+      plaintextSha256: opts.plaintextSha256 || null,
+      settlementId: opts.settlementId || null
+    }
+  };
+}
+
+/**
+ * True when a DocumentContentKeyReveal object carries a 32-byte key that is the
+ * SHA-256 preimage of its declared `paymentHashHex`. Public inventory hashes
+ * alone must not occupy logical-register slots or reverse-relay paths.
+ * @param {object|null|undefined} reveal
+ * @returns {boolean}
+ */
+function isWellFormedKeyReveal (reveal) {
+  if (!reveal || typeof reveal !== 'object') return false;
+  const documentId = String(reveal.documentId || '').trim();
+  const keyHex = String(reveal.keyHex || '').trim().toLowerCase();
+  const paymentHashHex = String(reveal.paymentHashHex || '').trim().toLowerCase();
+  if (!documentId) return false;
+  if (!/^[0-9a-f]{64}$/.test(keyHex)) return false;
+  if (!/^[0-9a-f]{64}$/.test(paymentHashHex)) return false;
+  return paymentHashHexFromKey(keyHex) === paymentHashHex;
+}
+
+/**
+ * @param {object} reveal object from DocumentContentKeyReveal
+ * @param {Buffer|string} ciphertext
+ * @returns {Object} `ok`, `plaintext` when the seal opens, and `error` when it does not
+ */
+function openSealedDelivery (reveal, ciphertext) {
+  if (!reveal || typeof reveal !== 'object') return { ok: false, error: 'missing reveal' };
+  const keyHex = String(reveal.keyHex || '').trim().toLowerCase();
+  const paymentHashHex = String(reveal.paymentHashHex || '').trim().toLowerCase();
+  const iv = reveal.iv;
+  if (!/^[0-9a-f]{64}$/.test(keyHex)) return { ok: false, error: 'invalid keyHex' };
+  if (paymentHashHex && paymentHashHexFromKey(keyHex) !== paymentHashHex) {
+    return { ok: false, error: 'key does not match paymentHashHex' };
+  }
+  try {
+    const plaintext = openCiphertext(ciphertext, keyHex, iv);
+    if (reveal.plaintextSha256) {
+      const got = crypto.createHash('sha256').update(plaintext).digest('hex');
+      if (got !== String(reveal.plaintextSha256).toLowerCase()) {
+        return { ok: false, error: 'plaintextSha256 mismatch' };
+      }
+    }
+    return { ok: true, plaintext };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+}
+
+/**
+ * True when a DocumentRequest carries the advertised payment hash (catalog match only).
+ * This is **not** payment proof — `paymentHashHex` is public in inventory.
+ * @param {object} parsed request body
+ * @param {string} paymentHashHex seller's SHA256(K)
+ */
+function requestMatchesPaymentHash (parsed, paymentHashHex) {
+  if (!parsed || !paymentHashHex) return false;
+  const got = String(parsed.contentHashHex || parsed.paymentHashHex || '').trim().toLowerCase();
+  return got === String(paymentHashHex).toLowerCase();
+}
+
+/**
+ * True when a DocumentRequest may unlock the AES content key.
+ * Requires a matching payment hash **and** verified settlement authorization
+ * (`opts.settlementVerified`). Echoing the public inventory hash alone must never
+ * reveal `K`.
+ * @param {object} parsed request body
+ * @param {string} paymentHashHex seller's SHA256(K)
+ * @param {Object} [opts]
+ * @param {boolean} [opts.settlementVerified] settlement has been verified; the public hash alone does not unlock
+ */
+function requestUnlocksContentKey (parsed, paymentHashHex, opts = {}) {
+  if (!requestMatchesPaymentHash(parsed, paymentHashHex)) return false;
+  return opts.settlementVerified === true;
+}
+
+/**
+ * Apply an on-chain (or Fabric) revealed preimage to open sealed ciphertext.
+ * @param {object} opts
+ * @param {Buffer|string} opts.ciphertext
+ * @param {string} opts.preimageHex 32-byte key as hex (HTLC claim witness)
+ * @param {string} opts.paymentHashHex
+ * @param {string} [opts.iv]
+ * @param {string} [opts.plaintextSha256]
+ * @returns {Object} `ok`, `plaintext` and `keyHex` when the seal opens, and `error` when it does not
+ */
+function openWithClaimPreimage (opts = {}) {
+  const preimageHex = String(opts.preimageHex || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(preimageHex)) {
+    return { ok: false, error: 'preimageHex must be 64 hex chars' };
+  }
+  const paymentHashHex = String(opts.paymentHashHex || '').trim().toLowerCase();
+  if (paymentHashHex && paymentHashHexFromKey(preimageHex) !== paymentHashHex) {
+    return { ok: false, error: 'preimage does not match paymentHashHex' };
+  }
+  return openSealedDelivery({
+    keyHex: preimageHex,
+    paymentHashHex: paymentHashHex || paymentHashHexFromKey(preimageHex),
+    iv: opts.iv,
+    plaintextSha256: opts.plaintextSha256
+  }, opts.ciphertext);
+}
+
+Document.KEY_REVEAL_TYPE = KEY_REVEAL_TYPE;
+Document.BLOB_QUOTE_TYPE = BLOB_QUOTE_TYPE;
+Document.BLOB_BATCH_TYPE = BLOB_BATCH_TYPE;
+Document.createBlobBatch = createBlobBatch;
+Document.isWellFormedBlobBatch = isWellFormedBlobBatch;
+Document.openBlobBatch = openBlobBatch;
+Document.SCHEME = SCHEME;
+Document.CONVERGENT_SCHEME = CONVERGENT_SCHEME;
+Document.SEALED_SCHEMES = SEALED_SCHEMES;
+Document.convergentKey = convergentKey;
+Document.convergentIv = convergentIv;
+Document.isConvergentKey = isConvergentKey;
+Document.wrapBlobKey = wrapBlobKey;
+Document.unwrapBlobKey = unwrapBlobKey;
+Document.BUYER_SEAL_SCHEME = BUYER_SEAL_SCHEME;
+Document.sealKeyForBuyer = sealKeyForBuyer;
+Document.openKeyForBuyer = openKeyForBuyer;
+Document.privateChunkPayment = privateChunkPayment;
+Document.sealDiscovery = sealDiscovery;
+Document.openDiscovery = openDiscovery;
+Document.createBlobQuote = createBlobQuote;
+Document.isWellFormedBlobQuote = isWellFormedBlobQuote;
+Document.checkBlobQuote = checkBlobQuote;
+Document.sealPlaintext = sealPlaintext;
+Document.openCiphertext = openCiphertext;
+Document.paymentHashHexFromKey = paymentHashHexFromKey;
+Document.isSealedDocument = isSealedDocument;
+Document.contentKeyStorePath = contentKeyStorePath;
+Document.readContentKey = readContentKey;
+Document.writeContentKey = writeContentKey;
+Document.prepareSealedSale = prepareSealedSale;
+Document.advertiseSealedDocument = advertiseSealedDocument;
+Document.buildKeyRevealMessage = buildKeyRevealMessage;
+Document.isWellFormedKeyReveal = isWellFormedKeyReveal;
+Document.openSealedDelivery = openSealedDelivery;
+Document.openWithClaimPreimage = openWithClaimPreimage;
+Document.requestMatchesPaymentHash = requestMatchesPaymentHash;
+Document.requestUnlocksContentKey = requestUnlocksContentKey;
