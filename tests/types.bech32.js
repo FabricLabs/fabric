@@ -29,4 +29,19 @@ describe('@fabric/core/types/bech32', function () {
     const b = new Bech32({ hrp: 'ab', content: hex });
     assert.deepStrictEqual(b.words, toWords(Buffer.from(hex, 'hex')));
   });
+
+  it('encodes a BOLT11 invoice with one payment secret and bounded fields', function () {
+    const Bech32 = require('../types/bech32');
+    const priv = Buffer.alloc(32, 7);
+    const base = { paymentHashHex: 'ab'.repeat(32), amountMsat: 1000, timestamp: 1700000000 };
+    const secret = 'cd'.repeat(32);
+    const decoded = Bech32.Invoice.decode(Bech32.Invoice.encode(Object.assign({ paymentSecretHex: secret }, base), priv));
+    assert.strictEqual(decoded.paymentSecretHex, secret);
+    assert.strictEqual(decoded.paymentHashHex, base.paymentHashHex);
+    assert.match(Bech32.Invoice.decode(Bech32.Invoice.encode(base, priv)).paymentSecretHex, /^[0-9a-f]{64}$/);
+    assert.throws(() => Bech32.Invoice.encode(Object.assign({}, base, { timestamp: Infinity }), priv), /timestamp/);
+    assert.throws(() => Bech32.Invoice.encode(Object.assign({}, base, { expiry: '1e999' }), priv), /expiry/);
+    assert.throws(() => Bech32.Invoice.encode(Object.assign({}, base, { description: 'x'.repeat(640) }), priv), /too long/);
+    assert.ok(Bech32.Invoice.encode(Object.assign({}, base, { description: 'x'.repeat(639) }), priv));
+  });
 });

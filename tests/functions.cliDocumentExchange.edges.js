@@ -375,3 +375,118 @@ describe('functions/cliDocumentExchange path & publish edges', function () {
     assert.strictEqual(session.status, 'delivery_pending');
   });
 });
+
+describe('functions/cliDocumentExchange retired claimwatch', function () {
+  it('names a legacy session still awaiting delivery, with its way out', async function () {
+    const purchaseSessions = new Map();
+    purchaseSessions.set('legacy-1', { settlementId: 'legacy-1', documentId: 'doc', status: 'delivery_pending' });
+    purchaseSessions.set('done-1', { settlementId: 'done-1', documentId: 'other', status: 'complete' });
+    const exchange = new CliDocumentExchange({ purchaseSessions });
+    const plain = await exchange.claimWatch();
+    assert.strictEqual(plain.ok, false);
+    assert.match(plain.error, /retired/);
+    assert.strictEqual(plain.session, undefined);
+    const legacy = await exchange.claimWatch('legacy-1');
+    assert.strictEqual(legacy.ok, false);
+    assert.strictEqual(legacy.session.settlementId, 'legacy-1');
+    assert.match(legacy.error, /\/refund legacy-1/);
+    const done = await exchange.claimWatch('done-1');
+    assert.strictEqual(done.session, undefined);
+  });
+});
+
+describe('functions/cliDocumentExchange exchange seller selection', function () {
+  const Market = require('../services/market');
+  const pub = '02' + 'ab'.repeat(32);
+  function book () {
+    const offerBook = new DocumentBook();
+    offerBook.listOffers = () => [
+      { documentId: 'doc', exchange: true, sellerId: '10.0.0.1:7777', sellerAddress: '10.0.0.1:7777', sellerPubkey: pub },
+      { documentId: 'doc', exchange: true, sellerId: '10.0.0.2:7777', sellerAddress: '10.0.0.2:7777', sellerPubkey: '03' + 'cd'.repeat(32) },
+      { documentId: 'doc', exchange: false, sellerId: '10.0.0.3:7777', sellerAddress: '10.0.0.3:7777' }
+    ];
+    return offerBook;
+  }
+
+  it('matches a seller by address, public key, or connected Fabric id', function () {
+    const peer = { _resolveToAddress: (ref) => (ref === 'fabric-id-alpha' ? '10.0.0.1:7777' : null) };
+    const exchange = new CliDocumentExchange({ offerBook: book(), getPeer: () => peer });
+    assert.strictEqual(exchange.exchangeListings('doc', 'auto').length, 2, 'exchange listings only');
+    assert.strictEqual(exchange.exchangeListings('doc').length, 2);
+    assert.deepStrictEqual(exchange.exchangeListings('doc', '10.0.0.2:7777').map((o) => o.sellerId), ['10.0.0.2:7777']);
+    assert.deepStrictEqual(exchange.exchangeListings('doc', pub).map((o) => o.sellerId), ['10.0.0.1:7777']);
+    assert.deepStrictEqual(exchange.exchangeListings('doc', 'ab'.repeat(32)).map((o) => o.sellerId), ['10.0.0.1:7777']);
+    assert.deepStrictEqual(exchange.exchangeListings('doc', 'fabric-id-alpha').map((o) => o.sellerId), ['10.0.0.1:7777']);
+    assert.deepStrictEqual(exchange.exchangeListings('doc', 'nobody'), []);
+    assert.ok(Market.sellerMatches({ sellerId: 'x' }, ''));
+  });
+
+  it('gives the market agent the chain tip from bitcoind, and nothing without one', async function () {
+    const onBlock = [];
+    const market = { onBlock: (o) => onBlock.push(o) };
+    let height = 812345;
+    const bitcoin = { _makeRPCRequest: async (method) => { assert.strictEqual(method, 'getblockcount'); if (height instanceof Error) throw height; return height; } };
+    const exchange = new CliDocumentExchange({ offerBook: book(), getBitcoin: () => bitcoin });
+    assert.strictEqual(await exchange.refreshMarketTip(), null, 'no market yet');
+    exchange._market = market;
+    assert.strictEqual(await exchange.refreshMarketTip(), 812345);
+    assert.deepStrictEqual(onBlock, [{ height: 812345 }]);
+    height = 0;
+    assert.strictEqual(await exchange.refreshMarketTip(), null);
+    height = new Error('rpc down');
+    assert.strictEqual(await exchange.refreshMarketTip(), null);
+    assert.strictEqual(onBlock.length, 1);
+    const bare = new CliDocumentExchange({ offerBook: book() });
+    bare._market = market;
+    assert.strictEqual(await bare.refreshMarketTip(), null, 'no bitcoind');
+  });
+});
+
+describe('functions/cliDocumentExchange exchange refund and confirm', function () {
+  function withMarket (opts = {}) {
+    const sessions = { 'ex-1': { settlementId: 'ex-1', documentId: 'doc', status: 'refund_pending' } };
+    const market = {
+      settings: {},
+      _state: { content: { sessions } },
+      buildRefund: async (id) => (opts.refused ? { ok: false, error: 'not mature' } : { ok: true, txid: 'aa'.repeat(32), txHex: '0200' }),
+      confirm: (id, txid) => ({ settlementId: id, txid })
+    };
+    const exchange = new CliDocumentExchange({ getBitcoin: () => opts.bitcoin || null });
+    exchange._market = market;
+    return { exchange, market };
+  }
+
+  it('refunds an exchange through the market agent and broadcasts it when it can', async function () {
+    const usage = withMarket();
+    assert.match((await usage.exchange.refund('ex-1')).error, /Usage: \/refund ex-1/);
+
+    const refused = withMarket({ refused: true });
+    assert.strictEqual((await refused.exchange.refund('ex-1', 'bcrt1qdest')).error, 'not mature');
+
+    const offline = withMarket();
+    const signed = await offline.exchange.refund('ex-1', 'bcrt1qdest', '250');
+    assert.ok(signed.ok);
+    assert.match(signed.message, /broadcast it yourself/);
+    assert.strictEqual(offline.market.settings.refundAddress, 'bcrt1qdest');
+    assert.strictEqual(offline.market.settings.refundFeeSats, 250);
+
+    const sent = [];
+    const online = withMarket({ bitcoin: { _makeRPCRequest: async (m, p) => { sent.push([m, p]); return 'bb'.repeat(32); } } });
+    const broadcast = await online.exchange.refund('ex-1', 'bcrt1qdest');
+    assert.match(broadcast.message, /Refund broadcast for ex-1/);
+    assert.deepStrictEqual(sent, [['sendrawtransaction', ['0200']]]);
+
+    const failing = withMarket({ bitcoin: { _makeRPCRequest: async () => { throw new Error('rejected'); } } });
+    assert.match((await failing.exchange.refund('ex-1', 'bcrt1qdest')).error, /refund broadcast failed: rejected/);
+  });
+
+  it('confirms an exchange funding only once the txid pays its HTLC', async function () {
+    const { exchange } = withMarket();
+    exchange.verifyL1PaymentForSession = async () => ({ ok: false, error: 'does not pay the HTLC' });
+    assert.strictEqual((await exchange.confirm('ex-1', 'cc'.repeat(32))).error, 'does not pay the HTLC');
+    exchange.verifyL1PaymentForSession = async () => ({ ok: true });
+    const ok = await exchange.confirm('ex-1', 'cc'.repeat(32));
+    assert.ok(ok.ok);
+    assert.match(ok.message, /recorded for exchange ex-1/);
+  });
+});

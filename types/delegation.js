@@ -2229,9 +2229,11 @@ class Delegation extends EventEmitter {
     const now = this._now();
     for (const [hash, item] of Object.entries(state.inbox)) {
       if (!item) continue;
+      // A row stored without `until`: a request may be issued up to one skew
+      // ahead of receipt and is accepted up to one skew past its expiry.
       const until = Number.isFinite(item.until)
         ? item.until
-        : (Number(item.at) || 0) + DELEGATION_REQUEST_MAX_TTL_MS + DELEGATION_CLOCK_SKEW_MS;
+        : (Number(item.at) || 0) + DELEGATION_REQUEST_MAX_TTL_MS + 2 * DELEGATION_CLOCK_SKEW_MS;
       if (item.status === 'pending') {
         if (until > now) continue;
         item.status = 'expired';

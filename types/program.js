@@ -2521,9 +2521,15 @@ function verifyContractBlockRun (artifacts, fail) {
   if (own && own.producer != null && String(own.producer).toLowerCase() !== worker) {
     return fail('block names another producer');
   }
-  if (!verdict.replay || claimed === verdict.replay.runCommitmentHex) {
-    return fail('claimed run matches the rerun');
+  if (!verdict.replay) return fail('block did not replay');
+  // The signed programHash must name the program the replay ran (the parent's
+  // script), as the FabricProgramRun path binds it.
+  const ran = verdict.replay.run || {};
+  if (!ran.programHash || String(ran.programHash).toLowerCase() !== programHash) {
+    return fail('programHash is not the replayed program');
   }
+  // A signed block that does not replay is a wrong run, whether or not its
+  // claimed commitment equals the replay's (a false stack can keep it).
   return {
     ok: true,
     offender: worker,

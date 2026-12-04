@@ -399,6 +399,55 @@ describe('services/market (negotiated exchanges)', function () {
     assert.strictEqual(new Market({ network: 'mainnet' }).settings.network, 'mainnet');
     assert.throws(() => new Market({ network: 'dogecoin' }), /refused/);
   });
+
+  it('skips a top-ranked offer over the want cap for a cheaper seller that fits', function () {
+    const m = exchangeMarket({ sellers: ['alpha', 'beta'], terms: { alpha: { rateSats: 2 * P }, beta: { rateSats: P } }, market: { budgetSats: 20 * P } });
+    m.market.want('doc', { maxSats: 3 * P });
+    const want = m.market.listWants()[0];
+    // Rank alpha first whatever the weights say.
+    const rank = m.book.rankOffers.bind(m.book);
+    m.book.rankOffers = (offers, w) => rank(offers, w).sort((a, b) => (a.sellerId === 'alpha' ? -1 : 0) - (b.sellerId === 'alpha' ? -1 : 0));
+    const plan = m.market.planFor(want);
+    assert.ok(plan.ok, plan.error);
+    assert.strictEqual(plan.offer.sellerId, 'beta');
+    assert.strictEqual(plan.costSats, 3 * P);
+    m.market.want('doc', { maxSats: 2 * P });
+    const tight = m.market.planFor(m.market.listWants().find((w) => w.maxSats === 2 * P) || m.market.listWants()[0]);
+    assert.strictEqual(tight.ok, false);
+    assert.match(tight.error, /cap/);
+  });
+
+  it('deducts what a want already holds or spent from its cap', function () {
+    const m = exchangeMarket({ market: { budgetSats: 20 * P } });
+    m.market.want('doc', { maxSats: 3 * P });
+    const want = m.market.listWants()[0];
+    const before = m.market.planCap(want);
+    m.market._state.content.sessions.spent = { settlementId: 'spent', documentId: 'doc', status: 'complete', amountSats: 2 * P };
+    m.market._state.content.sessions.other = { settlementId: 'other', documentId: 'elsewhere', status: 'complete', amountSats: 5 * P };
+    const bucket = m.market._bucketOf.bind(m.market);
+    m.market._bucketOf = (s) => (s.settlementId === 'spent' || s.settlementId === 'other') ? 'spent' : bucket(s);
+    assert.strictEqual(m.market._wantCommittedSats(want), 2 * P);
+    assert.strictEqual(m.market.planCap(want), Math.max(0, Math.min(before, P)));
+  });
+
+  it('pays once when a second delivery races the first funding lookup', async function () {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const m = exchangeMarket({ reveal: false });
+    const fundingState = m.market._fundingState.bind(m.market);
+    m.market._fundingState = async (session) => { await gate; return fundingState(session); };
+    m.market.want('doc');
+    await m.market.tick();
+    await flush();
+    const [session] = m.market.listSessions();
+    // A second handler for the same session, as a repeated blob frame would start.
+    const first = m.market._fund(session);
+    const second = m.market._fund(session);
+    release();
+    await Promise.all([first, second]);
+    await flush();
+    assert.strictEqual(m.paid.filter((id) => id === session.settlementId).length, 1);
+  });
 });
 
 describe('services/market (channel and credit rails)', function () {
@@ -942,3 +991,114 @@ describe('Market fraud proofs — adversarial regressions', function () {
     });
   });
 });
+
+describe('services/market (delivered-terms and funding refusals)', function () {
+  const SELLER = '02' + '11'.repeat(32);
+  function unit (opts = {}) {
+    const market = new Market(Object.assign({ budgetSats: 20 * P, tickMs: 0, tipHeight: () => TIP }, opts.settings || {}));
+    const aborted = [];
+    const exchanges = new Map();
+    market.peer = Object.assign({
+      key: { pubkey: '03' + '22'.repeat(32) },
+      settings: { inventoryHtlcLocktimeHeight: LOCK },
+      _documentExchanges: exchanges,
+      listDocumentExchanges: () => [],
+      canFundDocumentExchange: () => ({ ok: true }),
+      beginDocumentExchangeFunding: () => ({ ok: true })
+    }, opts.peer || {});
+    const session = Object.assign({
+      settlementId: 's1',
+      exchangeId: 'ee'.repeat(32),
+      documentId: 'doc',
+      sellerId: 'alpha',
+      status: 'quote_pending',
+      rail: 'htlc',
+      amountSats: 3 * P,
+      dedupeKey: 'k1'
+    }, opts.session || {});
+    exchanges.set(session.exchangeId, { exchange: { abort: (r) => aborted.push(r), cancelFunding: () => ({ ok: true }), fundingStarted: false } });
+    market._state.content.sessions[session.settlementId] = session;
+    return { market, session, aborted };
+  }
+  const delivered = (over = {}) => Object.assign({ exchangeId: 'ee'.repeat(32), priceSats: 3 * P, paymentHashHex: 'ab'.repeat(32), sellerPubkey: SELLER, refundLocktime: LOCK }, over);
+
+  it('fails terms that ask more than was reserved', async function () {
+    const { market, session, aborted } = unit();
+    await market._onExchangeDelivered(delivered({ priceSats: 4 * P }));
+    assert.strictEqual(session.status, 'failed');
+    assert.match(session.error, /above the/);
+    assert.deepStrictEqual(aborted, ['price above the offer']);
+  });
+
+  it('fails terms signed by another key than the listing', async function () {
+    const { market, session, aborted } = unit({ session: { channelSignerHex: '33'.repeat(32) } });
+    await market._onExchangeDelivered(delivered());
+    assert.match(session.error, /another key/);
+    assert.deepStrictEqual(aborted, ['terms from another key']);
+  });
+
+  it('cannot build an HTLC without a buyer key or a locktime', async function () {
+    const { market, session, aborted } = unit({ peer: { key: null, settings: {} } });
+    await market._onExchangeDelivered(delivered({ refundLocktime: null }));
+    assert.match(session.error, /buyer refund key/);
+    assert.deepStrictEqual(aborted, ['cannot build the HTLC']);
+  });
+
+  it('refuses a refund locktime too close to the tip', async function () {
+    const { market, session, aborted } = unit();
+    await market._onExchangeDelivered(delivered({ refundLocktime: TIP + 1 }));
+    assert.match(session.error, /too close/);
+    assert.deepStrictEqual(aborted, ['refund locktime refused']);
+  });
+
+  it('refuses an HTLC the builder rejects', async function () {
+    const { market, session, aborted } = unit();
+    market._htlcFor = () => ({ error: 'bad htlc' });
+    await market._onExchangeDelivered(delivered());
+    assert.strictEqual(session.error, 'bad htlc');
+    assert.deepStrictEqual(aborted, ['HTLC refused']);
+  });
+
+  it('a cheaper ask returns the difference to the budget; credit waits for the reveal', async function () {
+    const { market, session } = unit({ session: { rail: 'credit' } });
+    market._state.content.reservedSats = 3 * P;
+    await market._onExchangeDelivered(delivered({ priceSats: 2 * P }));
+    assert.strictEqual(session.amountSats, 2 * P);
+    assert.strictEqual(market._state.content.reservedSats, 2 * P);
+    assert.strictEqual(session.status, 'quote_pending', 'nothing to fund on credit');
+    // Ignored once the session moved on, and for an unknown exchange.
+    await market._onExchangeDelivered(delivered({ exchangeId: 'ff'.repeat(32) }));
+    await market._onExchangeDelivered(null);
+  });
+
+  it('refuses to fund expired terms or a refused funding start', async function () {
+    const expired = unit({ peer: { canFundDocumentExchange: () => ({ ok: false, error: 'expired' }) } });
+    await expired.market._fund(expired.session);
+    assert.match(expired.session.error, /cannot fund: expired/);
+
+    const channel = unit({ session: { rail: 'channel' }, peer: { beginDocumentExchangeFunding: () => ({ ok: false, error: 'gone' }) } });
+    await channel.market._fund(channel.session);
+    assert.match(channel.session.error, /cannot fund: gone/);
+
+    const host = unit({ session: { paymentAddress: 'bcrt1qexample', status: 'quote_pending' }, peer: { beginDocumentExchangeFunding: () => ({ ok: false, error: 'late' }) } });
+    await host.market._fund(host.session);
+    assert.match(host.session.error, /cannot fund: late/);
+    assert.strictEqual(host.market._dedupeOwner('k1'), null, 'dedupe released');
+
+    const paying = unit({ session: { paymentAddress: 'bcrt1qexample' }, peer: { beginDocumentExchangeFunding: () => ({ ok: false, error: 'late' }) } });
+    paying.market._pay = async () => { throw new Error('must not pay'); };
+    paying.market._fundingState = async () => ({ state: 'unfunded' });
+    paying.market._bucketOf = () => 'reserved';
+    await paying.market._fund(paying.session);
+    assert.match(paying.session.error, /cannot fund: late/);
+  });
+
+  it('skips a seller that lists another blob count than the want', function () {
+    const m = exchangeMarket();
+    m.market.want('doc', { blobTotal: 7 });
+    const plan = m.market.planFor(m.market.listWants()[0]);
+    assert.strictEqual(plan.ok, false);
+    assert.match(plan.error, /another blob count/);
+  });
+});
+

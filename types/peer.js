@@ -1139,6 +1139,9 @@ class Peer extends Service {
     // Overdue, unsettled credit exchanges (sellers): out of the admission
     // count, still confirmable when a late transfer arrives.
     this._creditReceivables = new Map();
+    // Receivables evicted past the bound, kept as compact records so a late
+    // transfer can still be reconciled (`documentExchangeCreditEvicted`).
+    this._creditEvicted = new Map();
     this._pendingDocumentRequestSeq = 0;
     /** Private reverse routes for rewritten DocumentRequests (never gossiped). */
     this._documentRelayRoutes = Object.create(null);
@@ -5802,9 +5805,24 @@ class Peer extends Service {
       }
     }
     const maxReceivables = this._exchangeLimits().maxOpen * 4;
-    for (const id of this._creditReceivables.keys()) {
+    for (const [id, row] of this._creditReceivables) {
       if (this._creditReceivables.size <= maxReceivables) break;
       this._creditReceivables.delete(id);
+      // Drop the live row, not the debt: the host gets a compact receivable
+      // to persist, and a late confirm still names what was owed.
+      const receivable = {
+        exchangeId: id,
+        priceSats: row.exchange.priceSats,
+        origin: row.peer,
+        expiresAt: row.exchange.terms ? row.exchange.terms.expiresAt : null,
+        evictedAt: Date.now()
+      };
+      this._creditEvicted.set(id, receivable);
+      this.emit('documentExchangeCreditEvicted', receivable);
+    }
+    for (const id of this._creditEvicted.keys()) {
+      if (this._creditEvicted.size <= maxReceivables * 16) break;
+      this._creditEvicted.delete(id);
     }
     const { maxOpen, maxPerPeer } = this._exchangeLimits();
     if (this._documentExchanges.size >= maxOpen) return false;
@@ -5844,11 +5862,16 @@ class Peer extends Service {
       if (row) row.lastSendOk = sent !== false;
       return sent;
     });
-    exchange.on('deliver', (d) => this._writeExchangeFrame(target(), 'DOCUMENT_EXCHANGE_BLOB', {
-      exchangeId: d.exchangeId,
-      index: d.index,
-      ciphertext: Buffer.from(d.ciphertext).toString('base64')
-    }));
+    exchange.on('deliver', (d) => {
+      const sent = this._writeExchangeFrame(target(), 'DOCUMENT_EXCHANGE_BLOB', {
+        exchangeId: d.exchangeId,
+        index: d.index,
+        ciphertext: Buffer.from(d.ciphertext).toString('base64')
+      });
+      // Tell the exchange: a refused ciphertext stays pending, and a free
+      // exchange does not reveal (or complete) until it goes out.
+      if (sent === false) d.sent = false;
+    });
     exchange.on('state', (ev) => {
       const view = exchange.toJSON();
       this.emit('documentExchangeState', Object.assign({}, view, ev));
@@ -6084,6 +6107,9 @@ class Peer extends Service {
       }
       return abortRaw(out.error);
     }
+    if (out.undelivered && out.undelivered.length) {
+      this.emit('documentExchangeUndelivered', { exchangeId: open.exchangeId, blobs: out.undelivered.slice(), origin: row.peer });
+    }
     if (open.rail === 'credit') exchange.reveal();
     this.emit('documentExchangeQuoted', { exchangeId: open.exchangeId, documentId: open.documentId, blobs: open.blobs.slice(), rail: open.rail, priceSats, origin: row.peer });
   }
@@ -6219,7 +6245,10 @@ class Peer extends Service {
     const sellerKey = Key.pubkeyXOnly(row.exchange.counterparty || row.peerKey || '');
     if (sellerKey && (!this.connections[row.peer] || this._connectionPeerKey(row.peer) !== sellerKey)) {
       const live = Object.keys(this.connections || {}).find((addr) => this._connectionPeerKey(addr) === sellerKey);
-      if (live) row.peer = live;
+      // No connection authenticated as the seller: keep the notice pending
+      // rather than write it to whoever holds the old address now.
+      if (!live) return { ok: false, error: 'seller not connected' };
+      row.peer = live;
     }
     row.lastSendOk = undefined;
     if (!row.exchange.resendFunded()) return { ok: false, error: `no funded notice while ${row.exchange.status}` };
@@ -6281,6 +6310,10 @@ class Peer extends Service {
     const ex = row.exchange;
     if (!ex.terms || ex.terms.rail !== 'lightning') return { ok: false, error: 'not a lightning exchange' };
     if (typeof this.settings.lightningPay !== 'function') return { ok: false, error: 'no lightning on this peer' };
+    // Paid already: the blobs are open. Ended otherwise: a payment now could
+    // not be received, so the node is not asked to pay.
+    if (ex.status === 'complete') return { ok: true, complete: true };
+    if (!['delivered', 'funded'].includes(ex.status)) return { ok: false, error: `cannot pay while ${ex.status}` };
     if (!ex.fundingStarted) {
       const begun = ex.beginFunding();
       if (!begun.ok) return begun;
@@ -6310,13 +6343,19 @@ class Peer extends Service {
   settleDocumentExchangeLightning (exchangeId) {
     const row = this._exchangeRowById(exchangeId);
     if (!row || row.role !== 'seller') return { ok: false, error: 'unknown exchange' };
+    const settledBefore = row.exchange.status === 'complete';
+    row.lastSendOk = undefined;
     try {
       row.exchange.settleLightning();
     } catch (err) {
       return { ok: false, error: err.message };
     }
-    this.emit('documentExchangeLightningSettled', { exchangeId: row.exchange.exchangeId, priceSats: row.exchange.priceSats, origin: row.peer });
-    return { ok: true };
+    if (!settledBefore) this.emit('documentExchangeLightningSettled', { exchangeId: row.exchange.exchangeId, priceSats: row.exchange.priceSats, origin: row.peer });
+    // Settled either way; a refused write is reported, and the row (with its
+    // signed reveal) is kept so the host can call this again to resend it.
+    row.keep = row.lastSendOk === false;
+    if (row.lastSendOk === false) return { ok: true, settled: true, sent: false, error: 'reveal not sent (connection refused the frame)' };
+    return { ok: true, settled: true, sent: true };
   }
 
   /**
@@ -6327,13 +6366,28 @@ class Peer extends Service {
   _checkDocumentExchangeLightning (row) {
     if (typeof this.settings.lightningInvoiceStatus !== 'function') return;
     const ex = row.exchange;
+    if (ex._settling > 0) return;
+    ex.holdSettlement(true);
     Promise.resolve()
       .then(() => this.settings.lightningInvoiceStatus({ paymentHashHex: ex.paymentHashHex, label: `fabric-dx-${ex.exchangeId}`, amountMsat: ex.priceSats * 1000 }))
       .then((status) => {
         const paid = status === true || !!(status && status.paid === true);
         if (paid && ex.status === 'quoted') this.settleDocumentExchangeLightning(ex.exchangeId);
       })
-      .catch((err) => this.emit('warning', `[FABRIC:PEER] lightning invoice status failed: ${err && err.message ? err.message : err}`));
+      .catch((err) => this.emit('warning', `[FABRIC:PEER] lightning invoice status failed: ${err && err.message ? err.message : err}`))
+      .finally(() => ex.holdSettlement(false));
+  }
+
+  /**
+   * Seller: resend ciphertexts the buyer's connection refused (reported by
+   * `documentExchangeUndelivered`). A free exchange reveals once all went out.
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, undelivered: (number[]|undefined), error: (string|undefined) }}
+   */
+  redeliverDocumentExchange (exchangeId) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'seller') return { ok: false, error: 'unknown exchange' };
+    return row.exchange.redeliver();
   }
 
   /**
@@ -6344,6 +6398,16 @@ class Peer extends Service {
    */
   confirmDocumentExchangeCredit (exchangeId) {
     const row = this._exchangeRowById(exchangeId);
+    if (!row) {
+      // Evicted receivable: the live row is gone, so it cannot complete here,
+      // but the host learns what was owed and can reconcile it itself.
+      const evicted = this._creditEvicted && this._creditEvicted.get(String(exchangeId || '').toLowerCase());
+      if (evicted) {
+        this._creditEvicted.delete(evicted.exchangeId);
+        this.emit('documentExchangeCreditSettled', { exchangeId: evicted.exchangeId, origin: evicted.origin, evicted: true });
+        return { ok: true, evicted: true, receivable: evicted };
+      }
+    }
     if (!row || row.role !== 'seller') return { ok: false, error: 'unknown exchange' };
     const out = row.exchange.confirmCredit();
     if (out.ok && this._creditReceivables) this._creditReceivables.delete(row.exchange.exchangeId);

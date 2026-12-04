@@ -725,7 +725,10 @@ function readFile (filePath) {
 /**
  * CLI: collect | replay | verify. Reads files or stdin (`-`).
  * @param {string[]} argv
- * @param {{ stdin?: NodeJS.ReadableStream, stdout?: NodeJS.WritableStream, stderr?: NodeJS.WritableStream }} [io]
+ * @param {Object} [io]
+ * @param {stream.Readable} [io.stdin]
+ * @param {stream.Writable} [io.stdout]
+ * @param {stream.Writable} [io.stderr]
  * @returns {number} process exit code
  */
 function runCli (argv = [], io = {}) {

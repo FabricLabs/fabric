@@ -715,8 +715,41 @@ class DocumentExchange extends EventEmitter {
     // funded, and expiring here would leave the seller unable to reveal or
     // claim it.
     if (this.role === 'seller' && this._state.status === 'funded') return false;
+    // A seller on the lightning rail keeps a quote while its node is asked
+    // whether the invoice is paid, and while the invoice itself is payable
+    // (its expiry runs past the terms deadline by a margin).
+    if (this.role === 'seller' && this._state.status === 'quoted' && this._state.terms && this._state.terms.rail === 'lightning') {
+      if (this._settling > 0) return false;
+      const until = this._invoiceExpiresAtMs();
+      if (until != null && until > this._now()) return false;
+    }
     const t = this._state.terms || this._state.open;
     return !!(t && t.expiresAt <= this._now());
+  }
+
+  /**
+   * The lightning invoice's expiry, in milliseconds (null when it cannot be read).
+   * @returns {number|null}
+   * @private
+   */
+  _invoiceExpiresAtMs () {
+    if (this._invoiceExpiry === undefined) {
+      try {
+        this._invoiceExpiry = Bolt11.decode(this._state.terms.invoice).expiresAt * 1000;
+      } catch (_) {
+        this._invoiceExpiry = null;
+      }
+    }
+    return this._invoiceExpiry;
+  }
+
+  /**
+   * Seller on the lightning rail: the host is asking its node whether the
+   * invoice is paid; the quote does not expire until it answers.
+   * @param {boolean} on
+   */
+  holdSettlement (on) {
+    this._settling = Math.max(0, (this._settling || 0) + (on ? 1 : -1));
   }
 
   // ----- buyer -----
@@ -804,6 +837,20 @@ class DocumentExchange extends EventEmitter {
     const can = this.canFund();
     if (!can.ok) return can;
     this._state.fundingStarted = this._now();
+    return { ok: true };
+  }
+
+  /**
+   * Buyer: a payment marked with {@link beginFunding} will not happen (no
+   * HTLC was offered and none will be), so the exchange can be aborted and
+   * expire again. Refused once a payment is recorded.
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  cancelFunding () {
+    if (this.role !== 'buyer') return fail('only a buyer funds');
+    if (!this._fundingBegun()) return { ok: true };
+    if (!['terms', 'delivered'].includes(this._state.status)) return fail(`payment recorded while ${this._state.status}`);
+    this._state.fundingStarted = null;
     return { ok: true };
   }
 
@@ -948,10 +995,52 @@ class DocumentExchange extends EventEmitter {
     this._to('quoted');
     this._send(terms);
     const deliveries = sealed.blobs.map((b) => ({ exchangeId: open.exchangeId, index: b.index, ciphertext: b.ciphertext }));
-    for (const d of deliveries) this.emit('deliver', d);
-    // Free: the secret goes with the blobs.
-    if (open.rail === 'free') this.reveal();
-    return { ok: true, terms, deliveries };
+    const undelivered = this._deliver(deliveries);
+    // Free: the secret goes with the blobs, once they all went out.
+    if (open.rail === 'free' && !undelivered.length) this.reveal();
+    return { ok: true, terms, deliveries, undelivered: undelivered.map((d) => d.index) };
+  }
+
+  /**
+   * Emit `deliver` for each ciphertext. A listener that could not send one
+   * sets `sent = false` on it; those stay pending for {@link redeliver}.
+   * @private
+   * @param {Object[]} deliveries
+   * @returns {Object[]} the refused deliveries
+   */
+  _deliver (deliveries) {
+    const refused = [];
+    for (const d of deliveries) {
+      this.emit('deliver', d);
+      if (d.sent === false) refused.push({ exchangeId: d.exchangeId, index: d.index, ciphertext: d.ciphertext });
+    }
+    this._undelivered = refused;
+    return refused;
+  }
+
+  /**
+   * Seller: resend ciphertexts a connection refused. On the free rail the
+   * secret follows once every blob has gone out.
+   * @returns {{ ok: boolean, undelivered: (number[]|undefined), error: (string|undefined) }}
+   */
+  redeliver () {
+    if (this.role !== 'seller') return fail('only a seller delivers');
+    if (!['quoted', 'funded'].includes(this._state.status) && !(this._state.status === 'complete' && this._undelivered && this._undelivered.length)) {
+      return fail(`cannot deliver while ${this._state.status}`);
+    }
+    const pending = (this._undelivered || []).map((d) => ({ exchangeId: d.exchangeId, index: d.index, ciphertext: d.ciphertext }));
+    if (!pending.length) return { ok: true, undelivered: [] };
+    const left = this._deliver(pending);
+    if (!left.length && this._state.open && this._state.open.rail === 'free' && this._state.status === 'quoted') this.reveal();
+    return { ok: !left.length, undelivered: left.map((d) => d.index), error: left.length ? 'delivery refused' : undefined };
+  }
+
+  /**
+   * Indices of ciphertexts a connection refused and that await {@link redeliver}.
+   * @type {number[]}
+   */
+  get undelivered () {
+    return (this._undelivered || []).map((d) => d.index);
   }
 
   /**
@@ -985,6 +1074,9 @@ class DocumentExchange extends EventEmitter {
   settleLightning () {
     if (this.role !== 'seller' || !this._state.terms || this._state.terms.rail !== 'lightning') throw new Error('not a lightning exchange');
     if (this._state.status === 'quoted') this._to('funded', { rail: 'lightning' });
+    // Settled already: send the same reveal again (a buyer that lost its
+    // payment result, or a refused write), without settling twice.
+    if (this._state.status === 'complete' && this._lastReveal) return this._send(this._lastReveal);
     return this.reveal();
   }
 
@@ -1013,6 +1105,7 @@ class DocumentExchange extends EventEmitter {
     const early = status === 'quoted' && (rail === 'credit' || rail === 'free');
     if (status !== 'funded' && !early) throw new Error(`cannot reveal while ${status}`);
     const body = createReveal({ terms: this._state.terms, secretHex: this._state.secretHex }, this._priv);
+    this._lastReveal = body;
     this._to('revealed');
     if (rail === 'free' || (status === 'funded')) this._to('complete');
     return this._send(body);

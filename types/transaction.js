@@ -4,7 +4,6 @@ const crypto = require('crypto');
 const bitcoin = require('bitcoinjs-lib');
 
 const Actor = require('./actor');
-const { stableStringify, jsonSafe } = require('../functions/fabricCanonicalJson');
 
 /**
  * 32-byte id for a Fabric transaction, used as the Bitcoin encoding's commitment.
@@ -120,16 +119,18 @@ class Transaction extends Actor {
    */
   static fromRun (result, key) {
     const ran = result && typeof result === 'object' ? result : {};
+    // A Bitcoin Script VM's stack holds bytes (as hex).
+    const scriptBytes = typeof ran.scriptHex === 'string' && ran.scriptHex.length > 0;
     const tx = new Transaction({
       type: 'Run',
       programHash: ran.programHash ? String(ran.programHash) : null,
       vm: {
         ok: ran.ok === true,
         accepts: ran.accepts === true,
-        stack: stackHex(ran.stack),
-        altstack: stackHex(ran.altstack),
+        stack: stackHex(ran.stack, scriptBytes),
+        altstack: stackHex(ran.altstack, scriptBytes),
         error: ran.error ? String(ran.error) : null,
-        tip: plainTip(ran.tip)
+        tip: plainTip(ran.tip, scriptBytes)
       }
     });
     if (signingKey(key)) tx.sign(key);
@@ -138,44 +139,112 @@ class Transaction extends Actor {
 }
 
 /**
- * Encode a run stack for the run commitment. Bytes stay bare lowercase hex
- * (script stacks commit as before); every other item is `json:` plus its
- * canonical JSON, so objects, arrays, numbers and strings each commit to
- * their own value and never to the same text as bytes or one another.
+ * Encode a run stack for the run commitment. Every item is committed as
+ * bytes, in one typed binary layout (no JSON or text forms):
+ * - In a Bitcoin Script VM (`scriptHex` set) the stack already holds bytes as
+ *   hex, and each item (and the tip) commits exactly as the earlier encoder
+ *   committed it, so existing script blocks replay to the same digest.
+ * - Any other item is a tag byte plus its payload ({@link encodeStackValue}),
+ *   so values of different types or contents never commit alike.
  * @param {Array} stack
+ * @param {boolean} [scriptBytes] the stack belongs to a Bitcoin Script VM
  * @returns {Array<string>}
  */
-function stackHex (stack) {
+function stackHex (stack, scriptBytes) {
   if (!Array.isArray(stack)) return [];
-  return stack.map((item) => {
-    if (Buffer.isBuffer(item)) return item.toString('hex');
-    if (item instanceof Uint8Array) return Buffer.from(item).toString('hex');
-    if (item === undefined) return 'json:null';
-    return `json:${stableStringify(jsonSafe(item))}`;
-  });
+  return stack.map((item) => itemHex(item, scriptBytes));
 }
 
 /**
+ * @param {*} item
+ * @param {boolean} [scriptBytes]
+ * @returns {string}
+ */
+function itemHex (item, scriptBytes) {
+  if (scriptBytes) {
+    // Exactly the earlier encoder, so existing script blocks still replay.
+    if (Buffer.isBuffer(item) || item instanceof Uint8Array) return Buffer.from(item).toString('hex');
+    return String(item);
+  }
+  return encodeStackValue(item).toString('hex');
+}
+
+const STACK_TAG = { null: 0, false: 1, true: 2, number: 3, string: 4, bytes: 5, array: 6, object: 7 };
+const STACK_MAX_DEPTH = 64;
+
+/**
+ * Typed binary encoding of one stack value, big-endian like message body
+ * fields: `u8` tag, then for numbers a `f64`, for strings (UTF-8) and bytes a
+ * `u32` length and the payload, for arrays a `u32` count and each item, for
+ * objects a `u32` count and each key (as a string, in sorted order) and value.
+ * `undefined` and non-finite numbers encode as null.
+ * @param {*} value
+ * @param {number} [depth]
+ * @returns {Buffer}
+ */
+function encodeStackValue (value, depth = 0) {
+  if (depth > STACK_MAX_DEPTH) throw new Error('stack value nests too deeply');
+  const tag = (t) => Buffer.from([t]);
+  const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n >>> 0); return b; };
+  if (value == null) return tag(STACK_TAG.null);
+  if (value === false) return tag(STACK_TAG.false);
+  if (value === true) return tag(STACK_TAG.true);
+  if (typeof value === 'number' || typeof value === 'bigint') {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return tag(STACK_TAG.null);
+    const b = Buffer.alloc(8);
+    b.writeDoubleBE(Object.is(n, -0) ? 0 : n);
+    return Buffer.concat([tag(STACK_TAG.number), b]);
+  }
+  if (typeof value === 'string') {
+    const b = Buffer.from(value, 'utf8');
+    return Buffer.concat([tag(STACK_TAG.string), u32(b.length), b]);
+  }
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
+    const b = Buffer.from(value);
+    return Buffer.concat([tag(STACK_TAG.bytes), u32(b.length), b]);
+  }
+  if (Array.isArray(value)) {
+    return Buffer.concat([tag(STACK_TAG.array), u32(value.length)]
+      .concat(value.map((v) => encodeStackValue(v, depth + 1))));
+  }
+  if (typeof value === 'object') {
+    const keys = Object.keys(value).filter((k) => value[k] !== undefined && typeof value[k] !== 'function').sort();
+    const parts = [tag(STACK_TAG.object), u32(keys.length)];
+    for (const k of keys) {
+      parts.push(encodeStackValue(k, depth + 1), encodeStackValue(value[k], depth + 1));
+    }
+    return Buffer.concat(parts);
+  }
+  return tag(STACK_TAG.null);
+}
+
+/**
+ * The run's tip, committed like a stack item.
+ * @param {*} tip
+ * @param {boolean} [scriptBytes]
+ * @returns {string|null}
+ */
+function plainTip (tip, scriptBytes) {
+  if (tip == null) return null;
+  if (scriptBytes) return legacyTip(tip);
+  return itemHex(tip, scriptBytes);
+}
+
+/**
+ * A Bitcoin Script run's tip, as the earlier encoder committed it.
  * @param {*} tip
  * @returns {*}
+ * @private
  */
-function plainTip (tip) {
-  if (tip == null || typeof tip === 'string' || typeof tip === 'number' || typeof tip === 'boolean') return tip;
-  if (Buffer.isBuffer(tip)) return tip.toString('hex');
-  if (itemIsBytes(tip)) return Buffer.from(tip).toString('hex');
+function legacyTip (tip) {
+  if (typeof tip === 'string' || typeof tip === 'number' || typeof tip === 'boolean') return tip;
+  if (Buffer.isBuffer(tip) || tip instanceof Uint8Array) return Buffer.from(tip).toString('hex');
   try {
     return JSON.parse(JSON.stringify(tip));
   } catch (_) {
     return null;
   }
-}
-
-/**
- * @param {*} value
- * @returns {boolean}
- */
-function itemIsBytes (value) {
-  return value instanceof Uint8Array;
 }
 
 /**

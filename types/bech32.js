@@ -23,6 +23,7 @@ const sipa = require('../functions/sipa/bech32');
 const sipaSegwit = require('../functions/sipa/segwit_addr');
 const { sha256: nobleSha256 } = require('@noble/hashes/sha2.js');
 const { secp256k1 } = require('@noble/curves/secp256k1.js');
+const { randomBytes: nobleRandomBytes } = require('@noble/hashes/utils.js');
 
 const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
 
@@ -491,6 +492,7 @@ function decodeInvoice (invoice) {
     timestamp: invoiceWordsToInt(body.slice(0, 7)),
     expiry: INVOICE_DEFAULT_EXPIRY_SECONDS,
     paymentHashHex: null,
+    paymentSecretHex: null,
     descriptionHashHex: null,
     payee: null
   };
@@ -507,6 +509,7 @@ function decodeInvoice (invoice) {
     if (type === 1 && len === 52 && out.paymentHashHex == null) out.paymentHashHex = invoiceWordsToBytes(chunk, false).toString('hex');
     else if (type === 23 && len === 52) out.descriptionHashHex = invoiceWordsToBytes(chunk, false).toString('hex');
     else if (type === 6) out.expiry = invoiceWordsToInt(chunk);
+    else if (type === 16 && len === 52 && out.paymentSecretHex == null) out.paymentSecretHex = invoiceWordsToBytes(chunk, false).toString('hex');
     else if (type === 19 && len === 53) declaredPayee = invoiceWordsToBytes(chunk, false).toString('hex');
   }
   if (!out.paymentHashHex) throw new Error('invoice has no payment hash');
@@ -560,6 +563,8 @@ function invoiceIntToWords (n, minLength = 0) {
 
 /** @private */
 function invoiceField (type, words) {
+  // A field's length is two 5-bit words: at most 1023 data words.
+  if (words.length > 1023) throw new Error('invoice field too long');
   return [type, Math.floor(words.length / 32), words.length % 32].concat(words);
 }
 
@@ -572,7 +577,8 @@ function invoiceField (type, words) {
  * @param {string} [opts.network='regtest']
  * @param {number} [opts.timestamp] seconds, default now
  * @param {number} [opts.expiry=3600] seconds
- * @param {string} [opts.description='']
+ * @param {string} [opts.description=''] at most 639 bytes (UTF-8)
+ * @param {string} [opts.paymentSecretHex] 32-byte payment secret; random when omitted
  * @param {Buffer|string} privateKey payee key (32 bytes)
  * @returns {string} bolt11
  * @private
@@ -591,10 +597,22 @@ function encodeInvoice (opts = {}, privateKey) {
   const hash = Buffer.from(String(opts.paymentHashHex || ''), 'hex');
   if (hash.length !== 32) throw new Error('paymentHashHex must be 32 bytes');
   const timestamp = opts.timestamp != null ? Number(opts.timestamp) : Math.floor(Date.now() / 1000);
+  const expiry = opts.expiry != null ? Number(opts.expiry) : INVOICE_DEFAULT_EXPIRY_SECONDS;
+  // The timestamp is 35 bits; expiry is bounded so a field stays short.
+  if (!Number.isSafeInteger(timestamp) || timestamp < 0 || timestamp >= 2 ** 35) throw new Error('timestamp must be a 35-bit non-negative integer');
+  if (!Number.isSafeInteger(expiry) || expiry < 0 || expiry >= 2 ** 35) throw new Error('expiry must be a 35-bit non-negative integer');
+  // BOLT11 requires exactly one payment secret (`s`), and the features that
+  // say the payer must send it (var_onion_optin, payment_secret: bits 8, 14).
+  const secret = opts.paymentSecretHex != null
+    ? Buffer.from(String(opts.paymentSecretHex), 'hex')
+    : Buffer.from(nobleRandomBytes(32));
+  if (secret.length !== 32) throw new Error('paymentSecretHex must be 32 bytes');
   let words = invoiceIntToWords(timestamp, 7);
   words = words.concat(invoiceField(1, invoiceBytesToWords(hash)));
+  words = words.concat(invoiceField(16, invoiceBytesToWords(secret)));
   words = words.concat(invoiceField(13, invoiceBytesToWords(Buffer.from(String(opts.description || ''), 'utf8'))));
-  words = words.concat(invoiceField(6, invoiceIntToWords(opts.expiry != null ? opts.expiry : INVOICE_DEFAULT_EXPIRY_SECONDS, 1)));
+  words = words.concat(invoiceField(6, invoiceIntToWords(expiry, 1)));
+  words = words.concat(invoiceField(5, invoiceIntToWords((1 << 14) | (1 << 8))));
   const digest = Buffer.from(nobleSha256(Buffer.concat([Buffer.from(hrp, 'utf8'), invoiceWordsToBytes(words, true)])));
   const priv = Buffer.isBuffer(privateKey) ? privateKey : Buffer.from(String(privateKey), 'hex');
   const rec = Buffer.from(secp256k1.sign(digest, priv, { prehash: false, format: 'recovered' }));
@@ -622,7 +640,7 @@ Bech32.Payment = {
  * BOLT11 invoices: {@link decodeInvoice} reads network, amount, timestamp,
  * expiry, payment hash and the payee (recovered from the signature);
  * {@link encodeInvoice} signs one (tests, node-less hosts). Pure: no RPC.
- * Route hints, features and payment secrets are left to the paying node.
+ * Route hints and features are left to the paying node.
  */
 Bech32.Invoice = {
   NETWORKS: INVOICE_NETWORKS,

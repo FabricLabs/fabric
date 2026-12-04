@@ -297,6 +297,27 @@ describe('@fabric/core/types/delegation', function () {
     assert.ok((await ask('b')).ok, 'the legacy entry no longer holds the cap');
   });
 
+  it('keeps a decided legacy row (no `until`) as long as intake would accept a replay', function () {
+    const ttl = require('../constants').DELEGATION_REQUEST_MAX_TTL_MS;
+    const skew = Delegation.DELEGATION_CLOCK_SKEW_MS;
+    const now = 10 * ttl;
+    const hub = new Delegation({ key: HUB.identity.key, now: () => now });
+    // Received `at`; issued one skew ahead, with the longest lifetime, it is
+    // accepted until at + ttl + 2 * skew.
+    const state = { inbox: {
+      inside: { status: 'signed', at: now - ttl - 2 * skew + 1 },
+      outside: { status: 'signed', at: now - ttl - 2 * skew },
+      pending: { status: 'pending', at: now - ttl - 2 * skew }
+    } };
+    const expired = [];
+    hub.on('requestExpired', (ev) => expired.push(ev.hash));
+    hub._pruneInbox(state);
+    assert.ok(state.inbox.inside, 'still inside the replay window');
+    assert.strictEqual(state.inbox.outside, undefined);
+    assert.strictEqual(state.inbox.pending, undefined);
+    assert.deepStrictEqual(expired, ['pending']);
+  });
+
   it('keeps a request actionable for as long as intake would accept it', async function () {
     let now = Date.now();
     const clock = () => now;

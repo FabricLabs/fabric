@@ -1682,7 +1682,10 @@ class FabricShell extends Service {
       ? !!given.private
       : (typeof given === 'string' ? given.trim() !== '' : Codec.hasKeyMaterial(given));
     if (configured && node && node.key && node.key.private) {
-      return Store.openEncrypted(Object.assign({}, settings, { key: node.key }));
+      // Earlier releases encrypted with `settings.key` itself (the master
+      // key); the store now uses the Peer's Fabric key. Keep old values
+      // readable, re-encrypting each under the new key as it is read.
+      return Store.openEncrypted(Object.assign({}, settings, { key: node.key, legacyKey: given }));
     }
     if (typeof warn === 'function' && settings.persistent !== false && settings.ephemeral !== true) {
       warn('[FABRIC:APP] No seed or key configured: the encrypted store is in memory only.');

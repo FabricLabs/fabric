@@ -1653,9 +1653,8 @@ class CLI extends FabricShell {
     }
     // A document some peer lists for exchange (free or priced) is fetched the
     // way /buy fetches it: one protocol, each chunk checked as it arrives.
-    const listed = this.offerBook && typeof this.offerBook.listOffers === 'function'
-      ? this.offerBook.listOffers({ documentId }).filter((o) => o.exchange === true &&
-        (!directedPeer || o.sellerAddress === directedPeer || o.sellerId === directedPeer))
+    const listed = this.documentExchange && typeof this.documentExchange.exchangeListings === 'function'
+      ? this.documentExchange.exchangeListings(documentId, directedPeer || 'auto')
       : [];
     if (listed.length) {
       return this._applyExchangeResult(this.documentExchange.buy(documentId, directedPeer || 'auto', opts.maxSats != null ? opts.maxSats : null));

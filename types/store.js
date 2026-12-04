@@ -224,7 +224,7 @@ class Store extends Actor {
     const Key = require('./key');
     const envSeed = (typeof process !== 'undefined' && process.env && process.env.FABRIC_SEED) || null;
     // Keep Key / Codec instances out of lodash.merge (it would deep-copy them).
-    const { key, codec: givenCodec, ...rest } = settings || {};
+    const { key, codec: givenCodec, legacyKey, ...rest } = settings || {};
     const merged = merge({
       name: 'Keystore',
       path: './stores/keystore',
@@ -256,6 +256,15 @@ class Store extends Actor {
     const out = merge(merged, {});
     out.codec = codec;
     if (key) out.key = key;
+    // Values written under an earlier key stay readable: decoded with
+    // `legacyCodec` when the current codec cannot open them, then rewritten.
+    if (legacyKey && !givenCodec) {
+      out.legacyCodec = new Codec({
+        key: legacyKey,
+        ephemeral: merged.ephemeral === true,
+        version: merged.version
+      });
+    }
     return out;
   }
 
@@ -313,6 +322,24 @@ class Store extends Actor {
         payload = Buffer.from(serialized, isHex ? 'hex' : 'utf8');
       }
       decrypted = this.codec.decode(payload);
+      const legacy = this.settings && this.settings.legacyCodec;
+      if (decrypted == null && legacy && typeof legacy.decode === 'function') {
+        let opened = null;
+        try {
+          opened = legacy.decode(payload);
+        } catch (_) {
+          opened = null;
+        }
+        if (opened != null) {
+          decrypted = opened;
+          try {
+            await this._setEncrypted(path, Buffer.isBuffer(opened) ? opened.toString('utf8') : opened);
+            this.emit('debug', `[FABRIC:STORE] Re-encrypted ${name} under the current key.`);
+          } catch (err) {
+            this.emit('warning', `[FABRIC:STORE] Could not re-encrypt ${name}: ${err && err.message}`);
+          }
+        }
+      }
     }
 
     return decrypted;
@@ -930,6 +957,7 @@ class Store extends Actor {
       const levelOpts = {};
       if (this.codec && typeof this.codec.encode === 'function' && typeof this.codec.decode === 'function') {
         const codec = this.codec;
+        const legacy = (this.settings.legacyCodec && typeof this.settings.legacyCodec.decode === 'function') ? this.settings.legacyCodec : null;
         levelOpts.valueEncoding = {
           name: 'fabric-codec',
           format: 'buffer',
@@ -939,7 +967,14 @@ class Store extends Actor {
             return Buffer.isBuffer(out) ? out : Buffer.from(typeof out === 'string' ? out : JSON.stringify(out), 'utf8');
           },
           decode: function decodeFabricValue (buffer) {
-            return codec.decode(buffer);
+            const out = codec.decode(buffer);
+            if (out != null || !legacy) return out;
+            // Written under the key an earlier release used.
+            try {
+              return legacy.decode(buffer);
+            } catch (_) {
+              return null;
+            }
           }
         };
       }

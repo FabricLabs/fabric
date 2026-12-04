@@ -610,6 +610,17 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
     assert.match(B.book.extendCredit({ counterparty: 'peer-0', ref: 'blob-1', amountSats: 1 }).error, /already used/);
     assert.match(B.book.extendCredit({ counterparty: 'peer-0', ref: 'blob-2', amountSats: 701 }).error, /credit limit 1000/);
 
+    // A credit extended for an exchange that failed before delivery is released.
+    const released = [];
+    B.book.on('creditReleased', (e) => released.push(e.ref));
+    assert.ok(B.book.extendCredit({ counterparty: 'peer-0', ref: 'unserved', amountSats: 100 }).ok);
+    assert.match(B.book.releaseCredit({ counterparty: 'nobody', ref: 'unserved' }).error, /no channel/);
+    assert.match(B.book.releaseCredit({ counterparty: 'peer-0' }).error, /ref required/);
+    assert.match(B.book.releaseCredit({ counterparty: 'peer-0', ref: 'never' }).error, /no such credit/);
+    assert.ok(B.book.releaseCredit({ buyer: 'peer-0', ref: 'unserved' }).ok);
+    assert.deepStrictEqual(released, ['unserved']);
+    assert.strictEqual(B.book.outstanding('peer-0'), 300);
+
     // Below the HTLC minimum: a balance transfer has no on-chain claim to fund.
     const body = A.book.transfer('x', 300, 'blob-1', B.p.pub);
     assert.deepStrictEqual(body.transfer, { amountSats: 300, ref: 'blob-1' });
@@ -621,6 +632,7 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
     assert.strictEqual(B.book.outstanding('peer-0'), 0);
     assert.strictEqual(B.book.get(session.channelId).balances.localSats, 300);
     assert.throws(() => A.book.transfer('x', 300, 'blob-1', B.p.pub), /already paid/);
+    assert.match(B.book.releaseCredit({ counterparty: 'peer-0', ref: 'blob-1' }).error, /already paid on/);
 
     // Credits survive a restart; a transfer is never announced twice.
     B.book.extendCredit({ counterparty: 'peer-0', ref: 'blob-3', amountSats: 200 });

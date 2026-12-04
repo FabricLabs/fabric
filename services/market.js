@@ -961,8 +961,26 @@ class Market extends Service {
     if (perPlan > 0) caps.push(perPlan);
     // A cap of 0 means free only (S1): it never draws on the remaining budget.
     if (want && want.maxSats === 0) return 0;
-    if (want && want.maxSats != null && want.maxSats > 0) caps.push(want.maxSats);
+    // A want's cap covers the whole document: deduct what its earlier
+    // batches and plans hold or spent, until a reservation is released.
+    if (want && want.maxSats != null && want.maxSats > 0) caps.push(want.maxSats - this._wantCommittedSats(want));
     return Math.max(0, Math.min(...caps));
+  }
+
+  /**
+   * Sats this want's sessions hold (reserved, locked) or spent.
+   * @private
+   * @param {Object} want
+   * @returns {number}
+   */
+  _wantCommittedSats (want) {
+    let sum = 0;
+    for (const s of Object.values(this._state.content.sessions)) {
+      if (s.documentId !== want.documentId) continue;
+      if (!['reserved', 'locked', 'spent'].includes(this._bucketOf(s))) continue;
+      sum += Math.max(0, Math.floor(Number(s.amountSats) || 0));
+    }
+    return sum;
   }
 
   /**
@@ -988,6 +1006,7 @@ class Market extends Service {
     // Take the best-ranked offer that prices: one whose rail is unusable here
     // (say, credit-only with no credit channel) must not hide the rest.
     let error = 'no offers';
+    const cap = this.planCap(want);
     for (const offer of ranked) {
       const blobTotal = want.blobTotal || Number(offer.blobTotal) || 1;
       if (!Number.isSafeInteger(blobTotal) || blobTotal < 1 || blobTotal > MAX_DOCUMENT_BLOBS) {
@@ -1003,6 +1022,11 @@ class Market extends Service {
       const priced = this._planGroups(want, offer, indexes);
       if (priced.error) {
         error = priced.error;
+        continue;
+      }
+      // Over the cap: a lower-ranked seller may still fit.
+      if (priced.costSats > cap) {
+        error = `plan costs ${priced.costSats} sats > cap ${cap}`;
         continue;
       }
       return { ok: true, offer, indexes, costSats: priced.costSats, groups: priced.groups, blobTotal };
@@ -1268,14 +1292,20 @@ class Market extends Service {
     return session;
   }
 
-  /** @private sats still owed on credit sessions over this channel */
+  /**
+   * Sats still owed on credit sessions over this channel.
+   * @private
+   */
   _creditOwed (channel) {
     return Object.values(this._state.content.sessions)
       .filter((s) => s.rail === 'credit' && !s.creditPaid && String(s.channelId) === String(channel.channelId) && (BLOCKING_STATUSES.includes(s.status) || s.status === 'settling'))
       .reduce((n, s) => n + s.amountSats, 0);
   }
 
-  /** @private what this channel can pay above its reserve */
+  /**
+   * What this channel can pay above its reserve.
+   * @private
+   */
   _creditRoom (channel) {
     const reserve = channel.state && channel.state.policy ? Math.max(0, Number(channel.state.policy.channelReserveSats) || 0) : 0;
     return Math.max(0, channel.balances.localSats - reserve);
@@ -1406,6 +1436,11 @@ class Market extends Service {
   _abortExchange (session, reason) {
     if (!session.exchangeId || !this.peer || typeof this.peer.listDocumentExchanges !== 'function') return;
     const row = this.peer._documentExchanges && this.peer._documentExchanges.get(session.exchangeId);
+    // A channel purchase that never offered its HTLC will not pay: end the
+    // funding mark, or the buyer's exchange refuses the abort and never expires.
+    if (row && session.rail === 'channel' && !session.channelHtlcId && typeof row.exchange.cancelFunding === 'function') {
+      try { row.exchange.cancelFunding(); } catch (_) {}
+    }
     if (row && typeof row.exchange.abort === 'function') {
       try { row.exchange.abort(reason); } catch (_) {}
     }
@@ -1535,7 +1570,8 @@ class Market extends Service {
     if (before.state === 'funded') return this._onFunded(session, before);
     // The lookup awaited: the want may have been forgotten (its reservation
     // released) or the terms may have expired meanwhile. Start no new payment then.
-    if (session.status === 'cancelled' || session.forgotten || this._bucketOf(session) !== 'reserved' ||
+    // A second delivery's handler may have started this payment meanwhile.
+    if (session.status === 'cancelled' || session.status === 'funding' || session.forgotten || this._bucketOf(session) !== 'reserved' ||
         this._dedupeOwner(session.dedupeKey) !== session.settlementId) {
       return session;
     }
@@ -1880,7 +1916,10 @@ class Market extends Service {
     } catch (_) { /* malformed inventory bodies are ignored */ }
   }
 
-  /** @private session for an exchange id */
+  /**
+   * Session for an exchange id.
+   * @private
+   */
   _sessionForExchange (exchangeId) {
     const id = String(exchangeId || '').toLowerCase();
     return Object.values(this._state.content.sessions).find((s) => s.exchangeId === id) || null;
@@ -2448,5 +2487,7 @@ Market.weightsForProximity = weightsForProximity;
 Market.sellerDedupeKey = sellerDedupeKey;
 Market.randomId = () => crypto.randomBytes(8).toString('hex');
 Market.STATUSES = Object.freeze({ reserved: RESERVED_STATUSES, locked: LOCKED_STATUSES });
+
+Market.sellerMatches = sellerMatches;
 
 module.exports = Market;

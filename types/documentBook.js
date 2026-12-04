@@ -3135,8 +3135,7 @@ class CliDocumentExchange {
     // are bought through one protocol: a document exchange driven by the
     // market agent. Only listings from peers that predate exchanges fall
     // through to a legacy purchase session below.
-    const listed = this.offerBook.listOffers({ documentId: id }).filter((o) => o.exchange === true &&
-      (seller === 'auto' || o.sellerAddress === seller || o.sellerId === seller));
+    const listed = this.exchangeListings(id, seller);
     if (listed.length) return this._buyThroughExchange(id, listed, { seller, maxSats: amount });
 
     const sample = this.offerBook.listOffers({ documentId: id })[0];
@@ -3396,6 +3395,10 @@ class CliDocumentExchange {
     const tickMs = settings.documentMarketTickMs != null ? Number(settings.documentMarketTickMs) : 5000;
     const market = new Market({ book: this.offerBook, network: this._networkName(), budgetSats: 0, tickMs });
     market.attach({ peer, book: this.offerBook, getTransaction: (txid) => this.fetchRawTxHex(txid) });
+    this._market = market;
+    // L1 HTLC terms are checked against the chain tip; without one the agent
+    // refuses to fund (free and credit purchases do not need it).
+    this.refreshMarketTip();
     market.on('fundingRequired', (session) => this._notice(
       `{bold}Pay for ${session.documentId}{/bold}: ${session.amountSats} sats to ${session.paymentAddress}\n` +
       `  exchange ${session.settlementId}, blobs ${(session.blobIndexes || []).join(',')}\n` +
@@ -3412,8 +3415,43 @@ class CliDocumentExchange {
     market.on('warning', (msg) => this._warn(msg));
     market.on('error', (msg) => this._warn(msg));
     market.start().catch((e) => this._warn(`market agent did not start: ${e && e.message ? e.message : e}`));
-    this._market = market;
     return market;
+  }
+
+  /**
+   * Give the market agent the chain tip from this CLI's bitcoind.
+   * @returns {Promise<number|null>} height, or null without one
+   */
+  async refreshMarketTip () {
+    const market = this._market;
+    const bitcoin = this._bitcoin();
+    if (!market || !bitcoin || typeof bitcoin._makeRPCRequest !== 'function') return null;
+    try {
+      const height = Math.floor(Number(await bitcoin._makeRPCRequest('getblockcount')));
+      if (!(height > 0)) return null;
+      market.onBlock({ height });
+      return height;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /**
+   * Exchange listings for a document from one seller (`auto`: any). The
+   * seller may be named by address, Fabric id, or public key, as the market
+   * agent matches it; a connected Fabric id also matches its address.
+   * @param {string} id
+   * @param {string} [seller='auto']
+   * @returns {Object[]}
+   */
+  exchangeListings (id, seller = 'auto') {
+    const Market = require('../services/market');
+    const peer = this._peer();
+    const resolved = seller && seller !== 'auto' && peer && typeof peer._resolveToAddress === 'function'
+      ? peer._resolveToAddress(seller)
+      : null;
+    return this.offerBook.listOffers({ documentId: id }).filter((o) => o.exchange === true &&
+      (!seller || seller === 'auto' || Market.sellerMatches(o, seller) || (resolved && Market.sellerMatches(o, resolved))));
   }
 
   /**
@@ -3442,7 +3480,13 @@ class CliDocumentExchange {
     const status = market.status();
     const budget = Number(status && status.budgetSats) || 0;
     if (maxSats > 0) market.setBudget(budget + maxSats);
-    const seller = opts.seller && opts.seller !== 'auto' ? opts.seller : null;
+    if (listedCost > 0) this.refreshMarketTip();
+    const Market = require('../services/market');
+    let seller = opts.seller && opts.seller !== 'auto' ? opts.seller : null;
+    // A connected Fabric id names the seller by its address, as listings do.
+    const peer = seller ? this._peer() : null;
+    const resolved = peer && typeof peer._resolveToAddress === 'function' ? peer._resolveToAddress(seller) : null;
+    if (resolved && listed.some((o) => Market.sellerMatches(o, resolved)) && !listed.some((o) => Market.sellerMatches(o, seller))) seller = resolved;
     try {
       market.want(id, { maxSats, blobTotal, seller });
     } catch (e) {
@@ -3497,10 +3541,23 @@ class CliDocumentExchange {
    * Retired: a seller's claim preimage no longer opens a sealed delivery.
    * Sealed documents are bought through a document exchange
    * (`Peer#openDocumentExchange`), which checks each chunk as it arrives.
+   * A legacy purchase still awaiting delivery is named, with its way out:
+   * open it with the release it was bought under, or refund it after its
+   * locktime if the seller never claimed (see `docs/L1_DOCUMENT_EXCHANGE.md`).
+   * @param {string} [sessionKey] legacy settlement id or document id
    * @returns {Promise<ExchangeResult>}
    */
-  async claimWatch () {
-    return { ok: false, error: 'claimwatch is retired: buy sealed documents through a document exchange' };
+  async claimWatch (sessionKey = null) {
+    const retired = 'claimwatch is retired: buy sealed documents through a document exchange';
+    const session = sessionKey ? findSession(this.purchaseSessions, sessionKey) : null;
+    if (!session || session.status !== 'delivery_pending') return { ok: false, error: retired };
+    return {
+      ok: false,
+      session,
+      error: `${retired}. Session ${session.settlementId} was funded under the retired sale: ` +
+        'open it with the release it was bought under (`/claimwatch` there), or, if the seller has not claimed, ' +
+        `/refund ${session.settlementId} once its locktime matures.`
+    };
   }
 
   /**

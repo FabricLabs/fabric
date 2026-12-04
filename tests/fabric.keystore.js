@@ -88,3 +88,67 @@ describe('@fabric/core/types/store (encrypted)', function () {
     });
   });
 });
+
+describe('@fabric/core/types/store (key change)', function () {
+  const Key = require('../types/key');
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+
+  it('reads a value written under the legacy key and rewrites it under the current key', async function () {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabric-legacy-store-'));
+    const master = { seed: 'aa'.repeat(32) };
+    const child = new Key({ seed: 'bb'.repeat(32) });
+    try {
+      const before = Store.openEncrypted({ path: dir, key: master });
+      await before.open();
+      await before._setEncrypted('/secret', 'kept');
+      await before.close();
+
+      const after = Store.openEncrypted({ path: dir, key: child, legacyKey: master });
+      await after.open();
+      assert.strictEqual(String(await after._getEncrypted('/secret')), 'kept');
+      await after.close();
+
+      // Rewritten: the current key alone now opens it.
+      const current = Store.openEncrypted({ path: dir, key: child });
+      await current.open();
+      assert.strictEqual(String(await current._getEncrypted('/secret')), 'kept');
+      await current.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns null when neither key opens a value', async function () {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabric-legacy-store-'));
+    try {
+      const before = Store.openEncrypted({ path: dir, key: { seed: 'cc'.repeat(32) } });
+      await before.open();
+      await before._setEncrypted('/secret', 'other');
+      await before.close();
+      const after = Store.openEncrypted({ path: dir, key: { seed: 'dd'.repeat(32) }, legacyKey: { seed: 'ee'.repeat(32) } });
+      await after.open();
+      assert.strictEqual(await after._getEncrypted('/secret'), null);
+      await after.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('FabricShell._openStore keeps the configured key readable after moving to the node key', function () {
+    const { FabricShell } = require('../types/service');
+    const saved = process.env.FABRIC_SEED;
+    delete process.env.FABRIC_SEED;
+    try {
+      const master = { seed: 'aa'.repeat(32) };
+      const node = { key: new Key({ seed: 'bb'.repeat(32) }) };
+      const store = FabricShell._openStore({ key: master, persistent: false }, node);
+      assert.strictEqual(store.codec.key.pubkey, node.key.pubkey);
+      assert.ok(store.settings.legacyCodec, 'legacy codec from settings.key');
+      assert.notStrictEqual(store.settings.legacyCodec.key.pubkey, node.key.pubkey);
+    } finally {
+      if (saved !== undefined) process.env.FABRIC_SEED = saved;
+    }
+  });
+});

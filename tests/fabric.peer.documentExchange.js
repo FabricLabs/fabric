@@ -3,6 +3,7 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const Peer = require('../types/peer');
+const Key = require('../types/key');
 const Document = require('../types/document');
 const Message = require('../types/message');
 const DocumentExchange = require('../types/documentExchange');
@@ -333,6 +334,98 @@ describe('@fabric/core/types/peer negotiated blob exchange', function () {
       assert.strictEqual(seller.listDocumentExchanges().find((e) => e.exchangeId === opened.exchangeId).creditOverdue, true);
       assert.ok(seller.confirmDocumentExchangeCredit(opened.exchangeId).ok, 'a late transfer still settles it');
       assert.strictEqual(seller._creditReceivables.size, 0);
+    });
+
+    it('keeps a funded notice pending when the seller has no authenticated connection', async function () {
+      const { buyer, seller } = pair();
+      const { blobs } = publish(seller);
+      const delivered = once(buyer, 'documentExchangeDelivered');
+      const opened = buyer.openDocumentExchange('seller', { documentId: 'doc', blobs, maxSats: 1e6, rail: 'htlc' });
+      await delivered;
+      const write = buyer.connections.seller._writeFabric;
+      buyer.connections.seller._writeFabric = () => false;
+      assert.strictEqual(buyer.fundDocumentExchange(opened.exchangeId, { txid: 'ab'.repeat(32), vout: 0 }).recorded, true);
+      // Someone else now holds the seller's old address.
+      let wrote = 0;
+      buyer.connections.seller = { _writeFabric: () => { wrote++; return true; } };
+      buyer._connectionPeerKey = () => 'ee'.repeat(32);
+      const out = buyer.resendDocumentExchangeFunded(opened.exchangeId);
+      assert.deepStrictEqual(out, { ok: false, error: 'seller not connected' });
+      assert.strictEqual(wrote, 0);
+      // The seller reconnects on another address: the notice goes there.
+      const sellerKey = Key.pubkeyXOnly(seller.key.pubkey);
+      buyer.connections['seller:2'] = { _writeFabric: write };
+      buyer._connectionPeerKey = (addr) => (addr === 'seller:2' ? sellerKey : 'ee'.repeat(32));
+      const funded = once(seller, 'documentExchangeFunded');
+      assert.ok(buyer.resendDocumentExchangeFunded(opened.exchangeId).ok);
+      await funded;
+      assert.strictEqual(buyer._documentExchanges.get(opened.exchangeId).peer, 'seller:2');
+    });
+
+    it('cancelFunding lets a buyer whose payment never started abort and expire again', async function () {
+      const { buyer, seller } = pair();
+      const { blobs } = publish(seller);
+      const delivered = once(buyer, 'documentExchangeDelivered');
+      const opened = buyer.openDocumentExchange('seller', { documentId: 'doc', blobs, maxSats: 1e6, rail: 'htlc' });
+      await delivered;
+      const ex = buyer._documentExchanges.get(opened.exchangeId).exchange;
+      assert.ok(ex.cancelFunding().ok, 'nothing begun');
+      assert.ok(ex.beginFunding().ok);
+      assert.strictEqual(ex.fundingStarted, true);
+      assert.ok(ex.cancelFunding().ok);
+      assert.strictEqual(ex.fundingStarted, false);
+      ex._state.terms.expiresAt = Date.now() - 1;
+      assert.strictEqual(ex._expired(), true);
+      const sellerEx = seller._exchangeRowById(opened.exchangeId).exchange;
+      assert.strictEqual(sellerEx.cancelFunding().ok, false);
+    });
+
+    it('a refused ciphertext keeps a free exchange open until it is redelivered', async function () {
+      const { buyer, seller } = pair();
+      const { blobs } = publish(seller, { terms: { rateSats: 0 } });
+      const write = seller._writeExchangeFrame.bind(seller);
+      let refuse = true;
+      seller._writeExchangeFrame = (to, type, body) => (refuse && type === 'DOCUMENT_EXCHANGE_BLOB') ? false : write(to, type, body);
+      const undelivered = once(seller, 'documentExchangeUndelivered');
+      const opened = buyer.openDocumentExchange('seller', { documentId: 'doc', blobs, maxSats: 0, rail: 'free' });
+      const report = await undelivered;
+      assert.deepStrictEqual(report.blobs, blobs);
+      const row = seller._documentExchanges.get(opened.exchangeId);
+      assert.strictEqual(row.exchange.toJSON().status, 'quoted', 'no reveal while blobs are missing');
+      assert.deepStrictEqual(row.exchange.undelivered, blobs);
+      refuse = false;
+      const complete = once(buyer, 'documentExchangeComplete');
+      const again = seller.redeliverDocumentExchange(opened.exchangeId);
+      assert.strictEqual(again.ok, true);
+      assert.deepStrictEqual(again.undelivered, []);
+      await complete;
+      assert.deepStrictEqual(row.exchange.undelivered, []);
+      assert.strictEqual(seller.redeliverDocumentExchange('00'.repeat(32)).ok, false);
+    });
+
+    it('an evicted credit receivable is reported and can still be reconciled', async function () {
+      const { buyer, seller } = pair({ seller: { sealedBlobCredit: () => true, documentExchanges: { maxPerPeer: 1, maxOpen: 1 } } });
+      const { blobs } = publish(seller, { terms: { creditRateSats: 50 } });
+      const complete = once(buyer, 'documentExchangeComplete');
+      const opened = buyer.openDocumentExchange('seller', { documentId: 'doc', blobs, maxSats: 1e6, rail: 'credit', ttlMs: 60000 });
+      await complete;
+      const row = seller._documentExchanges.get(opened.exchangeId);
+      row.exchange._state.terms.expiresAt = Date.now() - 1;
+      seller._exchangeRoom('buyer');
+      // Fill past the bound (maxOpen * 4) with stand-in receivables.
+      for (let i = 0; i < 4; i++) seller._creditReceivables.set('ff'.repeat(31) + String(i).padStart(2, '0'), row);
+      const evicted = once(seller, 'documentExchangeCreditEvicted');
+      seller._exchangeRoom('buyer');
+      const receivable = await evicted;
+      assert.strictEqual(receivable.exchangeId, opened.exchangeId);
+      assert.strictEqual(receivable.origin, row.peer);
+      assert.ok(Number.isFinite(receivable.evictedAt));
+      assert.ok(!seller._creditReceivables.has(opened.exchangeId));
+      const late = seller.confirmDocumentExchangeCredit(opened.exchangeId);
+      assert.strictEqual(late.ok, true);
+      assert.strictEqual(late.evicted, true);
+      assert.strictEqual(late.receivable.exchangeId, opened.exchangeId);
+      assert.strictEqual(seller.confirmDocumentExchangeCredit(opened.exchangeId).ok, false, 'reconciled once');
     });
 
     it('bans the address a hostname connection reached, and checks it before dialing', function () {
