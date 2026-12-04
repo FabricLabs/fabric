@@ -615,14 +615,14 @@ themselves open a new pending 2PC row (no ack-of-ack).</p>
 when allowed by primitives). Apps override via genesis
 <code>primitives.deliverySync</code>.</p>
 </dd>
-<dt><a href="#Store">Store</a></dt>
+<dt><a href="#Datastore">Datastore</a></dt>
 <dd><p>A <a href="#Store">Store</a> with a <a href="#Ledger">Ledger</a>. The ledger, route, and ping behavior
 live on Store; this name is the datastore path and <code>ledger: true</code>.</p>
 </dd>
 <dt><a href="#DISCOVERY_PREFIX">DISCOVERY_PREFIX</a></dt>
 <dd><p>Prefix on a bid or ask <code>document</code> string whose selectors are sealed.</p>
 </dd>
-<dt><a href="#Hash256">Hash256</a></dt>
+<dt><a href="#History">History</a></dt>
 <dd><p>A disk <a href="#Store">Store</a> that records events in arrival order.
 <a href="#Store+acceptEvent">acceptEvent</a> and <a href="#Store+replay">replay</a> are the log.</p>
 </dd>
@@ -22973,7 +22973,7 @@ so commits and encryption options match the rest of the stack.
 * [Resource](#Resource) ⇐ [<code>Store</code>](#Store)
     * [new Resource([definition])](#new_Resource_new)
     * [.codec](#Store+codec)
-    * [.clock](#Store+clock) ⇒ <code>number</code>
+    * [.clock](#Resource+clock) ⇒ <code>number</code>
     * [.create(obj)](#Resource+create) ⇒ [<code>Vector</code>](#Vector)
     * [.update(id, update)](#Resource+update) ⇒ [<code>Vector</code>](#Vector)
     * [._REGISTER(obj)](#Store+_REGISTER) ⇒ [<code>Vector</code>](#Vector)
@@ -22985,11 +22985,11 @@ so commits and encryption options match the rest of the stack.
     * [.del(key)](#Store+del)
     * [.flush()](#Store+flush)
     * [.start()](#Store+start) ⇒ <code>Promise</code>
-    * [.route(path)](#Store+route) ⇒ <code>string</code> \| <code>null</code>
-    * [.register(identity)](#Store+register) ⇒ <code>void</code>
-    * [.ping()](#Store+ping) ⇒ <code>Transaction</code>
-    * [.acceptEvent(event)](#Store+acceptEvent) ⇒ [<code>Promise.&lt;Store&gt;</code>](#Store)
-    * [.replay([log])](#Store+replay) ⇒ [<code>Promise.&lt;Store&gt;</code>](#Store)
+    * [.route(path)](#Resource+route) ⇒ <code>string</code> \| <code>null</code>
+    * [.register(identity)](#Resource+register) ⇒ <code>void</code>
+    * [.ping()](#Resource+ping) ⇒ <code>Transaction</code>
+    * [.acceptEvent(event)](#Resource+acceptEvent) ⇒ [<code>Promise.&lt;Store&gt;</code>](#Store)
+    * [.replay([log])](#Resource+replay) ⇒ [<code>Promise.&lt;Store&gt;</code>](#Store)
     * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
@@ -23021,7 +23021,7 @@ Browser and Hub-style apps typically use one [Store](#Store) with `codec` for
 secrets and separate plain stores for cache/tips.
 
 **Kind**: instance property of [<code>Resource</code>](#Resource)  
-<a name="Store+clock"></a>
+<a name="Resource+clock"></a>
 
 ### resource.clock ⇒ <code>number</code>
 Event-log clock. [History](#History) uses the same counter.
@@ -23148,7 +23148,7 @@ Start running the process.
 
 **Kind**: instance method of [<code>Resource</code>](#Resource)  
 **Returns**: <code>Promise</code> - Resolves on complete.  
-<a name="Store+route"></a>
+<a name="Resource+route"></a>
 
 ### resource.route(path) ⇒ <code>string</code> \| <code>null</code>
 Split a path the way [Datastore](#Datastore) did: one segment stays, two segments
@@ -23160,7 +23160,7 @@ keep the second, anything longer is refused.
 | --- | --- |
 | path | <code>string</code> | 
 
-<a name="Store+register"></a>
+<a name="Resource+register"></a>
 
 ### resource.register(identity) ⇒ <code>void</code>
 **Kind**: instance method of [<code>Resource</code>](#Resource)  
@@ -23169,13 +23169,13 @@ keep the second, anything longer is refused.
 | --- | --- |
 | identity | <code>Object</code> | 
 
-<a name="Store+ping"></a>
+<a name="Resource+ping"></a>
 
 ### resource.ping() ⇒ <code>Transaction</code>
 Return a signed entropy-stamped transaction. Append it when this store has a ledger.
 
 **Kind**: instance method of [<code>Resource</code>](#Resource)  
-<a name="Store+acceptEvent"></a>
+<a name="Resource+acceptEvent"></a>
 
 ### resource.acceptEvent(event) ⇒ [<code>Promise.&lt;Store&gt;</code>](#Store)
 Snapshot of the current state as a commit actor, then publish it when this
@@ -23187,7 +23187,7 @@ store can write a file ([Filesystem#publish](Filesystem#publish)).
 | --- | --- |
 | event | <code>\*</code> | 
 
-<a name="Store+replay"></a>
+<a name="Resource+replay"></a>
 
 ### resource.replay([log]) ⇒ [<code>Promise.&lt;Store&gt;</code>](#Store)
 **Kind**: instance method of [<code>Resource</code>](#Resource)  
