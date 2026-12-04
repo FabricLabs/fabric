@@ -54,7 +54,7 @@ const OP_MOUNT = require('../contracts/mount');
 const OP_SETUP = require('../contracts/setup');
 const OP_VERIFY = require('../contracts/verify');
 const OP_TEST = require('../contracts/test');
-const OP_RUN = require('../contracts/run');
+const OP_RUN = require('../functions/fabricRun').runCli;
 
 const COMMANDS = {
   START: OP_START,
@@ -73,16 +73,35 @@ async function main () {
   const wantsVersion = argv.includes('--version') || argv.includes('-V');
   // `run` is the only streaming command. It does not load a wallet or open the TUI.
   // Help for this command stays here too (`fabric run --help`), so setup is not started.
-  const positional = argv.slice(2).filter((arg) => !String(arg).startsWith('-'));
-  if (!wantsVersion && positional[0] === 'run') {
-    const code = await OP_RUN();
+  const program = new Command();
+  program.option('--earn', 'Enable earning.', false);
+  program.option('--port <PORT NUMBER>', 'Specify the Fabric P2P communication port.', 7777);
+  program.option('--seed <SEED PHRASE>', 'Specify the BIP 39 seed phrase (12 or 24 words).');
+  program.option('--xpub <XPUB>', 'Load from xpub.');
+  program.option('--anchor <GENESIS>', 'Specify the anchor chain.', BITCOIN_GENESIS);
+  program.option('--receive', 'Generate a fresh receiving address.', false);
+  program.option('--trust <PUBKEY@host:port>', 'Explicit trust of events from this peer.');
+  program.option('--force', 'Force dangerous behavior.', false);
+  program.option('--noclobber', 'Test dangerous behavior.', true);
+  program.option('--passphrase <PASSPHRASE>', 'Specify the BIP 39 passphrase.', '');
+  program.option('--password <PASSWORD>', 'Specify the encryption password.', '');
+  program.option('--wallet <FILE>', 'Load wallet from file.', file);
+  const args = argv.slice(2);
+  let index = 0;
+  while (index < args.length && args[index].startsWith('-')) {
+    const flag = args[index++];
+    if (flag === '--') break;
+    const option = program.options.find(opt => opt.long === flag || opt.short === flag);
+    if (option && option.required) index++;
+  }
+  const requestedCommand = args[index];
+  if (!wantsVersion && requestedCommand === 'run') {
+    const code = await OP_RUN(args.slice(index + 1));
     process.exit(typeof code === 'number' ? code : 0);
   }
   const wantsHelp = argv.includes('--help') || argv.includes('-h');
 
   const environment = new Environment(process.wallet);
-  const program = new Command();
-
   environment.start();
 
   program.name('fabric');
@@ -129,24 +148,8 @@ async function main () {
   program.command('run')
     .description('Stream a .script ARC definition (the only streaming CLI command). Prints the human-readable Fabric Message log. shell and chat open the TUI.')
     .argument('<file>', 'ARC definition (.script)')
-    .action(COMMANDS.RUN.bind({ environment }));
+    .action(file => OP_RUN([file]));
 
-  program.option('--earn', 'Enable earning.', false);
-  program.option('--port <PORT NUMBER>', 'Specify the Fabric P2P communication port.', 7777);
-  program.option('--seed <SEED PHRASE>', 'Specify the BIP 39 seed phrase (12 or 24 words).');
-  program.option('--xpub <XPUB>', 'Load from xpub.');
-  program.option('--anchor <GENESIS>', 'Specify the anchor chain.', BITCOIN_GENESIS);
-  program.option('--receive', 'Generate a fresh receiving address.', false);
-  program.option('--trust <PUBKEY@host:port>', 'Explicit trust of events from this peer.');
-  program.option('--force', 'Force dangerous behavior.', false);
-  program.option('--noclobber', 'Test dangerous behavior.', true);
-  program.option('--passphrase <PASSPHRASE>', 'Specify the BIP 39 passphrase.', '');
-  program.option('--password <PASSWORD>', 'Specify the encryption password.', '');
-  program.option('--wallet <FILE>', 'Load wallet from file.', file);
-
-  // parseOptions() keeps node + script in operands; find a known subcommand in user args.
-  const COMMAND_NAMES = Object.keys(COMMANDS).map((k) => k.toLowerCase());
-  const requestedCommand = argv.slice(2).find((a) => COMMAND_NAMES.includes(a)) || null;
   const wantsReceive = argv.includes('--receive');
 
   // Help / version never require a wallet.

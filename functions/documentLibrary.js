@@ -368,7 +368,7 @@ function prepareLibrary (library, opts = {}) {
       if (!Number.isSafeInteger(offset) || offset < Number(span.start)) {
         throw new Error('blob starts before its span');
       }
-      if (!Number.isSafeInteger(blobSize) || offset + blobSize > Number(span.end)) {
+      if (!Number.isSafeInteger(blobSize) || blobSize < 0 || offset + blobSize > Number(span.end)) {
         throw new Error('blob extends past its span');
       }
       if (index > 0) {

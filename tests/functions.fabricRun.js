@@ -86,12 +86,26 @@ describe('@fabric/core/functions/fabricRun', function () {
     const marker = Buffer.from('fabric-verify-message');
     const push = Buffer.concat([Buffer.from([marker.length]), marker]).toString('hex');
     assert.strictEqual(extension.bytecode, push);
+    const literal = Program.from({ language: 'fabric-opcodes', source: 'OP_PUSH ' + marker.toString('hex') });
+    literal.compile();
+    assert.strictEqual(extension.bytecode, literal.bytecode);
+    assert.notStrictEqual(extension.programHash, literal.programHash);
     assert.notStrictEqual(extension.bytecode, 'ba');
 
     const ranLines = executeScript(fromLines.steps, {});
     const ranInline = executeScript(fromInline.steps, {});
     assert.strictEqual(ranLines.ok, ranInline.ok);
     assert.strictEqual(ranLines.error, ranInline.error);
+  });
+
+  it('uses the verified script tip after a signature result is discarded', function () {
+    const pub = new Key().public.encodeCompressed('hex');
+    for (const [suffix, ok] of [['', false], [' OP_DROP OP_TRUE', true]]) {
+      const message = scriptMessage(parseScript('OP_CHECKSIG ' + pub + suffix));
+      const ran = executeScript(parseScript('OP_VERIFY_MESSAGE').steps, { message });
+      assert.strictEqual(ran.tip.ok, ok);
+      assert.strictEqual(ran.tip.signature, 'absent');
+    }
   });
 
   it('rejects a missing OP_ENDIF at parse time', function () {

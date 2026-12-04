@@ -7422,11 +7422,12 @@ class Peer extends Service {
   }
 
   /**
-   * Record that settlement for a sealed document was verified so a matching
+   * Record that settlement for a disk span or sealed document was verified so a matching
    * DocumentRequest may receive the AES content key (not merely the ciphertext).
    * @param {object} opts
    * @param {string} opts.documentId
    * @param {string} opts.contentHashHex payment hash SHA256(K)
+   * @param {string} [opts.peerAddress] Paying connection (required for disk spans).
    * @param {string} [opts.settlementId]
    * @param {string} [opts.txid]
    * @returns {Object} `{ ok, error?, key? }`
@@ -7444,7 +7445,10 @@ class Peer extends Service {
     if (!settlementId && !txid) {
       return { ok: false, error: 'settlementId or txid required to authorize key reveal' };
     }
-    const key = `${documentId}|${contentHashHex}`;
+    // A disk span is plaintext. Scope its delivery to the paying connection.
+    const span = this._documentSpan(documentId);
+    if (span && !opts.peerAddress) return { ok: false, error: 'peerAddress required for a span settlement' };
+    const key = span ? JSON.stringify([documentId, contentHashHex, opts.peerAddress]) : `${documentId}|${contentHashHex}`;
     this._authorizedDocumentKeyReveals.set(key, {
       documentId,
       contentHashHex,
@@ -7887,6 +7891,11 @@ class Peer extends Service {
     if (!conn || !conn._writeFabric) return false;
     const only = opts.blobIndex != null ? Math.round(Number(opts.blobIndex)) : null;
     const blobs = Array.isArray(span.blobs) ? span.blobs : [];
+    if (span.rateSats > 0) {
+      const blob = blobs[only];
+      if (!Number.isSafeInteger(opts.blobIndex) || !blob ||
+          !this._authorizedDocumentKeyReveals.has(JSON.stringify([documentId, blob.contentHash, peerAddress]))) return false;
+    }
     let wrote = 0;
     for (let i = 0; i < blobs.length; i++) {
       if (only != null && blobs[i].index !== only) continue;

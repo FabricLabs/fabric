@@ -162,7 +162,15 @@ The CLI is the `fabric` binary. It is interactive (`fabric setup`). The TUI is t
 echo "OP_CHECKSIG <pubkey>" | fabric run examples/localVerifier.script
 ```
 
-`.script` ignores indentation and blank lines. A newline and a space are the same separator, and `#` starts a comment. A bare value is `OP_PUSH`. Before hashing, that line is compiled to Bitcoin script bytes. Shared opcodes use Bitcoin's bytes (`OP_IF` is `63`, `OP_CHECKSIG` is `ac`). `OP_PUSH` is only syntax: `OP_TRUE`, `OP_PUSH 1`, and `OP_1` are all the byte `51`. `OP_VERIFY_MESSAGE` is Fabric's extension, compiled as a data push of `fabric-verify-message` so it is not tapscript `OP_CHECKSIGADD` (`ba`). `Program.programHash` is the hash of those raw bytes, so two layouts that compile to the same script are one program.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:acf49c06d9b29ea6fac7b477d0861a6727a0feb194fa1096497c78d81c694efa -->
+
+`.script` ignores indentation and blank lines. A newline and a space are the same separator, and `#` starts a comment. A bare value is `OP_PUSH`. Before hashing, that line is compiled to Bitcoin script bytes. Shared opcodes use Bitcoin's bytes (`OP_IF` is `63`, `OP_CHECKSIG` is `ac`). `OP_PUSH` is only syntax: `OP_TRUE`, `OP_PUSH 1`, and `OP_1` are all the byte `51`. `OP_VERIFY_MESSAGE` is Fabric's extension, compiled as a data push of `fabric-verify-message` so it is not tapscript `OP_CHECKSIGADD` (`ba`). Ordinary scripts retain SHA256 of the raw bytes. Scripts containing `OP_VERIFY_MESSAGE` instead hash the UTF-8 prefix `Fabric/OpcodeProgram/v1`, a zero byte, and the canonical inline instructions. A literal push of the marker is therefore a different program.
+
+In a `fabric run` result, `ok` follows the final stack item: byte vectors use Bitcoin CastToBool, verifier reports use their boolean `ok`, and an empty stack is false. A failed `OP_CHECKSIG` leaves false; a later instruction can discard it. The fields `signature`, `pubkeyOk`, and `op` describe the reported check.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```text
 OP_IF 1 OP_PUSH a OP_ELSE OP_PUSH b OP_ENDIF OP_CHECKSIG

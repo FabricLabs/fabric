@@ -203,9 +203,7 @@ function resultObject (tip, script, program, trace, report) {
     ? report
     : (tip && typeof tip === 'object' && !Buffer.isBuffer(tip) ? tip : {});
   const top = Buffer.isBuffer(tip) ? tip.toString('hex') : null;
-  const ok = typeof check.ok === 'boolean'
-    ? check.ok
-    : (Buffer.isBuffer(tip) ? castToBool(tip) : false);
+  const ok = Buffer.isBuffer(tip) ? castToBool(tip) : !!(tip && tip.ok === true);
   return {
     programHash: program.programHash,
     runCommitmentHex: program.runCommitmentHex({

@@ -2833,6 +2833,9 @@ function openDiscovery (opts = {}) {
     const payload = JSON.parse(Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8'));
     const documentId = String(payload.documentId || '').trim();
     if (!documentId) return { ok: false, error: 'invalid document id' };
+    if (!Number.isSafeInteger(payload.blobIndex) || payload.blobIndex < 0 || payload.blobIndex >= MAX_DOCUMENT_BLOBS) {
+      return { ok: false, error: 'invalid discovery blobIndex' };
+    }
     return {
       ok: true,
       documentId,

@@ -446,6 +446,9 @@ class Program extends Circuit {
         const parsed = parseScript(reduced.source);
         if (parsed.ok && parsed.steps.length) {
           const compiled = compileSteps(parsed.steps);
+          if (parsed.steps.some(step => step.op === 'OP_VERIFY_MESSAGE')) {
+            return Hash256.compute('Fabric/OpcodeProgram/v1\0' + parsed.inline);
+          }
           return Hash256.compute(Buffer.from(compiled.hex, 'hex'));
         }
       }

@@ -23172,7 +23172,7 @@ keep the second, anything longer is refused.
 <a name="Resource+ping"></a>
 
 ### resource.ping() ⇒ <code>Transaction</code>
-Return a signed entropy-stamped transaction. Append it when this store has a ledger.
+Return an unsigned entropy-stamped transaction. Append it when this store has a ledger.
 
 **Kind**: instance method of [<code>Resource</code>](#Resource)  
 <a name="Resource+acceptEvent"></a>
@@ -25354,7 +25354,7 @@ keep the second, anything longer is refused.
 <a name="Store+ping"></a>
 
 ### store.ping() ⇒ <code>Transaction</code>
-Return a signed entropy-stamped transaction. Append it when this store has a ledger.
+Return an unsigned entropy-stamped transaction. Append it when this store has a ledger.
 
 **Kind**: instance method of [<code>Store</code>](#Store)  
 <a name="Store+acceptEvent"></a>
@@ -25725,7 +25725,7 @@ keep the second, anything longer is refused.
 <a name="Store+ping"></a>
 
 ### store.ping() ⇒ <code>Transaction</code>
-Return a signed entropy-stamped transaction. Append it when this store has a ledger.
+Return an unsigned entropy-stamped transaction. Append it when this store has a ledger.
 
 **Kind**: instance method of [<code>Store</code>](#Store)  
 <a name="Store+acceptEvent"></a>
@@ -29785,7 +29785,7 @@ keep the second, anything longer is refused.
 <a name="Store+ping"></a>
 
 ### store.ping() ⇒ <code>Transaction</code>
-Return a signed entropy-stamped transaction. Append it when this store has a ledger.
+Return an unsigned entropy-stamped transaction. Append it when this store has a ledger.
 
 **Kind**: instance method of [<code>Store</code>](#Store)  
 <a name="Store+acceptEvent"></a>

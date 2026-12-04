@@ -665,19 +665,29 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
     assert.strictEqual(caller.state.htlcs.length, 0);
     const fundedHex = fundOutput(swap.onchain, amount + 2000);
     assert.throws(() => A.book.confirmSwapIn(swap, fundOutput(swap.onchain, amount - 1)), /less than/);
-    A.book.confirmSwapIn(swap, fundedHex);
+    const session = A.book.sessionFor(B.p.pub);
+    assert.strictEqual(session.busy, false);
+    const tx = bitcoin.Transaction.fromHex(fundedHex);
+    tx.outs.unshift({ script: swap.onchain.output, value: BigInt(amount - 1) });
+    const confirmed = A.book._confirmations;
+    A.book._confirmations = () => 0;
+    assert.throws(() => A.book.confirmSwapIn(swap, tx.toHex()), /not confirmed/);
+    assert.strictEqual(session.busy, false);
+    A.book._confirmations = confirmed;
+    A.book.confirmSwapIn(swap, tx.toHex());
     pump();
     const fulfill = caller.fulfillHtlc(caller.state.htlcs[0].id, preimage.toString('hex'));
     B.book.publish(fulfill, caller);
     pump();
     assert.strictEqual(caller.balances.localSats, before + amount);
     const claim = Htlc.signClaim(swap.onchain.prepareClaim({
-      fundedTxHex: fundedHex,
+      fundedTxHex: tx.toHex(),
       preimage,
       destinationAddress: A.p.address,
       feeSats: 500
     }), A.p.priv);
-    assert.strictEqual(spendsFunding(claim.txHex, fundedHex), true);
+    assert.strictEqual(spendsFunding(claim.txHex, tx.toHex()), true);
+    assert.strictEqual(bitcoin.Transaction.fromHex(claim.txHex).ins[0].index, 1);
   });
 
   it('swaps channel balance out to an on-chain output', function () {

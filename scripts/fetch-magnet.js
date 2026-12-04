@@ -58,7 +58,7 @@ fetch:
   --torrent <file>             A .torrent file
   --datadir <dir>              Bitcoin Core datadir (BITCOIN_DATADIR, else the platform default)
   --dir <dir>                  Download directory for --magnet / --torrent
-  --publish                    Write the Fabric Document Library under ~/.fabric/libraries
+  --publish                    Write .fabric/STATE inside the source directory or beside a source file (requires write access there)
   --serve                      With --publish, keep a local peer up to sell the chunks
   --rate <sats>                Sats per Fabric chunk (0 = free). Priced chunks must be at least the HTLC minimum
   --dry-run                    Print the magnet, placement, and aria2c command
@@ -225,7 +225,9 @@ async function verifyCatalogFile (entry, filePath) {
  * @returns {Promise<string>} filesystem root
  */
 async function publishPath (target, args, ingress) {
-  const stat = fs.statSync(target);
+  const stat = fs.lstatSync(target);
+  if (stat.isSymbolicLink()) throw new Error('refusing to follow a symlink');
+  target = fs.realpathSync(target);
   const root = stat.isDirectory() ? target : path.dirname(target);
   const filesystem = new Filesystem({ path: root, key: resolveKeySettings().key });
   await filesystem.start();

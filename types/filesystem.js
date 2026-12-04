@@ -162,11 +162,25 @@ class Filesystem extends Store {
   }
 
   get leaves () {
-    const self = this;
-    return self.files.map(f => {
-      const content = self.readFile(f);
-      if (!content) return null;
-      const hash = Hash256.digest(content);
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    return this.files.map(f => {
+      const resolved = this._resolveContained(f);
+      const safe = resolved && this._nofollowContained(resolved, { mustExist: true });
+      if (!safe) return null;
+      let fd;
+      let hash;
+      try {
+        if (!fs.lstatSync(safe).isFile()) return null;
+        fd = fs.openSync(safe, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        const digest = require('crypto').createHash('sha256');
+        let count;
+        while ((count = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) digest.update(chunk.subarray(0, count));
+        hash = digest.digest('hex');
+      } catch {
+        return null;
+      } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+      }
       const key = [f, hash].join(':');
       return Hash256.digest(key);
     }).filter(leaf => leaf !== null);
@@ -520,6 +534,8 @@ class Filesystem extends Store {
 
     this.touchDir(this.path); // ensure exists
 
+    this.settings.path = fs.realpathSync(this.path);
+
     // Load from disk
     await this._loadFromDisk();
 
@@ -627,7 +643,7 @@ class Filesystem extends Store {
     }
     if (!stat.isDirectory()) throw new Error(`${rel} is not a file or directory`);
     const dest = this._resolveContained(rel);
-    if (!dest) throw new Error('path escapes filesystem root');
+    if (!dest || !this._nofollowContained(dest)) throw new Error('path escapes filesystem root');
     mkdirp.sync(dest);
     const names = fs.readdirSync(from);
     for (let i = 0; i < names.length; i++) {
@@ -660,6 +676,11 @@ class Filesystem extends Store {
       if (!rel) rel = '.';
     } else {
       rel = path.basename(resolved);
+      const from = fs.realpathSync(resolved);
+      const relative = path.relative(from, path.resolve(this.path, rel));
+      if (stat.isDirectory() && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) {
+        throw new Error('cannot copy a directory into itself');
+      }
       this._copyRaw(resolved, rel);
     }
     const stagedName = opts.directoryName || (rel === '.' ? path.basename(this.path) : path.basename(resolved));
@@ -670,6 +691,7 @@ class Filesystem extends Store {
       chunkBytes: opts.chunkBytes,
       maxDocumentBytes: opts.maxDocumentBytes
     });
+    this._notePublishedName(rel);
     this._stagedRoot = library.directory.merkleRootHex;
     this._stagedPath = rel;
     this._stagedName = stagedName;
