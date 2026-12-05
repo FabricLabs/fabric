@@ -1710,8 +1710,8 @@ function prepareHashlockWithdrawalPsbt (opts = {}) {
     address: vaultAddress,
     leaves: publicLeaves || leaves.map(leafPublicView),
     signingNotes: witnessShape === 'preimage+sig'
-      ? 'Witness: <schnorr_sig> <preimage32> <script> <controlBlock>. Sign then finalizeHashlockPsbt.'
-      : 'Witness: <preimage32> <script> <controlBlock>. Call finalizeHashlockPsbt with preimage (no co-signer).'
+      ? 'Witness: [schnorr_sig] [preimage32] [script] [controlBlock]. Sign then finalizeHashlockPsbt.'
+      : 'Witness: [preimage32] [script] [controlBlock]. Call finalizeHashlockPsbt with preimage (no co-signer).'
   };
 }
 

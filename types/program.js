@@ -1788,13 +1788,13 @@ const {
   inlineScript
 } = programScriptSource;
 
-const USAGE = [
-  'Usage: fabric run <file.script>',
+const RUN_USAGE_TEXT = [
+  'Usage: fabric run FILE.script',
   '',
   'Run a .script ARC definition. This is the only streaming CLI command.',
   'shell and chat open the TUI. fabric setup is an interactive CLI command.',
   '',
-  '  echo "OP_VERIFY_MESSAGE <pubkey>" | fabric run examples/localVerifier.script',
+  '  echo "OP_VERIFY_MESSAGE PUBKEY" | fabric run examples/localVerifier.script',
   ''
 ].join('\n');
 
@@ -2159,12 +2159,12 @@ async function runCli (argv, io) {
   const stdin = (io && io.stdin) || process.stdin;
   const args = (argv || []).filter((arg) => arg !== '--');
   if (args.includes('-h') || args.includes('--help')) {
-    out.write(USAGE);
+    out.write(RUN_USAGE_TEXT);
     return 0;
   }
   const file = args.find((arg) => arg && !String(arg).startsWith('-'));
   if (!file) {
-    err.write(USAGE);
+    err.write(RUN_USAGE_TEXT);
     return 1;
   }
   const loaded = loadProgramFile(file);
@@ -2176,7 +2176,8 @@ async function runCli (argv, io) {
 }
 
 return {
-  USAGE,
+  USAGE: RUN_USAGE_TEXT,
+  RUN_USAGE_TEXT,
   parseScript,
   renderScript,
   scriptMessage,

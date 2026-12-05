@@ -256,6 +256,8 @@ function upsertFabricHomeEnv (values, opts = {}) {
       throw new Error(`${key} is secret material; it is not written to ${HOME_ENV_FILENAME}`);
     }
     if (val == null || val === '') {
+      // Drop cleared keys from the written env file (not a prototype delete).
+      // eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- HOME_ENV_KEYS allowlist
       delete merged[key];
     } else {
       merged[key] = String(val);

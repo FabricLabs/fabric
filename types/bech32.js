@@ -377,7 +377,9 @@ Bech32.decodeSegwitAddress = decodeSegwitAddress;
 // ---------------------------------------------------------------------------
 
 /** @private */
-const INVOICE_GENERATOR = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+// Decimal forms of the BIP173 generator constants (same IEEE-754 values as the
+// usual hex literals; avoids PMD InaccurateNumericLiteral on 0x1ea119fa).
+const INVOICE_GENERATOR = [996825010, 642813549, 513874426, 1027748829, 705979059];
 /**
  * Longest invoice accepted (BOLT11 has no limit; this bounds the work).
  * @private
@@ -395,7 +397,7 @@ function invoicePolymod (values) {
   let chk = 1;
   for (const v of values) {
     const top = chk >>> 25;
-    chk = ((chk & 0x1ffffff) << 5) ^ v;
+    chk = ((chk & 33554431) << 5) ^ v; // 0x1ffffff
     for (let i = 0; i < 5; i++) if ((top >>> i) & 1) chk ^= INVOICE_GENERATOR[i];
   }
   return chk >>> 0;

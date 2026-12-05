@@ -422,6 +422,30 @@ describe('@fabric/core/types/chain', function () {
       assert.strictEqual(early.tip, parsed.blockHash);
       assert.strictEqual(early.chainwork, proof.toString(10));
       assert.strictEqual(early.document().content.paid, undefined);
+      // Constructor coerces non-objects to {}, so plant them after build to
+      // cover `_boundProofOfWork`'s non-object branch.
+      for (const data of ['payload', 7, true]) {
+        const typed = new Block({
+          id: parsed.blockHash,
+          parent: null,
+          merkleRoot: parsed.merkleRootHex,
+          bits: parsed.bits,
+          nonce: parsed.nonce,
+          timestamp: parsed.time,
+          version: parsed.version,
+          headerHex: hex,
+          data: {}
+        });
+        typed._state.data = data;
+        assert.strictEqual(typed.validate({
+          consensus: 'pow',
+          bits: parsed.bits,
+          headerHex: hex
+        }).ok, false);
+        const fresh = new Chain({ network: 'mainnet' });
+        await assert.rejects(() => fresh.append(typed), /does not commit to this block/);
+        assert.strictEqual(fresh.chainwork, '0');
+      }
     });
 
     it('replays recorded playnet and apply() blocks whose id is their own content id', async function () {

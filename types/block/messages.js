@@ -739,7 +739,7 @@ function runCli (argv = [], io = {}) {
 
   if (action === 'help' || action === '-h' || action === '--help') {
     out.write([
-      'Usage: node types/block/messages.js <collect|replay|verify> [file ...]',
+      'Usage: node types/block/messages.js collect|replay|verify [file ...]',
       '',
       '  collect  Ingest AMP hex / JSON / JSONL into a FabricMessageCollection.',
       '  replay   Parse each stored frame and print hash, type, appType.',
