@@ -1406,7 +1406,11 @@ so values of different types or contents never commit alike.</li>
 fields: <code>u8</code> tag, then for numbers a <code>f64</code>, for strings (UTF-8) and bytes a
 <code>u32</code> length and the payload, for arrays a <code>u32</code> count and each item, for
 objects a <code>u32</code> count and each key (as a string, in sorted order) and value.
-<code>undefined</code> and non-finite numbers encode as null.</p>
+<code>undefined</code> and non-finite numbers encode as null. Two forms keep values
+apart that the others would merge: a bigint is its own tag with its
+decimal digits (never rounded to a double, never equal to a number), and a
+string with an unpaired surrogate, which UTF-8 cannot carry, is its own
+tag with its UTF-16 code units (big-endian).</p>
 </dd>
 <dt><a href="#plainTip">plainTip(tip, [scriptBytes])</a> ⇒ <code>string</code> | <code>null</code></dt>
 <dd><p>The run&#39;s tip, committed like a stack item.</p>
@@ -2741,6 +2745,7 @@ the TUI.
         * [._sessionRequiresPaymentProof(session)](#module_functions/cliDocumentExchange..CliDocumentExchange+_sessionRequiresPaymentProof) ⇒ <code>boolean</code>
         * [.verifyL1PaymentForSession(session, txid)](#module_functions/cliDocumentExchange..CliDocumentExchange+verifyL1PaymentForSession) ⇒ <code>Promise.&lt;Object&gt;</code>
         * [.market()](#module_functions/cliDocumentExchange..CliDocumentExchange+market) ⇒ <code>Object</code> \| <code>null</code>
+        * [.transactionConfirmations(txid)](#module_functions/cliDocumentExchange..CliDocumentExchange+transactionConfirmations) ⇒ <code>Promise.&lt;number&gt;</code>
         * [.refreshMarketTip()](#module_functions/cliDocumentExchange..CliDocumentExchange+refreshMarketTip) ⇒ <code>Promise.&lt;(number\|null)&gt;</code>
         * [.exchangeListings(id, [seller])](#module_functions/cliDocumentExchange..CliDocumentExchange+exchangeListings) ⇒ <code>Array.&lt;Object&gt;</code>
         * [.claimWatch([sessionKey])](#module_functions/cliDocumentExchange..CliDocumentExchange+claimWatch) ⇒ <code>Promise.&lt;ExchangeResult&gt;</code>
@@ -2770,6 +2775,7 @@ the TUI.
     * [._sessionRequiresPaymentProof(session)](#module_functions/cliDocumentExchange..CliDocumentExchange+_sessionRequiresPaymentProof) ⇒ <code>boolean</code>
     * [.verifyL1PaymentForSession(session, txid)](#module_functions/cliDocumentExchange..CliDocumentExchange+verifyL1PaymentForSession) ⇒ <code>Promise.&lt;Object&gt;</code>
     * [.market()](#module_functions/cliDocumentExchange..CliDocumentExchange+market) ⇒ <code>Object</code> \| <code>null</code>
+    * [.transactionConfirmations(txid)](#module_functions/cliDocumentExchange..CliDocumentExchange+transactionConfirmations) ⇒ <code>Promise.&lt;number&gt;</code>
     * [.refreshMarketTip()](#module_functions/cliDocumentExchange..CliDocumentExchange+refreshMarketTip) ⇒ <code>Promise.&lt;(number\|null)&gt;</code>
     * [.exchangeListings(id, [seller])](#module_functions/cliDocumentExchange..CliDocumentExchange+exchangeListings) ⇒ <code>Array.&lt;Object&gt;</code>
     * [.claimWatch([sessionKey])](#module_functions/cliDocumentExchange..CliDocumentExchange+claimWatch) ⇒ <code>Promise.&lt;ExchangeResult&gt;</code>
@@ -2886,6 +2892,18 @@ the CLI library.
 
 **Kind**: instance method of [<code>CliDocumentExchange</code>](#module_functions/cliDocumentExchange..CliDocumentExchange)  
 **Returns**: <code>Object</code> \| <code>null</code> - `services/market` instance, or null without a Peer  
+<a name="module_functions/cliDocumentExchange..CliDocumentExchange+transactionConfirmations"></a>
+
+#### cliDocumentExchange.transactionConfirmations(txid) ⇒ <code>Promise.&lt;number&gt;</code>
+Confirmations of a transaction, from this CLI's bitcoind (0 when unknown
+or unconfirmed). Tries the node's index, then the wallet.
+
+**Kind**: instance method of [<code>CliDocumentExchange</code>](#module_functions/cliDocumentExchange..CliDocumentExchange)  
+
+| Param | Type |
+| --- | --- |
+| txid | <code>string</code> | 
+
 <a name="module_functions/cliDocumentExchange..CliDocumentExchange+refreshMarketTip"></a>
 
 #### cliDocumentExchange.refreshMarketTip() ⇒ <code>Promise.&lt;(number\|null)&gt;</code>
@@ -14192,7 +14210,9 @@ Seller: answer an open with terms, and emit the ciphertexts to deliver.
 
 ### documentExchange.redeliver() ⇒ <code>Object</code>
 Seller: resend ciphertexts a connection refused. On the free rail the
-secret follows once every blob has gone out.
+secret follows once every blob has gone out. A credit exchange that
+revealed (or completed) with a blob still unsent resends only the blob:
+no second reveal, and its settlement state does not change.
 
 **Kind**: instance method of [<code>DocumentExchange</code>](#DocumentExchange)  
 <a name="DocumentExchange+receiveFunded"></a>
@@ -30867,7 +30887,7 @@ methods (`createInvoice`, `pay`, optional `callRpc`).
         * [.purchasePlan(want, planned)](#Market+purchasePlan) ⇒ <code>Promise.&lt;Array.&lt;Object&gt;&gt;</code>
         * [.openSession(want, offer, blobIndexes, blobTotal)](#Market+openSession) ⇒ <code>Object</code> \| <code>null</code>
         * [.confirm(settlementId, [txid])](#Market+confirm) ⇒ <code>Object</code>
-        * [.buildRefund(settlementId)](#Market+buildRefund) ⇒ <code>Promise.&lt;{ok: boolean, error: (string\|undefined), psbtBase64: (string\|undefined), txHex: (string\|null\|undefined), txid: (string\|null\|undefined)}&gt;</code>
+        * [.buildRefund(settlementId, [opts])](#Market+buildRefund) ⇒ <code>Promise.&lt;{ok: boolean, error: (string\|undefined), psbtBase64: (string\|undefined), txHex: (string\|null\|undefined), txid: (string\|null\|undefined)}&gt;</code>
         * [.refundConfirmed(settlementId, [opts])](#Market+refundConfirmed) ⇒ <code>Object</code> \| <code>null</code>
         * [.claimObserved(settlementId, opts)](#Market+claimObserved) ⇒ <code>Object</code> \| <code>null</code>
         * [.observeTransaction(txHex, [opts])](#Market+observeTransaction) ⇒ <code>Array.&lt;Object&gt;</code>
@@ -31116,7 +31136,7 @@ channel fulfil.
 
 <a name="Market+buildRefund"></a>
 
-### market.buildRefund(settlementId) ⇒ <code>Promise.&lt;{ok: boolean, error: (string\|undefined), psbtBase64: (string\|undefined), txHex: (string\|null\|undefined), txid: (string\|null\|undefined)}&gt;</code>
+### market.buildRefund(settlementId, [opts]) ⇒ <code>Promise.&lt;{ok: boolean, error: (string\|undefined), psbtBase64: (string\|undefined), txHex: (string\|null\|undefined), txid: (string\|null\|undefined)}&gt;</code>
 Build the buyer refund for a funded L1 session (refund leaf, after the
 locktime). Signs with `settings.refundPrivateKey`, or the Peer key when
 it is the HTLC's buyer refund key; otherwise returns the PSBT only.
@@ -31124,9 +31144,12 @@ Emits `refundReady` `{ session, psbtBase64, txHex, txid }`.
 
 **Kind**: instance method of [<code>Market</code>](#Market)  
 
-| Param | Type |
-| --- | --- |
-| settlementId | <code>string</code> | 
+| Param | Type | Description |
+| --- | --- | --- |
+| settlementId | <code>string</code> |  |
+| [opts] | <code>Object</code> | this refund's own parameters (default: settings) |
+| [opts.destinationAddress] | <code>string</code> | instead of `settings.refundAddress` |
+| [opts.feeSats] | <code>number</code> | instead of `settings.refundFeeSats` |
 
 <a name="Market+refundConfirmed"></a>
 
@@ -35976,7 +35999,11 @@ Typed binary encoding of one stack value, big-endian like message body
 fields: `u8` tag, then for numbers a `f64`, for strings (UTF-8) and bytes a
 `u32` length and the payload, for arrays a `u32` count and each item, for
 objects a `u32` count and each key (as a string, in sorted order) and value.
-`undefined` and non-finite numbers encode as null.
+`undefined` and non-finite numbers encode as null. Two forms keep values
+apart that the others would merge: a bigint is its own tag with its
+decimal digits (never rounded to a double, never equal to a number), and a
+string with an unpaired surrogate, which UTF-8 cannot carry, is its own
+tag with its UTF-16 code units (big-endian).
 
 **Kind**: global function  
 

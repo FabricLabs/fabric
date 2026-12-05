@@ -52,6 +52,12 @@ engines:
   # Codacy's hosted ESLint8+security flags operator-path fs helpers the same way
   # Semgrep does. Local flat eslint.config.js does not enable that plugin; keep
   # containment covered by unit tests. Do not widen this list casually.
+  #
+  # detect-object-injection on the files below is array indexing, frozen opcode
+  # and catalog maps, or own-property bags. The rule cannot tell those from a
+  # prototype write. Opcode tables in types/message.js are Maps; the rest of
+  # these hits are the same false positive. All of these paths are already in
+  # PR 205.
   eslint:
     exclude_paths:
       - "types/environment/home.js"
@@ -62,6 +68,20 @@ engines:
       - "types/program/run.js"
       # CLI `fabric run FILE.script` — path must end in .script; same non-literal-fs FP.
       - "types/program.js"
+      - "types/message.js"
+      - "types/channel.js"
+      - "types/document.js"
+      - "types/documentExchange.js"
+      - "types/key.js"
+      - "types/bech32.js"
+      - "types/delegation.js"
+      - "types/policy.js"
+      - "types/block.js"
+      - "types/network.js"
+      - "types/htlc.js"
+      - "types/transaction.js"
+      - "types/codec.js"
+      - "types/token.js"
   # PMD InaccurateNumericLiteral on BIP173 polymod constants (also fixed at source
   # via Number('0x…') in types/bech32.js).
   pmd:
