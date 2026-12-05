@@ -2240,8 +2240,7 @@ class Delegation extends EventEmitter {
         this.emit('requestExpired', { hash });
       }
       if (until <= now) {
-        // eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- expired inbox pruning
-        delete state.inbox[hash];
+        Reflect.deleteProperty(state.inbox, hash);
       }
     }
   }

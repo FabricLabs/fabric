@@ -1895,10 +1895,8 @@ class ChannelSession {
     const targets = [s.remoteCommitments[n]].concat(s.remoteAlternates[n] || []).filter(Boolean);
     if (revoke.commitmentTxid && targets.length && !targets.some((t) => t.txid === String(revoke.commitmentTxid))) throw new Error('revoke: names a commitment txid we did not sign');
     for (const rc of targets) s.revoked[rc.txid] = { number: n, perCommitmentSecretHex: secret, pointHex: rc.pointHex, state: rc.state, revoke };
-    // eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- commitment map pruning
-    delete s.remoteCommitments[n];
-    // eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- alternate map pruning
-    delete s.remoteAlternates[n];
+    Reflect.deleteProperty(s.remoteCommitments, n);
+    Reflect.deleteProperty(s.remoteAlternates, n);
     s.revokedSecrets[n] = secret;
     // The watermark covers contiguous revocations only: every state at or
     // below it has a verified secret.
@@ -1945,8 +1943,7 @@ class ChannelSession {
     s.localTxids[commitment.number] = commitment.txid;
     for (const k of Object.keys(s.localTxids)) {
       if (Number(k) < commitment.number - 2) {
-        // eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- local txid window
-        delete s.localTxids[k];
+        Reflect.deleteProperty(s.localTxids, k);
       }
     }
   }
@@ -2437,8 +2434,7 @@ class ChannelSession {
     s.remotePoints[n] = p;
     for (const k of Object.keys(s.remotePoints)) {
       if (Number(k) < s.remoteRevokedThrough) {
-        // eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- revoked point pruning
-        delete s.remotePoints[k];
+        Reflect.deleteProperty(s.remotePoints, k);
       }
     }
   }

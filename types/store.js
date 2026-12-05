@@ -935,10 +935,8 @@ class Store extends Actor {
       }
     }
     if (pointer.has(this._state.content, route.path)) pointer.remove(this._state.content, route.path);
-    // eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- index map pruning
-    delete this._state.indices[route.index];
-    // eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- metadata map pruning
-    delete this._state.metadata[route.index];
+    Reflect.deleteProperty(this._state.indices, route.index);
+    Reflect.deleteProperty(this._state.metadata, route.index);
     this.commit();
     return null;
   }

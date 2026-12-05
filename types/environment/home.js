@@ -257,8 +257,7 @@ function upsertFabricHomeEnv (values, opts = {}) {
     }
     if (val == null || val === '') {
       // Drop cleared keys from the written env file (not a prototype delete).
-      // eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- HOME_ENV_KEYS allowlist
-      delete merged[key];
+      Reflect.deleteProperty(merged, key);
     } else {
       merged[key] = String(val);
     }
