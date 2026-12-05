@@ -3380,8 +3380,11 @@ class CliDocumentExchange {
    * The market agent behind `/buy`: one per CLI, sharing its offer book and
    * Peer. It opens each document exchange (free, HTLC, channel, or credit
    * rail), checks every chunk as it arrives, and assembles the document.
-   * Paid exchanges wait for the host to fund their HTLC (`fundingRequired`;
-   * pay, then `/confirm <settlementId> <txid>`). Assembled documents go into
+   * On the L1 (htlc) rail a paid exchange waits for the host to fund its
+   * HTLC (`fundingRequired`; pay, then `/confirm <settlementId> <txid>`).
+   * Other paid rails need no `/confirm`: a channel exchange pays by channel
+   * HTLC, and a credit exchange opens the blobs first and then pays by
+   * channel transfer. Assembled documents go into
    * the CLI library.
    * @returns {Object|null} `services/market` instance, or null without a Peer
    */

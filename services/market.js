@@ -833,7 +833,9 @@ class Market extends Service {
    * @param {Object} [opts]
    * @param {number} [opts.blobTotal] Known blob count (else the first offer's).
    * @param {number} [opts.maxSats] Per-document cap (defaults to `perPlanMaxSats`);
-   * `0` buys from free listings only and spends nothing.
+   * `0` buys from free listings only and spends nothing. Omitting it does not
+   * mean free only, even when `perPlanMaxSats` is 0: the plan may then spend
+   * the remaining budget (`planCap`). Pass `maxSats: 0` for free-only buys.
    * @param {string} [opts.sha256Hex] SHA-256 of the plaintext from a source
    * the buyer already trusts (a signed revision, a pinned hash). An exchange
    * proves only that the seller's committed ciphertext opens; without this

@@ -2499,9 +2499,25 @@ function verifyContractBlockRun (artifacts, fail) {
   const published = block.block || block;
   const claim = block.claim || (published && published.claim) || null;
   if (!claim || !Witness.verifyArtifact(claim, worker)) return fail('contract block is not signed by the accused');
+  const parent = block.parent;
+  const scriptHex = parent && parent.content && parent.content.scriptHex;
+  if (typeof scriptHex !== 'string' || !scriptHex) return fail('parent has no program');
+  const kind = parent.content.kind === 'tapscript' ? 'tapscript' : 'bitcoin-script';
+  let parentProgramHash;
+  try {
+    const Program = require('./program');
+    const prog = Program.from({ language: kind, source: scriptHex });
+    if (!prog.compile().ok) return fail('parent program did not compile');
+    parentProgramHash = String(prog.programHash).toLowerCase();
+  } catch (err) {
+    return fail('parent program did not compile');
+  }
+  if (parentProgramHash !== programHash) return fail('programHash is not the parent program');
   let expected;
   try {
-    expected = Contract.blockClaimBody({ parent: block.parent, block: published, programHash, runCommitmentHex: claimed });
+    // The commitment in the signature is the block's own, never the value
+    // the proof names. A random claimed hash cannot mint a new offence.
+    expected = Contract.blockClaimBody({ parent, block: published, programHash });
   } catch (err) {
     return fail(err.message);
   }
@@ -2509,6 +2525,9 @@ function verifyContractBlockRun (artifacts, fail) {
     if (String(claim[field] || '').toLowerCase() !== String(expected[field]).toLowerCase()) {
       return fail(`signed claim does not match the block (${field})`);
     }
+  }
+  if (String(expected.runCommitmentHex).toLowerCase() !== claimed) {
+    return fail('claimed run is not the block\'s own run commitment');
   }
   const verdict = Contract.verifyBlock({
     parent: block.parent,

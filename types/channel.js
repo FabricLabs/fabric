@@ -3091,10 +3091,18 @@ class ChannelSession {
       // Exits are not exported: rebuild the last countersigned state's,
       // rooted here (every earlier state is revoked).
       const ls = s._state.lastSigned;
+      let c = null;
       try {
-        const c = s._buildLocal(cloneHtlcs(ls.htlcs), ls.number, ls, ls.feeSats);
-        if (c.txid === ls.txid) s._recordExit(ls.number, c, ls.sig);
+        c = s._buildLocal(cloneHtlcs(ls.htlcs), ls.number, ls, ls.feeSats);
       } catch (_) { /* advisory */ }
+      if (c && c.txid === ls.txid) s._recordExit(ls.number, c, ls.sig);
+      else if (c && Array.isArray(ls.htlcs) && ls.htlcs.length) {
+        // A snapshot exported before HTLC claim leaves committed to the
+        // preimage size: its countersigned commitment no longer rebuilds,
+        // so it would restore with no exit. Refuse it; settle or fail its
+        // HTLCs (or close the channel) on the old version, then upgrade.
+        throw new Error('channel snapshot has HTLCs under the old claim script: settle them before upgrading');
+      }
     }
     return s;
   }

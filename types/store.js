@@ -709,6 +709,15 @@ class Store extends Actor {
         if (raw === undefined || raw === null) return null;
         const value = decodePersisted(raw);
         const info = await this.getDataInfo(value);
+        // A write may have filled this key while the read awaited: keep it
+        // rather than restoring the older database snapshot.
+        let current;
+        try {
+          current = pointer.get(this._state.content, route.path);
+        } catch (_) {
+          current = undefined;
+        }
+        if (current !== undefined) return current;
         this._state.metadata[route.index] = info;
         this._state.indices[route.index] = route.pointer;
         setContent(this._state.content, route.path, value);

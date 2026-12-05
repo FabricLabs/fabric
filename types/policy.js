@@ -1063,6 +1063,11 @@ function normalizeLeaf (raw = {}) {
   const kind = String((raw && raw.kind) || 'script').toLowerCase();
   if (kind === 'hashlock') {
     if (raw.commitmentHex || raw.runCommitmentHex || raw.paymentHashHex) {
+      // A public view keeps the size check in `meta`: rebuild it too.
+      const metaBytes = raw.meta && raw.meta.preimageBytes;
+      if (raw.preimageBytes == null && metaBytes != null) {
+        return buildHashlockLeaf(Object.assign({}, raw, { preimageBytes: metaBytes }));
+      }
       return buildHashlockLeaf(raw);
     }
     // Rehydrate from compiled hex (wallet UI round-trip).
@@ -1104,6 +1109,7 @@ function leafPublicView (l) {
     keys: l.keys,
     commitmentHex: l.commitmentHex || (l.meta && l.meta.commitmentHex) || null,
     pubkeyHex: l.pubkeyHex || (l.meta && l.meta.pubkeyHex) || null,
+    preimageBytes: l.preimageBytes != null ? l.preimageBytes : ((l.meta && l.meta.preimageBytes) != null ? l.meta.preimageBytes : null),
     witnessShape: l.witnessShape || null,
     meta: l.meta || null
   };
@@ -1657,6 +1663,7 @@ function prepareHashlockWithdrawalPsbt (opts = {}) {
           after: l.after,
           commitmentHex: l.commitmentHex,
           pubkeyHex: l.pubkeyHex,
+          preimageBytes: l.preimageBytes,
           witnessShape: l.witnessShape,
           meta: l.meta
         });

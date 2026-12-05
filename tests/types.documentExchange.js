@@ -357,7 +357,10 @@ describe('@fabric/core/types/documentExchange', function () {
       assert.deepStrictEqual([out.ok, out.undelivered], [true, []]);
       assert.strictEqual(m.seller.status, 'revealed', 'settlement state unchanged');
       assert.strictEqual(reveals(), before, 'no second reveal');
-      for (const d of m.deliveries) m.buyer.receiveBlob(d);
+      // Only frames the connection accepted reach the buyer.
+      const accepted = m.deliveries.filter((d) => d.sent !== false);
+      assert.strictEqual(accepted.filter((d) => d.index === 1).length, 1, 'index 1 was resent');
+      for (const d of accepted) assert.ok(m.buyer.receiveBlob(d).ok);
       assert.ok(m.buyer.receiveSecret({ reveal: m.toBuyer.find((b) => b.type === DocumentExchange.TYPES.REVEAL) }).ok);
       assert.strictEqual(m.buyer.status, 'complete');
     });

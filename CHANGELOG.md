@@ -1,6 +1,10 @@
 # `@fabric/core` Changelog
 Recent changes to Fabric Core.
 
+## 2026-12-05
+- **Upgrade note: channel snapshots with HTLCs.** HTLC claim leaves now check the preimage size, which changes the commitment script. `ChannelSession.import` refuses a snapshot whose last countersigned state holds HTLCs and no longer rebuilds; settle or fail those HTLCs (or close the channel) on the earlier version before upgrading. Snapshots without HTLCs import as before.
+- **Review fixes (PR 205).** `peer:session` events carry `transportBound: true` (both only fire after the Noise binding check). A Lightning seller keeps its exchange row while settlement listeners run, and an imported seller exchange that already revealed re-signs its reveal so it can resend it. A store read no longer replaces a value written while it awaited the database. Hashlock leaves keep `preimageBytes` through `leafPublicView` and `prepareHashlockWithdrawalPsbt`. The delegation inbox reads its clock through a persisted, never-decreasing watermark, so a clock moved back cannot re-admit a pruned request.
+
 ## 2026-12-04
 - **Encrypted stores keep reading values written under the old key.** `FabricShell` now encrypts its store with the Peer's Fabric key rather than `settings.key` itself; `Store.encryptedSettings({ legacyKey })` decodes anything the current key cannot open with the earlier key and re-encrypts it on read, so an unchanged configuration loses no data.
 - **Refused ciphertexts are redelivered, not lost.** A seller whose connection refuses a `DOCUMENT_EXCHANGE_BLOB` keeps it pending (`DocumentExchange#undelivered`), emits `documentExchangeUndelivered`, and does not reveal a free exchange until `Peer#redeliverDocumentExchange` sends it.

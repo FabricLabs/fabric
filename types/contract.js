@@ -2259,6 +2259,7 @@ function proposeContractBlock (opts) {
 /**
  * @param {Object} opts `{ parent, block, programHash, runCommitmentHex? }`
  * @returns {Object} unsigned `ContractBlockClaim` body
+ * @private
  */
 function contractBlockClaimBody (opts) {
   const Witness = require('./witness');
@@ -2289,6 +2290,7 @@ function contractBlockClaimBody (opts) {
  * @param {Object} opts
  * @param {Buffer|string} priv32
  * @returns {Object}
+ * @private
  */
 function signContractBlock (opts, priv32) {
   const Witness = require('./witness');

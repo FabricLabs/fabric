@@ -4401,7 +4401,9 @@ class Peer extends Service {
       address: connAddress,
       id: peerId,
       publicKey: signerPubkeyHex,
-      direction: 'inbound'
+      direction: 'inbound',
+      // Only reached after `_checkSessionNoiseBinding` accepted the frame.
+      transportBound: true
     });
 
     // Send session open event
@@ -4486,7 +4488,9 @@ class Peer extends Service {
       address: origin.name,
       id: openPeerId,
       publicKey: signerPubkeyHex,
-      direction: 'outbound'
+      direction: 'outbound',
+      // Only reached after `_checkSessionNoiseBinding` accepted the frame.
+      transportBound: true
     });
     return this;
   }
@@ -6353,9 +6357,14 @@ class Peer extends Service {
     if (!row || row.role !== 'seller') return { ok: false, error: 'unknown exchange' };
     const settledBefore = row.exchange.status === 'complete';
     row.lastSendOk = undefined;
+    // Kept while settlement runs: a state listener that opens another
+    // exchange triggers the admission sweep before settleLightning returns.
+    const keptBefore = row.keep;
+    row.keep = true;
     try {
       row.exchange.settleLightning();
     } catch (err) {
+      row.keep = keptBefore;
       return { ok: false, error: err.message };
     }
     // Settled either way; a refused write is reported, and the row (with its

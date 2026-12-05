@@ -137,9 +137,15 @@ describe('@fabric/core/types/store (key change)', function () {
       let release;
       const gate = new Promise((resolve) => { release = resolve; });
       after._enqueueWrite('/secrets/hold', () => gate);
+      // Release the write only once the read has captured the legacy value
+      // (it then asks to migrate it); the migration itself waits on the gate.
+      let captured;
+      const legacyRead = new Promise((resolve) => { captured = resolve; });
+      const migrate = after._migrateLegacySecret.bind(after);
+      after._migrateLegacySecret = (...args) => { captured(); return migrate(...args); };
       const read = after._getEncrypted('/secret');
       const write = after._setEncrypted('/secret', 'newer');
-      for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+      await legacyRead;
       release();
       assert.strictEqual(String(await read), 'kept', 'the read returns what it read');
       await write;

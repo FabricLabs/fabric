@@ -145,7 +145,8 @@ class Transaction extends Actor {
  *   hex, and each item (and the tip) commits exactly as the earlier encoder
  *   committed it, so existing script blocks replay to the same digest.
  * - Any other item is a tag byte plus its payload ({@link encodeStackValue}),
- *   so values of different types or contents never commit alike.
+ *   so values of different types or contents commit apart, except that
+ *   `undefined` and non-finite numbers all encode as null and commit alike.
  * @param {Array} stack
  * @param {boolean} [scriptBytes] the stack belongs to a Bitcoin Script VM
  * @returns {Array<string>}

@@ -935,10 +935,6 @@ A bits value that is not a compact target is zero work.</p>
 <dd></dd>
 <dt><a href="#proposeContractBlock">proposeContractBlock(opts)</a> ⇒ <code>Object</code></dt>
 <dd></dd>
-<dt><a href="#contractBlockClaimBody">contractBlockClaimBody(opts)</a> ⇒ <code>Object</code></dt>
-<dd></dd>
-<dt><a href="#signContractBlock">signContractBlock(opts, priv32)</a> ⇒ <code>Object</code></dt>
-<dd></dd>
 <dt><a href="#verifyContractBlock">verifyContractBlock(opts)</a> ⇒ <code>Object</code></dt>
 <dd></dd>
 <dt><a href="#normalizeReaders">normalizeReaders(readers)</a> ⇒ <code>Array.&lt;string&gt;</code></dt>
@@ -1396,7 +1392,8 @@ bytes, in one typed binary layout (no JSON or text forms):</p>
 hex, and each item (and the tip) commits exactly as the earlier encoder
 committed it, so existing script blocks replay to the same digest.</li>
 <li>Any other item is a tag byte plus its payload (<a href="#encodeStackValue">encodeStackValue</a>),
-so values of different types or contents never commit alike.</li>
+so values of different types or contents commit apart, except that
+<code>undefined</code> and non-finite numbers all encode as null and commit alike.</li>
 </ul>
 </dd>
 <dt><a href="#itemHex">itemHex(item, [scriptBytes])</a> ⇒ <code>string</code></dt>
@@ -2886,8 +2883,11 @@ Verify txid pays session.paymentAddress for at least amountSats.
 The market agent behind `/buy`: one per CLI, sharing its offer book and
 Peer. It opens each document exchange (free, HTLC, channel, or credit
 rail), checks every chunk as it arrives, and assembles the document.
-Paid exchanges wait for the host to fund their HTLC (`fundingRequired`;
-pay, then `/confirm <settlementId> <txid>`). Assembled documents go into
+On the L1 (htlc) rail a paid exchange waits for the host to fund its
+HTLC (`fundingRequired`; pay, then `/confirm <settlementId> <txid>`).
+Other paid rails need no `/confirm`: a channel exchange pays by channel
+HTLC, and a credit exchange opens the blobs first and then pays by
+channel transfer. Assembled documents go into
 the CLI library.
 
 **Kind**: instance method of [<code>CliDocumentExchange</code>](#module_functions/cliDocumentExchange..CliDocumentExchange)  
@@ -30999,7 +30999,7 @@ Register a document to acquire.
 | documentId | <code>string</code> |  |
 | [opts] | <code>Object</code> |  |
 | [opts.blobTotal] | <code>number</code> | Known blob count (else the first offer's). |
-| [opts.maxSats] | <code>number</code> | Per-document cap (defaults to `perPlanMaxSats`); `0` buys from free listings only and spends nothing. |
+| [opts.maxSats] | <code>number</code> | Per-document cap (defaults to `perPlanMaxSats`); `0` buys from free listings only and spends nothing. Omitting it does not mean free only, even when `perPlanMaxSats` is 0: the plan may then spend the remaining budget (`planCap`). Pass `maxSats: 0` for free-only buys. |
 | [opts.sha256Hex] | <code>string</code> | SHA-256 of the plaintext from a source the buyer already trusts (a signed revision, a pinned hash). An exchange proves only that the seller's committed ciphertext opens; without this pin a seller could deliver other bytes under the requested id. With it, an assembled document that does not match is rejected (never stored) and its sellers penalized. |
 | [opts.seller] | <code>string</code> | Buy only from this seller (its id or address). |
 
@@ -34036,26 +34036,6 @@ A bits value that is not a compact target is zero work.
 | --- | --- |
 | opts | <code>Object</code> | 
 
-<a name="contractBlockClaimBody"></a>
-
-## contractBlockClaimBody(opts) ⇒ <code>Object</code>
-**Kind**: global function  
-**Returns**: <code>Object</code> - unsigned `ContractBlockClaim` body  
-
-| Param | Type | Description |
-| --- | --- | --- |
-| opts | <code>Object</code> | `{ parent, block, programHash, runCommitmentHex? }` |
-
-<a name="signContractBlock"></a>
-
-## signContractBlock(opts, priv32) ⇒ <code>Object</code>
-**Kind**: global function  
-
-| Param | Type |
-| --- | --- |
-| opts | <code>Object</code> | 
-| priv32 | <code>Buffer</code> \| <code>string</code> | 
-
 <a name="verifyContractBlock"></a>
 
 ## verifyContractBlock(opts) ⇒ <code>Object</code>
@@ -35973,7 +35953,8 @@ bytes, in one typed binary layout (no JSON or text forms):
   hex, and each item (and the tip) commits exactly as the earlier encoder
   committed it, so existing script blocks replay to the same digest.
 - Any other item is a tag byte plus its payload ([encodeStackValue](#encodeStackValue)),
-  so values of different types or contents never commit alike.
+  so values of different types or contents commit apart, except that
+  `undefined` and non-finite numbers all encode as null and commit alike.
 
 **Kind**: global function  
 

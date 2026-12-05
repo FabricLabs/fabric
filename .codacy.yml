@@ -31,8 +31,9 @@ engines:
       - "types/program/run.js"
       - "types/documentBook.js"
       - "types/store.js"
-      # Key wallet path is absolute()-normalized; Codacy still flags path.join-shaped
-      # construction. Local keystore tests cover containment.
+      # Key wallet paths: Key.loadIdentityFromWalletFile accepts only an
+      # absolute path with no NUL and reads it as given; it does not confine
+      # the path to the home directory (the caller chooses the wallet file).
       - "types/key.js"
   # Codacy Opengrep (Semgrep fork) may re-report the same path-construction patterns.
   opengrep:

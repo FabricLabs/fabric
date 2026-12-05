@@ -942,13 +942,23 @@ describe('Fabric VM', function () {
     assert.match(bare.reason, /not signed/);
     const otherHash = Contract.rejectBlock({ parent, block: forged, producer: producer.xOnly, programHash: 'bb'.repeat(32), claimedRunCommitmentHex: claimedRun, claim });
     assert.strictEqual(otherHash.ok, false, 'programHash is bound by the signature');
+    const falseStack = { patches: honest.patches.map((patch) => patch.path === '/stack' ? { op: patch.op, path: patch.path, value: ['03'] } : patch) };
+    const otherClaim = Contract.rejectBlock({
+      parent,
+      block: falseStack,
+      producer: producer.xOnly,
+      programHash: honest.run.programHash,
+      claimedRunCommitmentHex: claimedRun,
+      claim: Contract.signBlock({ parent, block: falseStack, programHash: honest.run.programHash }, producer.priv)
+    });
+    assert.strictEqual(otherClaim.ok, false, 'the claimed commitment must be the one on the block');
+    assert.match(otherClaim.reason, /own run commitment/);
     // The signed programHash must be the replayed program's, not any label.
     const label = 'cc'.repeat(32);
     const labelled = Contract.rejectBlock({ parent, block: forged, producer: producer.xOnly, programHash: label, claimedRunCommitmentHex: claimedRun, claim: Contract.signBlock({ parent, block: forged, programHash: label }, producer.priv) });
     assert.strictEqual(labelled.ok, false);
-    assert.match(labelled.reason, /replayed program/);
+    assert.match(labelled.reason, /parent program/);
     // A false stack signed with the honest commitment is still a wrong run.
-    const falseStack = { patches: honest.patches.map((patch) => patch.path === '/stack' ? { op: patch.op, path: patch.path, value: ['03'] } : patch) };
     const sameCommit = Contract.rejectBlock({ parent, block: falseStack, producer: producer.xOnly, programHash: honest.run.programHash, claim: Contract.signBlock({ parent, block: falseStack, programHash: honest.run.programHash }, producer.priv) });
     assert.strictEqual(sameCommit.ok, true, sameCommit.reason);
     assert.strictEqual(sameCommit.evidence, 'wrong-run');

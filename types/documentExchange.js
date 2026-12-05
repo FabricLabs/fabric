@@ -1238,6 +1238,11 @@ class DocumentExchange extends EventEmitter {
       reason: data.reason || null,
       history: Array.isArray(data.history) ? data.history.slice() : []
     });
+    // A seller that already revealed re-signs its reveal, so a settled
+    // exchange can resend it after a restart (`settleLightning`).
+    if (data.role === 'seller' && (data.status === 'revealed' || data.status === 'complete') && ex._state.terms && ex._state.secretHex && ex._priv) {
+      ex._lastReveal = createReveal({ terms: ex._state.terms, secretHex: ex._state.secretHex }, ex._priv);
+    }
     if (data.role === 'seller' && Array.isArray(data.undelivered) && data.undelivered.length) {
       const exchangeId = ex.exchangeId;
       const blobs = ex._state.open && Array.isArray(ex._state.open.blobs) ? ex._state.open.blobs : [];

@@ -2191,10 +2191,13 @@ class Delegation extends EventEmitter {
   /** @private */
   _receiveRequest (input, context) {
     return this._serial((state) => {
-      const read = delegation.readRequest(input, this._opts());
+      // One intake clock, never behind a time intake already used: a wall
+      // clock moved back cannot re-admit a request pruned at its deadline.
+      const now = this._intakeNow(state);
+      const read = delegation.readRequest(input, { now });
       if (!read.ok) return read;
       if (read.request.target.slice(2) !== this._x()) return { ok: false, error: 'the request is for another participant' };
-      this._pruneInbox(state);
+      this._pruneInbox(state, now);
       if (state.inbox[read.hash]) return { ok: true, type: 'DELEGATION_REQUEST', hash: read.hash, duplicate: true, status: state.inbox[read.hash].status };
       const auth = delegation.authorize(read, this._grants(state, 'given'), { revoked: this._revokedSet(state), networkOf: this.settings.networkOf });
       if (!auth.ok) return auth;
@@ -2203,7 +2206,6 @@ class Delegation extends EventEmitter {
       if (pending.filter((i) => i.grant === auth.grant.hash).length >= this.settings.maxPendingPerGrant) {
         return { ok: false, error: 'too many pending requests under this grant' };
       }
-      const now = this._now();
       const expiresAt = Number(read.request.expiresAt);
       // Kept (for replay refusal) until it could no longer be accepted anyway.
       const until = (Number.isFinite(expiresAt) ? expiresAt : now + DELEGATION_REQUEST_MAX_TTL_MS) + DELEGATION_CLOCK_SKEW_MS;
@@ -2216,6 +2218,18 @@ class Delegation extends EventEmitter {
   }
 
   /**
+   * Intake time: the wall clock, but never earlier than the latest intake
+   * time already used (persisted with the inbox as `inboxWatermark`).
+   * @private
+   */
+  _intakeNow (state) {
+    const prior = Number(state.inboxWatermark) || 0;
+    const now = Math.max(this._now(), prior);
+    state.inboxWatermark = now;
+    return now;
+  }
+
+  /**
    * One deadline governs a request: `until`, its own expiry plus clock skew,
    * the last moment intake (and so `/sign`) would still accept it. A pending
    * request past it can no longer be decided: mark it `expired` so it stops
@@ -2225,8 +2239,8 @@ class Delegation extends EventEmitter {
    * lifetime a request may have, counted from when it was received.
    * @private
    */
-  _pruneInbox (state) {
-    const now = this._now();
+  _pruneInbox (state, at) {
+    const now = at != null ? at : this._intakeNow(state);
     for (const [hash, item] of Object.entries(state.inbox)) {
       if (!item) continue;
       // A row stored without `until`: a request may be issued up to one skew
