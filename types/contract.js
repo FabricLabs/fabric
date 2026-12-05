@@ -1720,7 +1720,8 @@ class Contract extends Service {
     const buffer = Buffer.from(json, 'utf8');
 
     const signer = new Key(identity);
-    const signature = signer.sign(buffer);
+    // Its own tag: a contract signature is never a generic `Fabric/Sign` one.
+    const signature = signer.sign(buffer, Key.TAGS.CONTRACT);
 
     return { signature };
   }
@@ -2104,7 +2105,30 @@ class Contract extends Service {
   }
 
   /**
+   * Sign a contract block as its producer: binds the parent state digest,
+   * the block's patches, its claimed run commitment and the program hash.
+   * A wrong-run proof against a block convicts only the key that signed this.
+   * @param {Object} opts `{ parent, block, programHash, runCommitmentHex? }`
+   * @param {Buffer|string} priv32 producer's 32-byte private key
+   * @returns {Object} signed `ContractBlockClaim` artifact
+   */
+  static signBlock (opts, priv32) {
+    return signContractBlock(opts || {}, priv32);
+  }
+
+  /**
+   * The body a producer signs for a contract block (see {@link Contract.signBlock}).
+   * @param {Object} opts `{ parent, block, programHash, runCommitmentHex? }`
+   * @returns {Object}
+   */
+  static blockClaimBody (opts) {
+    return contractBlockClaimBody(opts || {});
+  }
+
+  /**
    * Fraud verdict for a block that does not replay. Evidence is <code>wrong-run</code>.
+   * The block must carry its producer's signed claim (<code>opts.claim</code>,
+   * from {@link Contract.signBlock}); only that key is convicted.
    * @param {Object} opts
    * @returns {Object}
    */
@@ -2120,7 +2144,8 @@ class Contract extends Service {
       contractBlock: {
         parent: options.parent,
         block: options.block,
-        producer: producer
+        producer: producer,
+        claim: options.claim || (options.block && options.block.claim) || null
       },
       programHash: options.programHash,
       workerPubkey: producer,
@@ -2229,6 +2254,45 @@ function proposeContractBlock (opts) {
     producer: fields.producer,
     run: ran
   };
+}
+
+/**
+ * @param {Object} opts `{ parent, block, programHash, runCommitmentHex? }`
+ * @returns {Object} unsigned `ContractBlockClaim` body
+ */
+function contractBlockClaimBody (opts) {
+  const Witness = require('./witness');
+  const parent = opts.parent;
+  const block = opts.block || {};
+  if (!parent || !Array.isArray(block.patches)) throw new Error('contract block claim requires a parent and patches');
+  const sidechain = require('./chain').sidechain;
+  const programHash = String(opts.programHash || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(programHash)) throw new Error('contract block claim requires a 64-hex programHash');
+  let runCommitmentHex = opts.runCommitmentHex;
+  if (runCommitmentHex == null) {
+    const applied = sidechain.applyPatchesToState(parent, block.patches);
+    if (!applied.ok) throw new Error(applied.error || 'patches do not apply');
+    runCommitmentHex = applied.state.content && applied.state.content.runCommitmentHex;
+  }
+  runCommitmentHex = String(runCommitmentHex || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(runCommitmentHex)) throw new Error('contract block claim requires the block run commitment');
+  return {
+    type: 'ContractBlockClaim',
+    basisDigest: sidechain.stateDigest(parent),
+    patchesDigest: Witness.artifactHash({ patches: block.patches }),
+    runCommitmentHex,
+    programHash
+  };
+}
+
+/**
+ * @param {Object} opts
+ * @param {Buffer|string} priv32
+ * @returns {Object}
+ */
+function signContractBlock (opts, priv32) {
+  const Witness = require('./witness');
+  return Witness.signArtifact(contractBlockClaimBody(opts), priv32);
 }
 
 /**

@@ -167,7 +167,7 @@ describe('@fabric/core Peer adversarial hardening', function () {
     for (let i = 0; i < 3; i++) {
       peer._handleGenericMessage({
         type: 'P2P_PEER_ANNOUNCE',
-        object: { host: `10.0.0.${i + 1}`, port: 7777 + i }
+        object: { host: `198.51.100.${i + 1}`, port: 7777 + i }
       }, { name: `o${i}` });
     }
     assert.strictEqual(peer.candidates.length, 2);
@@ -227,18 +227,6 @@ describe('@fabric/core Peer adversarial hardening', function () {
     assert.strictEqual(chats, 4);
     assert.ok(bWrites.length <= 2, `expected ≤2 chat relays, got ${bWrites.length}`);
     assert.ok(CHAT_MAX_RELAYS_PER_ORIGIN_PER_MINUTE >= 1);
-  });
-
-  it('caps pending sealed deliveries', function () {
-    const peer = offlinePeer({ maxPendingSealedDeliveries: 2 });
-    peer.pendingSealedDeliveries.a = { updated: 1, ciphertext: Buffer.from('a') };
-    peer.pendingSealedDeliveries.b = { updated: 2, ciphertext: Buffer.from('b') };
-    peer.pendingSealedDeliveries.c = { updated: 3, ciphertext: Buffer.from('c') };
-    peer._capPendingSealedDeliveries();
-    assert.strictEqual(Object.keys(peer.pendingSealedDeliveries).length, 2);
-    assert.ok(!peer.pendingSealedDeliveries.a);
-    assert.ok(peer.pendingSealedDeliveries.b);
-    assert.ok(peer.pendingSealedDeliveries.c);
   });
 
   it('DocumentBlobTransferBook caps pending transfers', function () {

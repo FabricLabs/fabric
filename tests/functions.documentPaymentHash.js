@@ -8,7 +8,7 @@ const {
   purchaseContentHashHex,
   paymentHashHexFromKey
 } = require('../types/document').resolveContentHash;
-const { prepareSealedSale } = require('../types/document');
+const { sealPlaintext } = require('../types/document');
 const Document = require('../types/document');
 
 describe('functions/documentPaymentHash', function () {
@@ -42,7 +42,7 @@ describe('functions/documentPaymentHash', function () {
   });
 
   it('resolves sealed binding from content key (preferred over envelope)', function () {
-    const sale = prepareSealedSale(Buffer.from('secret'));
+    const sale = sealPlaintext(Buffer.from('secret'));
     const resolved = resolveDocumentContentHashHex({
       documentId: docId,
       parsed,

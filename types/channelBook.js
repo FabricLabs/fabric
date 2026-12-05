@@ -104,6 +104,12 @@ class ChannelBook extends Book {
     this._publish = typeof opts.publish === 'function' ? opts.publish : null;
     this._persist = typeof opts.persist === 'function' ? opts.persist : null;
     this._preimageFor = typeof opts.preimageFor === 'function' ? opts.preimageFor : null;
+    // Where our balance is paid on a counterparty's commitment for channels
+    // we accept: a string, or `({ remotePubkey, channelId, capacitySats }) → string`.
+    // Never taken from the opener's message.
+    this._payoutAddress = typeof opts.payoutAddress === 'function'
+      ? opts.payoutAddress
+      : (opts.payoutAddress ? () => String(opts.payoutAddress) : null);
     this.policy = Object.assign({}, opts.policy || {});
     this.feerate = Math.max(1, Math.floor(Number(opts.feerate) || 1));
     this.forwardPolicy = Object.assign({ feeSats: 1, cltvDelta: CHANNEL_DEFAULTS.minCltvDelta }, opts.forwardPolicy || {});
@@ -244,12 +250,16 @@ class ChannelBook extends Book {
    * @private
    */
   _autoFulfil (session) {
-    const ready = !session.busy && session.status === 'open';
+    // A preimage released while the counterparty holds an unrevoked
+    // tie-break alternate could be kept with the HTLC dropped (P3): then
+    // only learn preimages (so the watchdog can still claim on chain).
+    const blocked = session.hasUnrevokedAlternate();
+    const ready = !blocked && !session.busy && session.status === 'open';
     for (const h of session.state.htlcs) {
       if (h.direction !== 'received') continue;
       const pre = session.preimageFor(h.paymentHashHex) || this.preimageFor(h.paymentHashHex, h);
       if (!pre) continue;
-      if (!session.canFulfil(h)) { session.learnPreimage(h.paymentHashHex, pre); continue; }
+      if (blocked || !session.canFulfil(h)) { session.learnPreimage(h.paymentHashHex, pre); continue; }
       if (!ready) continue;
       try {
         const body = session.fulfillHtlc(h.id, pre);
@@ -396,6 +406,14 @@ open (opts = {}) {
     if (funder && this.peers.get(funder)) return null;
       if (!this._confirmations) throw new Error('ChannelBook: inbound ChannelOpen needs a confirmations source (confirmations option)');
       if (!f.fundingTxid) throw new Error('ChannelBook: inbound ChannelOpen without a funding outpoint');
+      let payout = null;
+      try {
+        payout = this._payoutAddress ? this._payoutAddress({ remotePubkey: String(f.localPubkey || ''), channelId: String(body.channelId || ''), capacitySats: f.capacitySats }) : null;
+      } catch (_) { payout = null; }
+      if (!payout) {
+        this.emit('warning', 'ChannelBook: inbound ChannelOpen refused — no payoutAddress configured');
+        return null;
+      }
       const funding = Channel.buildFunding({ network: f.network, localPubkey: this.localPubkey, remotePubkey: f.localPubkey, expireAfter: f.expireAfter, capacitySats: f.capacitySats, toSelfDelay: f.toSelfDelay, funder: f.funder === f.localPubkey ? 'remote' : 'local', fundingTxid: f.fundingTxid, fundingVout: f.fundingVout });
       session = new ChannelSession(Object.assign({
         funding,
@@ -403,7 +421,7 @@ open (opts = {}) {
         localPrivateKey: this.localPrivateKey,
         localSats: Number(body.remoteSats) || 0,
         remoteSats: Number(body.localSats) || 0,
-        localAddress: body.remoteAddress,
+        localAddress: String(payout),
         remoteAddress: body.localAddress,
         feeSats: body.feeSats,
         feerate: body.feerate,
@@ -412,7 +430,6 @@ open (opts = {}) {
       if (session.channelId !== String(body.channelId)) return null;
       fresh = true;
     }
-    const wasBusy = session.busy;
     const settledBefore = session.state.settled.length;
     // Validate first: a fresh session is registered only once its opening
     // body verified, so a malformed `ChannelOpen` cannot park a dead entry
@@ -430,7 +447,10 @@ open (opts = {}) {
     // A received HTLC becomes irrevocably committed once the round that
     // added it has completed on both sides (`busy` cleared).
     if (!session.busy) {
-      if (wasBusy) {
+      // Announced once final: every earlier state revoked and no unrevoked
+      // tie-break alternate (checked on every idle ingest, not only at the
+      // end of a round, so a cleared alternate releases them).
+      if (!session.hasUnrevokedAlternate()) {
         for (const h of session.state.htlcs) {
           const key = `${session.channelId}:${h.id}`;
           if (h.direction !== 'received' || this._announced.has(key)) continue;
@@ -454,7 +474,7 @@ open (opts = {}) {
   _announceTransfers (session) {
     const s = session.state;
     for (const t of s.transfers || []) {
-      if (t.direction !== 'received' || s.remoteRevokedThrough < t.number - 1) continue;
+      if (t.direction !== 'received' || !session.isFinal(t.number)) continue;
       const key = `transfer:${session.channelId}:${t.number}`;
       if (this._announced.has(key)) continue;
       this._announced.add(key);
@@ -525,6 +545,28 @@ open (opts = {}) {
     this.credits.set(key, row);
     this.emit('creditExtended', Object.assign({ session }, row));
     return { ok: true, channelId: session.channelId, outstandingSats: owed + amount };
+  }
+
+  /**
+   * Seller side: drop a credit that was extended but never served (the
+   * exchange it was for failed before delivery). Only a row nothing has been
+   * paid on is released. Takes the same request as {@link ChannelBook#extendCredit},
+   * so hosts wire `sealedBlobCreditRelease: (r) => book.releaseCredit(r)`.
+   * @param {object} opts `{ counterparty, pubkeyHex?, ref }` (or `buyer`, `buyerPubkey`)
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  releaseCredit (opts = {}) {
+    const session = this._sessionOf(opts.counterparty || opts.buyer, opts.pubkeyHex || opts.buyerPubkey || null);
+    if (!session) return { ok: false, error: 'no channel with that buyer' };
+    const ref = creditRef(opts.ref);
+    if (!ref) return { ok: false, error: 'credit ref required' };
+    const key = `${session.channelId}|${ref}`;
+    const row = this.credits.get(key);
+    if (!row) return { ok: false, error: 'no such credit' };
+    if (row.settledAt || row.paidSats > 0) return { ok: false, error: 'credit already paid on' };
+    this.credits.delete(key);
+    this.emit('creditReleased', Object.assign({ session }, row));
+    return { ok: true };
   }
 
   /**
@@ -852,7 +894,7 @@ open (opts = {}) {
     const up = upstream.state.htlcs.find((h) => h.id === String(upstreamHtlcId) && h.direction === 'received');
     if (!up) throw new Error('forward: upstream HTLC not received on that channel');
     const ls = upstream.state.lastSigned;
-    if (upstream.busy || !ls || !ls.htlcs.some((h) => h.id === up.id)) throw new Error('forward: upstream HTLC not irrevocably committed yet');
+    if (upstream.busy || upstream.hasUnrevokedAlternate() || !ls || !ls.htlcs.some((h) => h.id === up.id)) throw new Error('forward: upstream HTLC not irrevocably committed yet');
     const cltvDelta = Math.max(Math.floor(Number(p.cltvDelta) || 0), Channel.minForwardCltvDelta(downstream));
     const fwd = Object.assign({}, p, { cltvDelta });
     const down = { amountSats: up.amountSats - Math.floor(Number(p.feeSats) || 0), expireAfter: { type: 'cltv', height: expireHeight(up) - cltvDelta }, paymentHashHex: up.paymentHashHex };

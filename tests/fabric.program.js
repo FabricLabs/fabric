@@ -223,7 +223,8 @@ describe('compute jobs', function () {
     const other = rerun(program, { n: 2 });
     assert.strictEqual(other.ok, true, other.error);
     assert.notStrictEqual(other.jobCommitmentHex, honest.jobCommitmentHex);
-    assert.strictEqual(other.runCommitmentHex, honest.runCommitmentHex);
+    // Q2: the run commitment binds the input on the stack too.
+    assert.notStrictEqual(other.runCommitmentHex, honest.runCommitmentHex);
     const opcodes = rerun({ language: 'fabric', source: '' }, { n: 1 });
     const opcodesOther = rerun({ language: 'fabric', source: '' }, { n: 2 });
     assert.strictEqual(opcodes.ok, true, opcodes.error);

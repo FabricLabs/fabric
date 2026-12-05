@@ -26,15 +26,13 @@ const {
   PEER_SCORE_LOGICAL_REGISTER_DUPLICATE_WINDOW_MS,
   PEER_MAX_RELAY_NEST_DEPTH,
   PEER_BAN_TTL_MS,
+  PEER_MAX_INBOUND_CONNECTIONS,
+  PEER_MAX_INBOUND_PER_IP,
+  PEER_MAX_DOCUMENT_EXCHANGES,
+  PEER_MAX_DOCUMENT_EXCHANGES_PER_PEER,
   PEER_RELAY_CREDIT_COST,
   PEER_SCORE_RELAY_NEST_EXCEEDED_PENALTY,
   CHAT_MAX_RELAYS_PER_ORIGIN_PER_MINUTE,
-  PEER_MAX_PENDING_SEALED_DELIVERIES,
-  PEER_MAX_PENDING_SEALED_BYTES,
-  PEER_MAX_HELD_CHUNK_BYTES,
-  PEER_PENDING_SEALED_TTL_MS,
-  PEER_MAX_SEALED_BLOB_PARTS,
-  PEER_MAX_SEALED_BLOB_ALTERNATES,
   HTLC_MINIMUM_SATS,
   PEER_MAX_DOCUMENT_RELAY_ROUTES,
   PEER_MAX_DOCUMENT_BID_ROUTES,
@@ -97,11 +95,6 @@ const SEALED_DELIVERY_INNER_TYPES = new Set(Object.values(SEALED_DELIVERY_INNER_
  * @private
  */
 const FIELD_BODIES_VERSION = 1;
-/**
- * Default time a funded sealed-blob quote keeps its secret while its HTLC settles.
- * @private
- */
-const PEER_SEALED_BLOB_FUNDED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const {
   aggregatePeerBandwidth,
   peerBandwidthByteLength,
@@ -422,6 +415,144 @@ function canonicalPeerAddress (host, port) {
 
 // Dependencies
 const net = require('net');
+const dns = require('dns');
+
+/**
+ * Host part of a connection name (`host:port`, `[v6]:port`, or a bare
+ * inbound `v6:port` from `remoteAddress`), without brackets.
+ * @param {string} originName
+ * @returns {string}
+ * @private
+ */
+function connectionHost (originName) {
+  const s = String(originName || '').trim();
+  if (!s) return '';
+  if (s.startsWith('[')) {
+    const end = s.indexOf(']');
+    return end > 0 ? s.slice(1, end) : '';
+  }
+  const i = s.lastIndexOf(':');
+  if (i <= 0) return s;
+  const host = s.slice(0, i);
+  return /^\d+$/.test(s.slice(i + 1)) ? host : s;
+}
+
+/**
+ * IP an inbound peer is held to: the IPv4 address (IPv4-mapped IPv6 is
+ * unwrapped), or the /64 of an IPv6 address. `null` for hostnames.
+ * @param {string} host
+ * @returns {string|null}
+ * @private
+ */
+function peerIpKey (host) {
+  let h = String(host || '').trim().toLowerCase();
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
+  if (mapped) h = mapped[1];
+  const kind = net.isIP(h);
+  if (kind === 4) return h;
+  if (kind !== 6) return null;
+  const [head, tail = ''] = h.split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  const fill = h.includes('::') ? Array(Math.max(0, 8 - left.length - right.length)).fill('0') : [];
+  const groups = left.concat(fill, right).map((g) => (g || '0').replace(/^0+(?=.)/, ''));
+  return `${groups.slice(0, 4).join(':')}::/64`;
+}
+
+/**
+ * Loopback peers share one address legitimately (local meshes, tests), so
+ * they are never banned or capped by IP.
+ * @param {string} host
+ * @returns {boolean}
+ * @private
+ */
+function isLoopbackHost (host) {
+  let h = String(host || '').trim().toLowerCase();
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
+  if (mapped) h = mapped[1];
+  return h === 'localhost' || h === '::1' || /^127\./.test(h);
+}
+
+/**
+ * Address class of a dial target: `public`, `private` (RFC 1918, CGNAT,
+ * unique-local), `loopback`, `linklocal` (169.254/16 — cloud metadata —
+ * and fe80::/10), `unroutable` (unspecified, multicast, reserved,
+ * broadcast), or `hostname` (needs a lookup first).
+ * @param {string} host
+ * @returns {string}
+ * @private
+ */
+function classifyPeerHost (host) {
+  let h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h.endsWith('.localhost')) return 'loopback';
+  const kind = net.isIP(h);
+  if (kind === 4) return classifyIPv4(h);
+  if (kind === 6) return classifyIPv6(ipv6Groups(h));
+  return 'hostname';
+}
+
+/**
+ * @param {string} h dotted-quad IPv4 (already validated by `net.isIP`)
+ * @returns {string} see {@link classifyPeerHost}
+ * @private
+ */
+function classifyIPv4 (h) {
+  const [a, b] = h.split('.').map(Number);
+  if (a === 127) return 'loopback';
+  if (a === 0 || a >= 224) return 'unroutable';
+  if (a === 169 && b === 254) return 'linklocal';
+  if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127)) return 'private';
+  return 'public';
+}
+
+/**
+ * Parse an IPv6 literal (validated by `net.isIP`) into its eight 16-bit
+ * groups, whatever the spelling: compressed or expanded, with leading zeros,
+ * a zone id, or a dotted IPv4 tail. Equivalent spellings give equal groups.
+ * @param {string} h
+ * @returns {number[]}
+ * @private
+ */
+function ipv6Groups (h) {
+  let s = String(h).split('%')[0];
+  const tail = /^(.*:)(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(s);
+  if (tail) {
+    const q = tail.slice(2).map(Number);
+    s = `${tail[1]}${((q[0] << 8) | q[1]).toString(16)}:${((q[2] << 8) | q[3]).toString(16)}`;
+  }
+  const compressed = s.includes('::');
+  const [head, rest] = compressed ? s.split('::') : [s, ''];
+  const left = head ? head.split(':') : [];
+  const right = rest ? rest.split(':') : [];
+  const fill = compressed ? Array(Math.max(0, 8 - left.length - right.length)).fill('0') : [];
+  return left.concat(fill, right).slice(0, 8).map((g) => parseInt(g || '0', 16) || 0);
+}
+
+/**
+ * Classify parsed IPv6 groups. Addresses that carry an IPv4 address
+ * (IPv4-mapped `::ffff:0:0/96`, IPv4-compatible `::/96`, NAT64
+ * `64:ff9b::/96`, 6to4 `2002::/16`) take the embedded address's class, so
+ * `::ffff:7f00:1` is loopback and `::ffff:a9fe:a9fe` is link-local.
+ * @param {number[]} g eight groups
+ * @returns {string}
+ * @private
+ */
+function classifyIPv6 (g) {
+  const v4 = (hi, lo) => classifyIPv4(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+  const zero = (from, to) => g.slice(from, to).every((x) => x === 0);
+  if (zero(0, 8)) return 'unroutable';
+  if (zero(0, 7) && g[7] === 1) return 'loopback';
+  if (zero(0, 5) && g[5] === 0xffff) return v4(g[6], g[7]);
+  if (zero(0, 6)) return v4(g[6], g[7]);
+  if (g[0] === 0x64 && g[1] === 0xff9b && zero(2, 6)) return v4(g[6], g[7]);
+  if (g[0] === 0x2002) return v4(g[1], g[2]);
+  if ((g[0] & 0xff00) === 0xff00) return 'unroutable';
+  if (g[0] === 0x100 && zero(1, 4)) return 'unroutable';
+  if ((g[0] & 0xffc0) === 0xfe80) return 'linklocal';
+  if ((g[0] & 0xffc0) === 0xfec0) return 'private';
+  if ((g[0] & 0xfe00) === 0xfc00) return 'private';
+  return 'public';
+}
 const crypto = require('crypto');
 const { Level } = require('level');
 const stream = require('stream');
@@ -579,29 +710,9 @@ const {
 } = DocumentBook;
 const DocumentBlobTransferBook = require('./documentBook').DocumentBlobTransferBook;
 const Document = require('./document');
+const DocumentExchange = require('./documentExchange');
 const { prepareLibrary, readLibraryBlob } = require('./directory');
-const {
-  KEY_REVEAL_TYPE,
-  BLOB_QUOTE_TYPE,
-  BLOB_BATCH_TYPE,
-  createBlobQuote,
-  createBlobBatch,
-  checkBlobQuote,
-  isWellFormedBlobQuote,
-  isWellFormedBlobBatch,
-  openBlobBatch,
-  prepareSealedSale,
-  advertiseSealedDocument,
-  buildKeyRevealMessage,
-  isWellFormedKeyReveal,
-  paymentHashHexFromKey,
-  openSealedDelivery,
-  openWithClaimPreimage,
-  requestMatchesPaymentHash,
-  requestUnlocksContentKey,
-  CONVERGENT_SCHEME,
-  isConvergentKey
-} = Document;
+const { BLOB_QUOTE_TYPE, BLOB_BATCH_TYPE } = Document;
 
 // Strict JSON
 const {
@@ -800,6 +911,12 @@ class Peer extends Service {
         peers: {
           max: 0,
           shuffle: 8
+        },
+        // Inbound admission: total sockets the server accepts, and concurrent
+        // sockets per IP (an IPv6 /64). Loopback is exempt from `perIp`.
+        inbound: {
+          max: PEER_MAX_INBOUND_CONNECTIONS,
+          perIp: PEER_MAX_INBOUND_PER_IP
         }
       },
       interface: '0.0.0.0',
@@ -821,11 +938,11 @@ class Peer extends Service {
       // When false (default), DOCUMENT_REQUEST queues for operator approve/deny.
       // When true, auto-sends P2P_FILE_SEND if held (convenient but amplifies egress).
       autoFulfillDocumentRequests: false,
-      // When true (default), priced publishes seal AES-GCM.
-      sealPricedDocuments: true,
-      // 'private' (default) does not reveal K for SHA256(K). 'static' is the
-      // legacy HTLC preimage. 'perBuyer' fulfills a quote secret only.
-      sealedBlobPaymentMode: 'private',
+      // Negotiated blob exchanges: open exchanges at once (all peers, and per peer).
+      documentExchanges: {
+        maxOpen: PEER_MAX_DOCUMENT_EXCHANGES,
+        maxPerPeer: PEER_MAX_DOCUMENT_EXCHANGES_PER_PEER
+      },
       // Attach P2TR HTLC fields on offerBtc inventory responses.
       attachInventoryHtlc: false,
       inventoryHtlcLocktimeHeight: null,
@@ -873,10 +990,6 @@ class Peer extends Service {
       chat: {
         maxRelaysPerOriginPerMinute: CHAT_MAX_RELAYS_PER_ORIGIN_PER_MINUTE
       },
-      maxPendingSealedDeliveries: PEER_MAX_PENDING_SEALED_DELIVERIES,
-      maxPendingSealedBytes: PEER_MAX_PENDING_SEALED_BYTES,
-      maxHeldChunkBytes: PEER_MAX_HELD_CHUNK_BYTES,
-      pendingSealedTtlMs: PEER_PENDING_SEALED_TTL_MS,
       maxDocumentRelayRoutes: PEER_MAX_DOCUMENT_RELAY_ROUTES,
       state: Object.assign({
         actors: {},
@@ -945,6 +1058,7 @@ class Peer extends Service {
     // Create a server only when listening is requested
     if (this.settings.listen) {
       this.server = net.createServer(this._NOISESocketHandler.bind(this));
+      this.server.maxConnections = this._inboundLimits().max;
     } else {
       // Minimal stub when neither listening nor networking is enabled
       this.server = {
@@ -1001,11 +1115,6 @@ class Peer extends Service {
     this.peers = {};
     /** Pending DOCUMENT_REQUEST entries when {@link Peer#settings.autoFulfillDocumentRequests} is false. */
     this.pendingDocumentRequests = Object.create(null);
-    /**
-     * Authorized sealed-document key reveals: `"documentId|paymentHashHex"` → meta.
-     * Populated only after verified settlement (never from public hash echo).
-     */
-    this._authorizedDocumentKeyReveals = new Map();
     /** Priced library spans: `"documentId|blobIndex"` → settlement, after `authorizeSpanDelivery`. */
     this._authorizedSpanDeliveries = new Map();
     /** contractId → Set of lowercase compressed pubkeys allowed to apply state ops. */
@@ -1014,13 +1123,6 @@ class Peer extends Service {
     this._contractGenesis = Object.create(null);
     /** Buyer-side verified blob reassembly (DocumentBlobIndex). */
     this.blobTransfers = new DocumentBlobTransferBook();
-    /** Ciphertext awaiting content-key reveal: documentId → meta. */
-    this.pendingSealedDeliveries = Object.create(null);
-    /** Per-blob sealed trees awaiting one `DocumentContentKeyReveal` per blob (types/document.js). */
-    this.pendingSealedBlobs = Object.create(null);
-    /** Running byte total of `pendingSealedBlobs`, and of unpinned rows per origin. */
-    this._pendingSealedBytes = 0;
-    this._pendingSealedOriginBytes = new Map();
     /**
      * Seller-private material for published sealed documents: documentId →
      * `{ keys: Map<index, K_i hex>, ciphertexts: Map<index, Buffer>, doc: Document|null }`.
@@ -1028,25 +1130,18 @@ class Peer extends Service {
      */
     this._sealedBlobSecrets = new Map();
     /** Seller: static payment hash `SHA256(K_i)` → `{ documentId, blobIndex }`. */
-    this._sealedBlobByPaymentHash = new Map();
-    /** Seller per-buyer quotes: paymentHashHex → `{ documentId, blobIndex, secretHex, priceSats, expiresAt, keyHashHex }`. */
-    this._sealedBlobQuotes = new Map();
-    /** Buyer: quotes received, paymentHashHex → `{ quote, origin, frameHex, received }`. */
-    this._receivedBlobQuotes = new Map();
     /**
-     * Opened convergent chunks, `"blobHashHex|paymentHashHex"` →
-     * `{ keyHex, iv, scheme, convergence, ciphertext }`. A chunk another
-     * document shares is opened from here instead of bought again. Bounded by
-     * `maxHeldChunkBytes`, oldest first.
+     * Negotiated blob exchanges (`types/documentExchange`), exchangeId →
+     * `{ exchange, role, peer, created }`. Private to the two parties; never
+     * relayed or gossiped. Bounded by `documentExchanges.maxOpen` (and per peer).
      */
-    this._heldChunks = new Map();
-    this._heldChunkBytes = 0;
-    /**
-     * Leaf records of convergent trees received here (`documentId` → hash-only
-     * Document record, newest last, at most 256), so {@link Peer#seedDocument}
-     * can sell the same tree again from the held chunks.
-     */
-    this._seedRecords = new Map();
+    this._documentExchanges = new Map();
+    // Overdue, unsettled credit exchanges (sellers): out of the admission
+    // count, still confirmable when a late transfer arrives.
+    this._creditReceivables = new Map();
+    // Receivables evicted past the bound, kept as compact records so a late
+    // transfer can still be reconciled (`documentExchangeCreditEvicted`).
+    this._creditEvicted = new Map();
     this._pendingDocumentRequestSeq = 0;
     /** Private reverse routes for rewritten DocumentRequests (never gossiped). */
     this._documentRelayRoutes = Object.create(null);
@@ -1232,17 +1327,6 @@ class Peer extends Service {
       if (!alias || !signer) return null;
       return `alias:${signer}:${alias}`;
     }
-    if (t === 'DocumentContentKeyReveal') {
-      // Bind the slot to SHA256(keyHex), not the attacker-supplied public hash field.
-      // Mismatched / malformed reveals return null (no claim) — see isWellFormedKeyReveal.
-      const docId = obj.documentId != null ? String(obj.documentId).trim() : '';
-      const key = obj.keyHex != null ? String(obj.keyHex).trim().toLowerCase() : '';
-      if (!docId || !/^[0-9a-f]{64}$/.test(key)) return null;
-      const derived = paymentHashHexFromKey(key);
-      const pay = obj.paymentHashHex != null ? String(obj.paymentHashHex).trim().toLowerCase() : '';
-      if (pay && pay !== derived) return null;
-      return `keyreveal:${docId}:${derived}`;
-    }
     if (t === 'SIDECHAIN_STATE_PATCH') {
       try {
         const digest = sidechainState.patchCommitmentDigestHex({
@@ -1327,6 +1411,65 @@ class Peer extends Service {
    * @param {string} originName
    * @param {string} reason
    */
+  /**
+   * Inbound limits from `constraints.inbound`.
+   * @returns {{ max: number, perIp: number }}
+   * @private
+   */
+  _inboundLimits () {
+    const c = (this.settings.constraints && this.settings.constraints.inbound) || {};
+    const max = Number(c.max);
+    const perIp = Number(c.perIp);
+    return {
+      max: Number.isInteger(max) && max > 0 ? max : PEER_MAX_INBOUND_CONNECTIONS,
+      perIp: Number.isInteger(perIp) && perIp > 0 ? perIp : PEER_MAX_INBOUND_PER_IP
+    };
+  }
+
+  /**
+   * Count an inbound socket against its IP, refusing it past `perIp`
+   * concurrent sockets (loopback exempt). The count drops when it closes.
+   * @param {Object} socket
+   * @returns {boolean}
+   * @private
+   */
+  _admitInbound (socket) {
+    const host = socket && socket.remoteAddress;
+    if (!host || isLoopbackHost(host)) return true;
+    const key = peerIpKey(host);
+    if (!key) return true;
+    if (!this._inboundByIp) this._inboundByIp = new Map();
+    const count = this._inboundByIp.get(key) || 0;
+    if (count >= this._inboundLimits().perIp) {
+      this.emit('warning', `[FABRIC:PEER] Refusing inbound from ${key}: ${count} connections already open`);
+      return false;
+    }
+    this._inboundByIp.set(key, count + 1);
+    let released = false;
+    socket.once('close', () => {
+      if (released) return;
+      released = true;
+      const n = (this._inboundByIp.get(key) || 1) - 1;
+      if (n > 0) this._inboundByIp.set(key, n);
+      else this._inboundByIp.delete(key);
+    });
+    return true;
+  }
+
+  /**
+   * Whether an IP literal (or its /64) is under a live ban. Loopback is never banned.
+   * @private
+   * @param {string} address
+   * @returns {boolean}
+   */
+  _isIpBanned (address) {
+    const ip = String(address || '');
+    if (!ip || isLoopbackHost(ip)) return false;
+    const ipKey = peerIpKey(ip);
+    const ban = ipKey && this._peerBans ? this._peerBans.get(`ip:${ipKey}`) : null;
+    return !!(ban && ban.until > Date.now());
+  }
+
   _banPeer (originName, reason) {
     if (!originName) return;
     const ps = this.settings.peerScore || {};
@@ -1335,6 +1478,16 @@ class Peer extends Service {
     const until = Date.now() + banMs;
     const entry = { until, reason: String(reason || 'misbehavior') };
     this._peerBans.set(`addr:${originName}`, entry);
+    // The source port of an inbound peer is ephemeral: hold the IP (or /64)
+    // so a new connection from a new port is still refused. Loopback is exempt.
+    const host = connectionHost(originName);
+    const ipKey = isLoopbackHost(host) ? null : peerIpKey(host);
+    if (ipKey) this._peerBans.set(`ip:${ipKey}`, entry);
+    // A connection keyed by hostname: hold the address it actually reached.
+    const conn = this.connections && this.connections[originName];
+    const remote = conn && conn.remoteAddress ? String(conn.remoteAddress) : '';
+    const remoteKey = remote && !isLoopbackHost(remote) ? peerIpKey(remote) : null;
+    if (remoteKey) this._peerBans.set(`ip:${remoteKey}`, entry);
     const peerId = (this._addressToId && this._addressToId[originName]) || null;
     const reg = (this._state.peers && (this._state.peers[peerId] || this._state.peers[originName])) || null;
     const pk = normalizePeerPubkeyHex(
@@ -1360,6 +1513,11 @@ class Peer extends Service {
       if (!v || !(v.until > now)) this._peerBans.delete(k);
     }
     if (originName && this._peerBans.has(`addr:${originName}`)) return true;
+    if (originName) {
+      const host = connectionHost(originName);
+      const ipKey = isLoopbackHost(host) ? null : peerIpKey(host);
+      if (ipKey && this._peerBans.has(`ip:${ipKey}`)) return true;
+    }
     const pk = normalizePeerPubkeyHex(pubkeyHex);
     if (pk && this._peerBans.has(`pk:${pk}`)) return true;
     if (originName) {
@@ -1484,22 +1642,6 @@ class Peer extends Service {
     slot.count++;
     this._chatRelayByOrigin.set(originName, slot);
     return true;
-  }
-
-  _capPendingSealedDeliveries () {
-    const max = Number(this.settings.maxPendingSealedDeliveries);
-    const cap = Number.isFinite(max) && max > 0 ? max : PEER_MAX_PENDING_SEALED_DELIVERIES;
-    const ids = Object.keys(this.pendingSealedDeliveries);
-    if (ids.length <= cap) return;
-    ids.sort((a, b) => {
-      const ta = (this.pendingSealedDeliveries[a] && this.pendingSealedDeliveries[a].updated) || 0;
-      const tb = (this.pendingSealedDeliveries[b] && this.pendingSealedDeliveries[b].updated) || 0;
-      return ta - tb;
-    });
-    const drop = ids.length - cap;
-    for (let i = 0; i < drop; i++) {
-      delete this.pendingSealedDeliveries[ids[i]];
-    }
   }
 
   _capDocumentRelayRoutes () {
@@ -1746,6 +1888,13 @@ class Peer extends Service {
       return;
     }
     const key = canonicalPeerAddress(normalizedHost, normalizedPort);
+    // Only candidates learned from the network are filtered; a local caller
+    // (configuration, an operator command) may name any address.
+    const allowed = meta.learned ? this._peeringTargetAllowed(normalizedHost, meta.origin) : { ok: true };
+    if (!allowed.ok) {
+      this.emit('warning', `[FABRIC:PEER] Skipping peering candidate ${key}: ${allowed.reason}`);
+      return;
+    }
     if (this._isSelfDialSuppressed(key)) return;
     // Only suppress from a verified AMP/session pubkey — remote `obj.pubkey` is
     // attacker-controlled and must not poison dial targets for ~10 minutes.
@@ -1773,6 +1922,12 @@ class Peer extends Service {
       : '';
     // Omit empty pubkey — callers historically expect `{ host, port }` when unknown.
     const candidate = { host: normalizedHost, port: normalizedPort };
+    // Provenance rides with this exact candidate object (it leaves with it),
+    // so a learned candidate can never lose its origin and pass as local.
+    if (meta.learned) {
+      if (!this._candidateOrigins) this._candidateOrigins = new WeakMap();
+      this._candidateOrigins.set(candidate, { origin: meta.origin ? String(meta.origin) : null });
+    }
     if (pubkey) candidate.pubkey = pubkey;
     if (verifiedPubkey) candidate.verifiedPubkey = verifiedPubkey;
     this.candidates.push(candidate);
@@ -2117,7 +2272,7 @@ class Peer extends Service {
   }
 
   connectTo (address) {
-    this._connect(address);
+    this._connect(address, { trusted: true });
     return this;
   }
 
@@ -2679,7 +2834,7 @@ class Peer extends Service {
 
   }
 
-  _beginFabricHandshake (client) {
+  _beginFabricHandshake (client, noiseBinding = null) {
     const keyClaim = this._buildSessionKeyExchangeClaim(this.identity.id);
     // Start handshake
     const body = {
@@ -2698,6 +2853,7 @@ class Peer extends Service {
         fieldBodies: FIELD_BODIES_VERSION
       }
     };
+    if (noiseBinding) body.object.noiseBinding = noiseBinding;
 
     // Create offer message
     const P2P_SESSION_OFFER = Message.fromLegacyBody('P2P_SESSION_OFFER', body).signWithKey(this.key);
@@ -2721,8 +2877,15 @@ class Peer extends Service {
   /**
    * Open a Fabric connection to the target address and initiate the Fabric Protocol.
    * @param {String} target Target address.
+   * @param {Object} [opts]
+   * @param {string} [opts.address] IP address to open the socket to instead of
+   * resolving `target`'s host again (a lookup already checked it).
+   * @param {{ origin: (string|null) }} [opts.learned] the target came from the
+   * network (recorded, so every later dial of it is checked again)
+   * @param {boolean} [opts.trusted] a local caller chose this target (clears a
+   * learned mark)
    */
-  _connect (target) {
+  _connect (target, opts = {}) {
     if (!target || typeof target !== 'string') {
       this.emit('error', '[FABRIC:PEER:_connect] target must be a non-empty string');
       return;
@@ -2757,6 +2920,17 @@ class Peer extends Service {
 
     target = canonical;
 
+    // A target first learned from the network is checked again on every dial
+    // (reconnects, restarts from the registry), with a fresh lookup whose
+    // checked address the socket then uses: a name that later rebinds to an
+    // internal address is never dialed.
+    if (opts && opts.trusted) this._markLearnedTarget(canonical, null);
+    else if (!(opts && opts.address)) {
+      const learned = this._learnedTargetOrigin(canonical);
+      if (learned) return this._dialPeeringCandidate(canonical, host, learned);
+    }
+    if (opts && opts.learned) this._markLearnedTarget(canonical, opts.learned);
+
     // After normalizing port, check suppress and in-flight dials on host:port.
     if (this._isSelfDialSuppressed(target)) {
       this.emit('warning', `[FABRIC:PEER:_connect] Refusing dial to self-suppressed ${target}`);
@@ -2766,6 +2940,15 @@ class Peer extends Service {
     if (this.connections[target] ||
         (this._outboundDialTargets && this._outboundDialTargets.has(target))) {
       this.emit('debug', `[FABRIC:PEER:_connect] Already connected or dialing ${target}; skipping`);
+      return;
+    }
+
+    const dialHost = opts && opts.address && net.isIP(String(opts.address)) ? String(opts.address) : host;
+    // The connection key stays the name; a ban on the address it resolved to
+    // still holds. Refused here, before any dial state, and without throwing:
+    // this can run from an async lookup callback.
+    if (dialHost !== host && this._isIpBanned(dialHost)) {
+      this.emit('warning', `[FABRIC:PEER:_connect] Refusing dial to ${target}: ${dialHost} is banned`);
       return;
     }
 
@@ -2788,10 +2971,11 @@ class Peer extends Service {
 
       this._registerActor({ name: target });
       this._registerPeer({ identity: id });
-      this._upsertPeerRegistry(target, { address: target });
+      const learnedMark = this._learnedTargets && this._learnedTargets.has(target) ? { origin: this._learnedTargets.get(target) } : null;
+      this._upsertPeerRegistry(target, { address: target, learned: learnedMark });
 
       // Set up the NOISE socket
-      socket = net.createConnection(url.port || P2P_PORT, host);
+      socket = net.createConnection(url.port || P2P_PORT, dialHost);
     } catch (err) {
       if (this._outboundDialTargets) this._outboundDialTargets.delete(target);
       throw err;
@@ -2810,6 +2994,16 @@ class Peer extends Service {
       socket.destroy(new Error(msg));
     };
     socket.once('timeout', onConnectTimeout);
+    // A name dialed without a checked address: once the socket knows the
+    // address it reached, refuse a banned one.
+    if (dialHost === host && !net.isIP(host)) {
+      socket.once('connect', () => {
+        if (this._isIpBanned(socket.remoteAddress)) {
+          this.emit('warning', `[FABRIC:PEER:_connect] Dropping ${target}: it reached banned ${socket.remoteAddress}`);
+          socket.destroy();
+        }
+      });
+    }
 
     socket._destroyFabric = () => {
       this._destroyFabric(socket, target);
@@ -2870,9 +3064,12 @@ class Peer extends Service {
             socket.destroy(new Error(msg));
           });
         }
-        client.encrypt.once('handshake', () => {
+        client.encrypt.once('handshake', (_localPrivateKey, localPk, remotePk) => {
           socket._fabricNoiseHandshakeOk = true;
           socket.setTimeout(0);
+          this._rememberNoiseBinding(socket, localPk, remotePk);
+          // The offer signs the statics this handshake produced, so it is sent now.
+          this._beginFabricHandshake(client, socket._fabricNoiseBinding);
         });
         client.decrypt.on('data', (data) => {
           this._recordPeerBandwidth(target, 'in', data);
@@ -2880,7 +3077,6 @@ class Peer extends Service {
         });
         client.encrypt.pipe(socket).pipe(client.decrypt);
         this._registerNOISEClient(target, socket, client);
-        this._beginFabricHandshake(client);
         this.emit('connections:open', {
           address: target,
           id: target,
@@ -3048,7 +3244,10 @@ class Peer extends Service {
     return {
       pubkey: childPubkey,
       parentPubkey,
-      parentXpub: this.key.xpub || null,
+      // Never send the xpub: its chain code links every non-hardened child to
+      // this identity, and with one leaked child private key gives up the
+      // identity key. The field stays in the schema so older offers decode.
+      parentXpub: null,
       parentSignature
     };
   }
@@ -3115,6 +3314,60 @@ class Peer extends Service {
    * @param {Object} [opts]
    * @param {boolean} [opts.peeledForward]
    */
+  /**
+   * Keep the Noise static public keys of a finished handshake on its socket
+   * (hex; the private key is never kept).
+   * @private
+   * @param {Object} socket
+   * @param {Buffer|Uint8Array} localPk
+   * @param {Buffer|Uint8Array} remotePk
+   */
+  _rememberNoiseBinding (socket, localPk, remotePk) {
+    if (!socket) return;
+    const hex = (k) => (k != null && k.length === 32) ? Buffer.from(k).toString('hex') : null;
+    const local = hex(localPk);
+    const remote = hex(remotePk);
+    socket._fabricNoiseBinding = (local && remote) ? { local, remote } : null;
+  }
+
+  /**
+   * Check that a session offer / open was signed for this Noise session: its
+   * `object.noiseBinding.local` must be the remote static we saw and `.remote`
+   * our own. A frame relayed by a man in the middle carries the statics of the
+   * other leg and fails; a frame with no binding is refused too.
+   * @private
+   * @param {Object} message Legacy JSON body
+   * @param {string} originName Connection address
+   * @param {string} kind Frame type, for messages
+   * @returns {boolean} True when the session is bound to this connection.
+   */
+  _checkSessionNoiseBinding (message, originName, kind) {
+    const conn = originName && this.connections ? this.connections[originName] : null;
+    const seen = conn && conn._fabricNoiseBinding;
+    const claimed = message && message.object && message.object.noiseBinding;
+    if (claimed == null) {
+      this._punishPeerForSessionKeyViolation(originName, `${kind} has no Noise channel binding`);
+      return false;
+    }
+    const norm = (v) => (typeof v === 'string' && /^[0-9a-fA-F]{64}$/.test(v)) ? v.toLowerCase() : null;
+    const local = norm(claimed && claimed.local);
+    const remote = norm(claimed && claimed.remote);
+    if (!local || !remote) {
+      this._punishPeerForSessionKeyViolation(originName, 'malformed Noise channel binding');
+      return false;
+    }
+    if (!seen) {
+      // Not on a Noise connection we hold: nothing to check against.
+      this.emit('warning', `[FABRIC:PEER] Refusing ${kind} from ${originName}: Noise channel binding on an unknown transport`);
+      return false;
+    }
+    if (local !== seen.remote || remote !== seen.local) {
+      this._punishPeerForSessionKeyViolation(originName, 'Noise channel binding does not match this connection (relayed handshake)');
+      return false;
+    }
+    return true;
+  }
+
   _punishPeerForSessionKeyViolation (originName, reason, opts = {}) {
     const peeledForward = opts.peeledForward === true;
     const penalty = Number(this.settings.wireTraffic && this.settings.wireTraffic.sessionKeyViolationPenalty) ||
@@ -3124,6 +3377,53 @@ class Peer extends Service {
       penalty,
       disconnect: !peeledForward
     });
+  }
+
+  /**
+   * Record (or, with `null`, clear) that a dial target was learned from the
+   * network, and from which peer.
+   * @param {string} canonical `host:port`
+   * @param {{ origin: (string|null) }|null} learned
+   * @private
+   */
+  _markLearnedTarget (canonical, learned) {
+    if (!this._learnedTargets) this._learnedTargets = new Map();
+    if (learned) {
+      this._learnedTargets.set(canonical, learned.origin != null ? String(learned.origin) : null);
+      return;
+    }
+    this._learnedTargets.delete(canonical);
+    // Clear the mark from every registry row for this endpoint: after a
+    // session opens the row is keyed by Fabric id, not address.
+    const registry = this._state.peers || {};
+    let changed = false;
+    for (const [key, entry] of Object.entries(registry)) {
+      if (!entry || !entry.learned) continue;
+      if (key !== canonical && entry.address !== canonical) continue;
+      registry[key] = Object.assign({}, entry, { learned: null });
+      changed = true;
+    }
+    if (changed) this._savePeerRegistry();
+  }
+
+  /**
+   * The origin a dial target was learned from, from memory or the persisted
+   * registry (`learned` on its entry), or null for a local target.
+   * @param {string} canonical `host:port`
+   * @returns {{ origin: (string|null) }|null}
+   * @private
+   */
+  _learnedTargetOrigin (canonical) {
+    if (this._learnedTargets && this._learnedTargets.has(canonical)) return { origin: this._learnedTargets.get(canonical) };
+    const registry = this._state.peers || {};
+    for (const [key, entry] of Object.entries(registry)) {
+      if (!entry || !entry.learned || typeof entry.learned !== 'object') continue;
+      if (key !== canonical && entry.address !== canonical) continue;
+      const origin = entry.learned.origin != null ? String(entry.learned.origin) : null;
+      this._markLearnedTarget(canonical, { origin });
+      return { origin };
+    }
+    return null;
   }
 
   /**
@@ -3146,12 +3446,74 @@ class Peer extends Service {
   }
 
   /**
+   * May this Peer dial `host`, learned from a peering offer or announce sent
+   * by `originName`? Public addresses always; private and loopback ones only
+   * when the sender itself reached us from that kind of network (so a public
+   * peer cannot point the mesh at internal services); link-local (cloud
+   * metadata) and unroutable addresses never. `peering.allowPrivate: true`
+   * lifts the private, loopback, and link-local rules (LAN, regtest playnet).
+   * @param {string} host
+   * @param {string|null} originName connection the candidate came from
+   * @returns {{ ok: boolean, reason: (string|undefined) }}
+   * @private
+   */
+  _peeringTargetAllowed (host, originName) {
+    const kind = classifyPeerHost(host);
+    if (kind === 'public' || kind === 'hostname') return { ok: true };
+    if (kind === 'unroutable') return { ok: false, reason: 'unroutable address' };
+    if (this.settings.peering && this.settings.peering.allowPrivate === true) return { ok: true };
+    if (kind === 'linklocal') return { ok: false, reason: 'link-local address (peering.allowPrivate to allow)' };
+    const from = originName ? classifyPeerHost(connectionHost(originName)) : null;
+    if (kind === 'loopback' && from === 'loopback') return { ok: true };
+    if (kind === 'private' && (from === 'private' || from === 'loopback')) return { ok: true };
+    return { ok: false, reason: `${kind} address offered by a ${from || 'unknown'} peer (peering.allowPrivate to allow)` };
+  }
+
+  /**
+   * Dial a queued candidate. A hostname is resolved first and every address
+   * it resolves to must pass {@link Peer#_peeringTargetAllowed}, so DNS cannot
+   * turn a public-looking name into an internal target.
+   * @param {string} addr canonical `host:port`
+   * @param {string} host
+   * @param {{ origin: (string|null) }|null} learned set when the candidate came from the network
+   * @private
+   */
+  _dialPeeringCandidate (addr, host, learned) {
+    if (!learned) return this._connect(addr);
+    const literal = hostnameWithoutIpv6Brackets(String(host || ''));
+    if (classifyPeerHost(literal) !== 'hostname') {
+      const allowed = this._peeringTargetAllowed(literal, learned.origin);
+      if (!allowed.ok) {
+        this.emit('warning', `[FABRIC:PEER] Skipping peering candidate ${addr}: ${allowed.reason}`);
+        return;
+      }
+      return this._connect(addr, { address: literal, learned });
+    }
+    dns.lookup(host, { all: true }, (err, addresses) => {
+      if (err || !Array.isArray(addresses) || !addresses.length) {
+        this.emit('warning', `[FABRIC:PEER] Skipping peering candidate ${addr}: ${err ? err.code || err.message : 'no address'}`);
+        return;
+      }
+      for (const a of addresses) {
+        const allowed = this._peeringTargetAllowed(a.address, learned.origin);
+        if (!allowed.ok) {
+          this.emit('warning', `[FABRIC:PEER] Skipping peering candidate ${addr} (resolves to ${a.address}): ${allowed.reason}`);
+          return;
+        }
+      }
+      // Dial the checked address: a second lookup by the socket could
+      // answer differently (DNS rebinding). The name stays the slot key.
+      this._connect(addr, { address: addresses[0].address, learned });
+    });
+  }
+
+  /**
    * Attempt to fill available connection slots with new peers.
    * @returns {Peer} Instance of the peer.
    */
   _fillPeerSlots () {
-    if (this.connections.length >= this.settings.constraints.peers.max) return;
     const openCount = this.settings.constraints.peers.max - Object.keys(this.connections).length;
+    if (openCount <= 0) return this;
     if (!this._candidateRetryAt) this._candidateRetryAt = new Map();
     const configuredRetry = Number(this.settings.peering && this.settings.peering.candidateRetryMs);
     const retryAfter = (Number.isFinite(configuredRetry) && configuredRetry > 0)
@@ -3198,7 +3560,8 @@ class Peer extends Service {
           continue;
         }
         this._candidateRetryAt.set(addr, now + retryAfter);
-        this._connect(addr);
+        const learned = (this._candidateOrigins && this._candidateOrigins.get(candidate)) || null;
+        this._dialPeeringCandidate(addr, host, learned);
       } catch (exception) {
         this.emit('error', `Unable to fill open peer slot ${i}: ${exception}`);
       }
@@ -3837,23 +4200,30 @@ class Peer extends Service {
         }
 
         break;
-      // Sealed document delivery: field frames whose legacy shape is the
-      // `{ type, object }` body the generic handlers already dispatch on.
-      case 'DOCUMENT_KEY_REVEAL':
-      case 'DOCUMENT_BLOB_QUOTE':
-      case 'DOCUMENT_BLOB_BATCH': {
-        const prSd = Message.tryParseLegacyBody(message);
-        if (!prSd.ok || !prSd.value || typeof prSd.value !== 'object') {
-          this.emit('warning', `[FABRIC:PEER] ${message.type} parse failed: ${prSd.ok ? 'invalid body' : prSd.error.message}`);
+      case 'DOCUMENT_EXCHANGE':
+      case 'DOCUMENT_EXCHANGE_BLOB': {
+        // Point to point only: never from a peeled onion or a relayed envelope.
+        if (peeledForward || (opts && (opts.peeledForward === true || opts.relayedAsIs === true))) {
+          this.emit('warning', `[FABRIC:PEER] Ignoring ${message.type} that was not sent directly`);
           break;
         }
-        const innerSd = SEALED_DELIVERY_INNER_TYPE_BY_WIRE[message.type];
-        const bodySd = prSd.value.object && typeof prSd.value.object === 'object'
-          ? Object.assign({}, prSd.value, { type: innerSd })
-          : { type: innerSd, object: prSd.value };
-        this._handleGenericMessage(bodySd, origin, socket, message, opts);
+        const prDx = Message.tryParseMessageBody(message);
+        let bodyDx = prDx.ok ? prDx.value : null;
+        if (prDx.ok && prDx.encoding === 'fields') bodyDx = Message.decodeLegacyBody(message.type, prDx.value);
+        if (!bodyDx || typeof bodyDx !== 'object') {
+          this.emit('warning', `[FABRIC:PEER] ${message.type} parse failed`);
+          break;
+        }
+        this._handleDocumentExchangeFrame(message.type, bodyDx, origin, signerPubkeyHex);
         break;
       }
+      // Retired static-hash sale frames: sealed documents are sold only by
+      // negotiated exchange (DOCUMENT_EXCHANGE). Dropped unread.
+      case 'DOCUMENT_KEY_REVEAL':
+      case 'DOCUMENT_BLOB_QUOTE':
+      case 'DOCUMENT_BLOB_BATCH':
+        if (this.settings.debug) this.emit('debug', `[FABRIC:PEER] dropping retired ${message.type} frame`);
+        break;
       // Lightning AMP types (0x2000+). Channel ops stay local; announcements may relay.
       case 'LIGHTNING_WARNING':
       case 'LightningWarning':
@@ -3977,6 +4347,7 @@ class Peer extends Service {
     if (this._isOwnFabricPubkey(signerPubkeyHex)) {
       return this._abortSelfFabricSession(connAddress, 'P2P_SESSION_OFFER from own Fabric identity');
     }
+    if (!this._checkSessionNoiseBinding(message, connAddress, 'P2P_SESSION_OFFER')) return this;
 
     // If we've already bound this Fabric id to a key, reject key-mismatched offers.
     const existingPeer = (this._state.peers && this._state.peers[peerId]) || null;
@@ -4052,6 +4423,10 @@ class Peer extends Service {
         fieldBodies: FIELD_BODIES_VERSION
       }
     };
+    {
+      const conn = this.connections[connAddress];
+      if (conn && conn._fabricNoiseBinding) body.object.noiseBinding = conn._fabricNoiseBinding;
+    }
 
     const PACKET_SESSION_START = Message.fromLegacyBody('P2P_SESSION_OPEN', body).signWithKey(this.key);
     const reply = PACKET_SESSION_START.toBuffer();
@@ -4080,6 +4455,7 @@ class Peer extends Service {
         return this;
       }
     }
+    if (!this._checkSessionNoiseBinding(message, origin && origin.name, 'P2P_SESSION_OPEN')) return this;
     // Hairpin: OPEN signed with our own key (SESSION_OFFER path should catch first).
     // Note: object.initiator === our id is normal when we dialed and they accepted.
     if (this._isOwnFabricPubkey(signerPubkeyHex)) {
@@ -4335,88 +4711,10 @@ class Peer extends Service {
         }
         break;
       case 'DocumentContentKeyReveal':
-      case 'DOCUMENT_KEY_REVEAL': {
-        const reveal = (msg && msg.object) ? msg.object : msg;
-        // Fail closed before claim / reverse-relay: public paymentHashHex alone must
-        // not burn the logical slot or launder junk toward the buyer.
-        if (!isWellFormedKeyReveal(reveal)) {
-          this.emit('warning',
-            '[FABRIC:PEER] DocumentContentKeyReveal rejected: key must be SHA256 preimage of paymentHashHex');
-          break;
-        }
-        // Reverse-relay only well-formed reveals (private DocumentRequest return path).
-        if (reveal && reveal.routeId && this._documentRelayRoutes[reveal.routeId]) {
-          const route = this._documentRelayRoutes[reveal.routeId];
-          const prev = route.prevHopAddress;
-          if (prev && this.connections[prev] && this.connections[prev]._writeFabric &&
-              !(origin && origin.name === prev)) {
-            const fwdBody = {
-              type: KEY_REVEAL_TYPE,
-              object: Object.assign({}, reveal, { routeId: route.prevRouteId || reveal.routeId })
-            };
-            const fwdMsg = Message.fromLegacyBody('DOCUMENT_KEY_REVEAL', fwdBody);
-            fwdMsg.signWithKey(this.key);
-            this.connections[prev]._writeFabric(fwdMsg.toBuffer());
-            this.emit('documentRelayReturn', {
-              routeId: reveal.routeId,
-              prevHopAddress: prev,
-              documentId: reveal.documentId,
-              kind: 'keyReveal',
-              origin
-            });
-            break;
-          }
-        }
-        // Claim only after a successful open so failed opens cannot occupy the slot.
-        const logicKey = this._logicalRegistrationKey('DocumentContentKeyReveal', reveal);
-        if (logicKey && this._logicalRegisterOnce.has(logicKey)) {
-          if (this.settings.debug) {
-            this.emit('debug', '[FABRIC:PEER] Ignoring duplicate DocumentContentKeyReveal');
-          }
-          break;
-        }
-        const opened = this._handleDocumentContentKeyReveal(reveal, origin);
-        if (opened && opened.ok) {
-          this._claimLogicalRegistrationOrPunish(
-            'DocumentContentKeyReveal', reveal, signerPubkeyHex, punishOrigin);
-        }
-        break;
-      }
       case BLOB_QUOTE_TYPE:
-      case 'DOCUMENT_BLOB_QUOTE': {
-        const quote = (msg && msg.object) ? msg.object : msg;
-        if (!isWellFormedBlobQuote(quote)) {
-          this.emit('warning', '[FABRIC:PEER] DocumentBlobQuote rejected: malformed');
-          break;
-        }
-        if (quote.routeId && this._documentRelayRoutes[quote.routeId]) {
-          const route = this._documentRelayRoutes[quote.routeId];
-          const prev = route.prevHopAddress;
-          if (prev && this.connections[prev] && this.connections[prev]._writeFabric &&
-              !(origin && origin.name === prev)) {
-            // Re-signed by this relay: the buyer's fraud evidence names the relay.
-            const fwdMsg = Message.fromLegacyBody('DOCUMENT_BLOB_QUOTE', {
-              type: BLOB_QUOTE_TYPE,
-              object: Object.assign({}, quote, { routeId: route.prevRouteId || quote.routeId })
-            });
-            fwdMsg.signWithKey(this.key);
-            this.connections[prev]._writeFabric(fwdMsg.toBuffer());
-            break;
-          }
-        }
-        this._ingestSealedBlobQuote(quote, origin, wireMessage);
-        break;
-      }
       case BLOB_BATCH_TYPE:
-      case 'DOCUMENT_BLOB_BATCH': {
-        const batch = (msg && msg.object) ? msg.object : msg;
-        if (!isWellFormedBlobBatch(batch)) {
-          this.emit('warning', '[FABRIC:PEER] DocumentBlobBatch rejected: malformed');
-          break;
-        }
-        this._ingestSealedBlobBatch(batch, origin, wireMessage);
+        // Retired static-hash sale bodies: ignored (see DOCUMENT_EXCHANGE).
         break;
-      }
       case 'P2P_SESSION_OFFER':
         this._handleSessionOfferGenericMessage(msg, origin, socket, signerPubkeyHex, handleOpts);
         break;
@@ -4504,7 +4802,9 @@ class Peer extends Service {
               || '';
             this._enqueuePeeringCandidate(obj.host, obj.port, {
               pubkey: advertised,
-              verifiedPubkey: signerPubkeyHex
+              verifiedPubkey: signerPubkeyHex,
+              origin: origin && origin.name,
+              learned: true
             });
           }
         }
@@ -4583,7 +4883,9 @@ class Peer extends Service {
         if (host != null && port != null) {
           this._enqueuePeeringCandidate(host, port, {
             pubkey: announceObj.pubkey || signerPubkeyHex,
-            verifiedPubkey: signerPubkeyHex
+            verifiedPubkey: signerPubkeyHex,
+            origin: origin && origin.name,
+            learned: true
           });
         }
         break;
@@ -4630,7 +4932,7 @@ class Peer extends Service {
             break;
           }
         } catch (_) { /* fall through to ingest */ }
-        const ingest = this._ingestP2pFileSend(msg || message, origin, wireMessage || (message && message.signature ? message : null));
+        const ingest = this._ingestP2pFileSend(msg || message, origin);
         this.emit('file', Object.assign({ message, origin }, ingest));
         if (ingest && ingest.status === 'complete' && ingest.buffer) {
           this.emit('documentReceived', {
@@ -4639,12 +4941,6 @@ class Peer extends Service {
             merkleRootHex: ingest.merkleRootHex,
             verified: !!ingest.verified,
             unindexed: !!ingest.unindexed,
-            origin
-          });
-        } else if (ingest && ingest.status === 'awaiting_key') {
-          this.emit('documentAwaitingKey', {
-            documentId: ingest.documentId,
-            merkleRootHex: ingest.merkleRootHex,
             origin
           });
         } else if (ingest && ingest.status === 'reject') {
@@ -4954,6 +5250,10 @@ class Peer extends Service {
       if (typeof socket.destroy === 'function') socket.destroy();
       return;
     }
+    if (!this._admitInbound(socket)) {
+      if (typeof socket.destroy === 'function') socket.destroy();
+      return;
+    }
 
     socket._destroyFabric = () => {
       this._destroyFabric(socket, target);
@@ -5007,6 +5307,7 @@ class Peer extends Service {
     // Set up NOISE event handlers
     handler.encrypt.on('handshake', (_lk, localPk, remotePk) => {
       socket._fabricNoiseHandshakeOk = true;
+      this._rememberNoiseBinding(socket, localPk, remotePk);
       if (typeof socket.setTimeout === 'function') socket.setTimeout(0);
       if (this.settings.debug) {
         // Transport diagnostics only — never log private key material from the handshake.
@@ -5238,8 +5539,7 @@ class Peer extends Service {
   _respondInventoryFromLocalDocuments (message, origin) {
     if (!origin || !origin.name) return false;
     const req = message.object || {};
-    const docs = this._state.content.documents;
-    if (!docs || typeof docs !== 'object') return false;
+    const docs = (this._state.content.documents && typeof this._state.content.documents === 'object') ? this._state.content.documents : {};
 
     if (req.offerBtc === true) {
       const rates = this._state.content.documentRates || {};
@@ -5256,35 +5556,19 @@ class Peer extends Service {
         const parsed = this._buildDocumentParsedForPublish(docId, body);
         const rateSats = Object.prototype.hasOwnProperty.call(rates, docId) ? rates[docId] : 0;
         if (maxSats != null && Number.isFinite(maxSats) && rateSats > maxSats) continue;
-        const sealedMeta = this._getDocumentSealedMeta(docId);
+        // Priced documents are listed (hash-free) with the sealed ones below.
+        if (this._getSealedBlobDocument(docId)) continue;
         const bodyBuf = this.getDocumentBuffer(docId) || Buffer.alloc(0);
-        const advertiseBuf = sealedMeta ? sealedMeta.ciphertext : bodyBuf;
         let resolved;
         let advertised;
         try {
-          resolved = resolveDocumentContentHashHex({
+          resolved = resolveDocumentContentHashHex({ documentId: docId, parsed, sealed: false });
+          advertised = Document.advertise(bodyBuf, {
             documentId: docId,
-            parsed,
-            sealedMeta: sealedMeta || undefined,
-            sealed: !!sealedMeta
+            chunkBytes,
+            rateSats,
+            includePaymentHashes: true
           });
-          advertised = sealedMeta
-            ? advertiseSealedDocument({
-              ciphertext: sealedMeta.ciphertext,
-              paymentHashHex: sealedMeta.paymentHashHex,
-              encryption: sealedMeta.encryption,
-              plaintextSha256: sealedMeta.plaintextSha256
-            }, {
-              documentId: docId,
-              chunkBytes,
-              rateSats
-            })
-            : Document.advertise(advertiseBuf, {
-              documentId: docId,
-              chunkBytes,
-              rateSats,
-              includePaymentHashes: true
-            });
         } catch (e) {
           this.emit('warning', `[FABRIC:PEER] inventory skipped ${docId}: ${e.message}`);
           continue;
@@ -5297,12 +5581,8 @@ class Peer extends Service {
           contentHashHex: contentHash,
           binding: resolved.binding,
           network: 'bitcoin',
-          size: sealedMeta ? sealedMeta.ciphertext.length : bodyBuf.length
+          size: bodyBuf.length
         };
-        if (sealedMeta) {
-          item.sealed = true;
-          item.encryption = sealedMeta.encryption;
-        }
         item.merkleRootHex = advertised.merkleRootHex;
         item.documentBlobIndex = advertised.index;
         item.contentSha256 = advertised.contentSha256;
@@ -5379,14 +5659,14 @@ class Peer extends Service {
    * `HTLC_MINIMUM_SATS`, since each blob settles with its own HTLC.
    * @param {number} [opts.creditRateSats] Per-blob price on the credit rail:
    * the key is revealed first and the buyer pays afterwards with a channel
-   * transfer, so any positive price works (no HTLC minimum). Convergent
-   * documents only — random-key documents never reveal before payment.
-   * Each credit request goes through `settings.sealedBlobCredit`.
+   * transfer, so any positive price works (no HTLC minimum). The seller
+   * extends that trust: each credit request goes through
+   * `settings.sealedBlobCredit`, bounded by `creditLimitSats`.
+   * If quoting then fails, the same request goes to the optional
+   * `settings.sealedBlobCreditRelease` (e.g. `ChannelBook#releaseCredit`).
    * @param {number} [opts.creditLimitSats] Most a buyer may owe this seller
    * at once (passed to `settings.sealedBlobCredit` as `limitSats`).
    * @param {string} [opts.documentId] Catalog id (default: the Document's).
-   * A convergent document is always published under its tree root, so every
-   * seller's offers line up; a different id is kept only as a local `label`.
    * @returns {{ ok: boolean, documentId: (string|undefined), label: (string|null|undefined), error: (string|undefined) }}
    */
   publishSealedDocument (doc, opts = {}) {
@@ -5398,12 +5678,9 @@ class Peer extends Service {
       return { ok: false, error: `rateSats ${rateSats} is below the ${HTLC_MINIMUM_SATS}-sat HTLC minimum (use 0 for free, or larger blobs)` };
     }
     const creditRateSats = Math.max(0, Math.floor(Number(opts.creditRateSats) || 0));
-    if (creditRateSats > 0 && !doc.convergent) {
-      return { ok: false, error: 'creditRateSats needs a convergent document (private documents are paid before the key is revealed)' };
-    }
     const creditLimitSats = opts.creditLimitSats != null ? Math.max(0, Math.floor(Number(opts.creditLimitSats) || 0)) : null;
     const named = String(opts.documentId || doc.documentId || doc.merkleRootHex || '').trim();
-    const documentId = doc.convergent ? String(doc.merkleRootHex || '') : named;
+    const documentId = named;
     const label = named && named !== documentId ? named : null;
     if (!documentId) return { ok: false, error: 'documentId required' };
     if (!isWireDocumentId(documentId)) return { ok: false, error: 'documentId too long for the wire' };
@@ -5420,9 +5697,6 @@ class Peer extends Service {
     }
     this._forgetSealedBlobDocument(documentId);
     this._sealedBlobSecrets.set(documentId, { doc: held });
-    for (const b of held.blobs) {
-      if (b.paymentHashHex) this._sealedBlobByPaymentHash.set(b.paymentHashHex, { documentId, blobIndex: b.index });
-    }
     if (!this._state.content.documentSealedBlobs) this._state.content.documentSealedBlobs = {};
     if (!this._state.content.documentRates) this._state.content.documentRates = {};
     this._state.content.documentSealedBlobs[documentId] = label ? { record, label } : { record };
@@ -5448,287 +5722,878 @@ class Peer extends Service {
   }
 
   /**
-   * Seller: reveal a convergent blob key on credit (pay after verify). The
-   * request must name the blob's payment hash, set `credit: true`, and carry
-   * a `creditRef` the buyer will name in its channel transfer. The host's
-   * `settings.sealedBlobCredit({ buyer, buyerPubkey, documentId, blobIndex,
-   * priceSats, ref, limitSats })` decides (typically
-   * `ChannelBook#extendCredit`); it must return `true` or `{ ok: true }`.
-   * @param {string} documentId
-   * @param {number} blobIndex
-   * @param {string} paymentHashHex
-   * @param {Object} parsed DocumentRequest body
-   * @param {string|null} peerAddress the buyer's connection
-   * @returns {boolean}
-   * @private
-   */
-  _extendSealedBlobCredit (documentId, blobIndex, paymentHashHex, parsed, peerAddress) {
-    const terms = this._sealedBlobCreditTerms(documentId);
-    const hook = this.settings.sealedBlobCredit;
-    if (!terms || typeof hook !== 'function' || !peerAddress) return false;
-    if (!requestMatchesPaymentHash(parsed, paymentHashHex)) return false;
-    const ref = String(parsed.creditRef || '').trim();
-    if (!ref || ref.length > 256) return false;
-    const row = this.peers && this.peers[peerAddress];
-    const request = {
-      buyer: peerAddress,
-      buyerPubkey: (row && row.publicKey) || null,
-      documentId,
-      blobIndex,
-      priceSats: terms.rateSats,
-      ref,
-      limitSats: terms.limitSats
-    };
-    let out;
-    try {
-      out = hook(request);
-    } catch (e) {
-      out = { ok: false, error: e && e.message ? e.message : String(e) };
-    }
-    const ok = out === true || !!(out && out.ok === true);
-    this.emit('documentBlobCredit', Object.assign({ ok, error: ok ? null : String((out && out.error) || 'credit refused') }, request));
-    return ok;
-  }
-
-  /**
-   * Seller side: the HTLC preimage for `paymentHashHex` — `K_i` for a static
-   * blob hash (`SHA256(K_i)`), or the per-buyer secret `s` of a live
-   * {@link Peer#quoteSealedBlob} quote. Channel hosts hand this to
-   * `ChannelBook` as `preimageFor` so a committed HTLC for a blob we sell is
-   * fulfilled (seller-fulfils; the buyer learns the preimage from the
-   * `ChannelHtlcFulfill`).
-   *
-   * Pass the HTLC being fulfilled: one paying less than the blob's price
-   * (`documentRates`, or the quote's `priceSats`) gets `null`. Without `htlc`
-   * no amount check is possible; settlement code must always pass it. With
-   * `sealedBlobPaymentMode: 'perBuyer'` static hashes are never fulfilled
-   * (that would publish `K_i`).
-   *
-   * A live quote that an HTLC paying its full price is checked against is
-   * pinned: it outlives its `expiresAt` and the quote cap. It is dropped by
-   * {@link Peer#settleSealedBlobQuote}, or when a later lookup or quote
-   * reservation sees that `sealedBlobFundedRetentionMs` (default 7 days) has
-   * passed since it was funded, even if the HTLC is still open. An idle funded
-   * quote is not removed when that period ends. Quotes are held in memory and
-   * do not survive a restart, so a later lookup returns `null`. Persist the
-   * returned preimage until the HTLC settles or fails.
-   * @param {string} paymentHashHex
-   * @param {Object} [htlc] `{ amountSats, expireAfter?, expireHeight? }`
-   * @returns {{ documentId: string, blobIndex: number, preimageHex: string, keyHex: string, perBuyer: boolean, priceSats: number }|null}
-   * `keyHex` is the preimage (kept for callers written against static hashes).
-   */
-  sealedBlobPreimageForPaymentHash (paymentHashHex, htlc = null) {
-    const ph = String(paymentHashHex || '').toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(ph)) return null;
-    const paid = htlc && typeof htlc === 'object' ? Number(htlc.amountSats) : null;
-    if (htlc && !(paid >= 0)) return null;
-    const quote = this._sealedBlobQuotes.get(ph);
-    if (quote) {
-      const now = Date.now();
-      if (this._sealedBlobQuoteLapsed(quote, now)) {
-        this._sealedBlobQuotes.delete(ph);
-        return null;
-      }
-      if (paid != null && paid < quote.priceSats) return null;
-      if (paid != null && !quote.fundedAt) quote.fundedAt = now;
-      return { documentId: quote.documentId, blobIndex: quote.blobIndex, preimageHex: quote.secretHex, keyHex: quote.secretHex, perBuyer: true, priceSats: quote.priceSats };
-    }
-    // Quotes still settle. The static content-key hash does not, unless this
-    // Peer was opted into the legacy rail.
-    if ((this.settings.sealedBlobPaymentMode || 'private') !== 'static') return null;
-    const hit = this._sealedBlobByPaymentHash.get(ph);
-    if (!hit) return null;
-    const doc = this._getSealedBlobDocument(hit.documentId);
-    const keyHex = doc && doc.keyFor(hit.blobIndex);
-    if (!keyHex || doc.paymentHashFor(hit.blobIndex) !== ph) return null;
-    const priceSats = this._sealedBlobPriceSats(hit.documentId);
-    if (paid != null && paid < priceSats) return null;
-    return { documentId: hit.documentId, blobIndex: hit.blobIndex, preimageHex: keyHex, keyHex, perBuyer: false, priceSats };
-  }
-
-  /**
    * Per-blob ask for a published sealed document.
    * @param {string} documentId
    * @returns {number}
    * @private
    */
+  /**
+   * Whether a document is sold (a per-blob or credit price). A free document
+   * may still have a sealed copy, listed for exchange on the free rail.
+   * @private
+   */
+  _documentPriced (documentId) {
+    return this._sealedBlobPriceSats(documentId) > 0 || !!this._sealedBlobCreditTerms(documentId);
+  }
+
+  /**
+   * Seal a free document's plaintext and list it for exchange at rate 0.
+   * @private
+   * @returns {boolean} listed
+   */
+  _listFreeDocumentForExchange (documentId, body) {
+    try {
+      const doc = Document.seal(Buffer.isBuffer(body) ? body : Buffer.from(String(body == null ? '' : body), 'utf8'));
+      const out = this.publishSealedDocument(doc, { rateSats: 0, documentId });
+      if (!out.ok) this.emit('warning', `[FABRIC:PEER] could not list free ${documentId} for exchange: ${out.error}`);
+      return out.ok;
+    } catch (err) {
+      this.emit('warning', `[FABRIC:PEER] could not list free ${documentId} for exchange: ${err.message}`);
+      return false;
+    }
+  }
+
   _sealedBlobPriceSats (documentId) {
     const rates = this._state.content.documentRates || {};
     const rate = Object.prototype.hasOwnProperty.call(rates, documentId) ? Number(rates[documentId]) : 0;
     return Number.isFinite(rate) && rate > 0 ? Math.floor(rate) : 0;
   }
 
+  // ---------------------------------------------------------------------
+  // Negotiated blob exchanges (types/documentExchange)
+  // ---------------------------------------------------------------------
+
   /**
-   * Seller: issue a per-buyer quote for one blob (see
-   * `Document.createBlobQuote`). The buyer funds
-   * an HTLC to `quote.paymentHashHex`; fulfilling it reveals `s`, which
-   * unwraps `K_i` only for the holder of `quote.wrappedKeyHex`. Quotes live
-   * in a bounded private map until `expiresAt`.
-   * @param {Object} opts
-   * @param {string} opts.documentId
-   * @param {number} opts.blobIndex
-   * @param {number} [opts.ttlMs] default `sealedBlobQuoteTtlMs` (1 h)
-   * @returns {{ ok: boolean, quote: (Object|undefined), error: (string|undefined) }}
+   * 32-byte private key that signs this Peer's exchange bodies: its Fabric
+   * key, so a body's signer is the author of the AMP frame that carries it.
+   * @private
    */
-  quoteSealedBlob (opts = {}) {
-    const documentId = String(opts.documentId || '').trim();
-    const blobIndex = Math.round(Number(opts.blobIndex));
-    const doc = documentId ? this._getSealedBlobDocument(documentId) : null;
-    if (!doc) return { ok: false, error: 'unknown sealed document' };
-    const leaf = Number.isInteger(blobIndex) ? doc.blob(blobIndex) : null;
-    const keyHex = leaf ? doc.keyFor(blobIndex) : null;
-    if (!leaf || !keyHex) return { ok: false, error: 'unknown blob index' };
-    if (!this._reserveSealedBlobQuoteSlot()) return { ok: false, error: 'too many funded quotes waiting to settle' };
-    const ttlSetting = Number(opts.ttlMs || this.settings.sealedBlobQuoteTtlMs);
-    const ttl = Number.isFinite(ttlSetting) && ttlSetting > 0 ? ttlSetting : 60 * 60 * 1000;
-    const priceSats = this._sealedBlobPriceSats(documentId);
-    const expiresAt = Date.now() + ttl;
-    const { quote, secretHex } = createBlobQuote({
-      documentId,
-      merkleRootHex: doc.merkleRootHex,
-      blobIndex,
-      blobHashHex: leaf.blobHashHex,
-      keyHex,
-      amountSats: priceSats,
-      expiresAt
-    });
-    this._sealedBlobQuotes.set(quote.paymentHashHex, {
-      documentId,
-      blobIndex,
-      secretHex,
-      priceSats,
-      expiresAt,
-      keyHashHex: quote.keyHashHex
-    });
-    return { ok: true, quote };
+  _exchangeKey () {
+    const priv = this.key && this.key.private;
+    if (!priv) throw new Error('document exchanges need this Peer\'s private key');
+    return Buffer.isBuffer(priv) ? priv : Buffer.from(String(priv), 'hex');
+  }
+
+  /** @private */
+  _exchangeLimits () {
+    const c = this.settings.documentExchanges || {};
+    const maxOpen = Number(c.maxOpen);
+    const maxPerPeer = Number(c.maxPerPeer);
+    return {
+      maxOpen: Number.isInteger(maxOpen) && maxOpen > 0 ? maxOpen : PEER_MAX_DOCUMENT_EXCHANGES,
+      maxPerPeer: Number.isInteger(maxPerPeer) && maxPerPeer > 0 ? maxPerPeer : PEER_MAX_DOCUMENT_EXCHANGES_PER_PEER
+    };
   }
 
   /**
-   * Seller: one preimage wraps every key from `start` through `end`.
-   * The wraps are returned to the caller to send to that buyer. They are
-   * not written onto the public inventory item.
+   * Room for another exchange with `peerAddress`? Finished exchanges are
+   * dropped first, and expired ones are expired.
+   * @private
+   */
+  _exchangeRoom (peerAddress) {
+    const finished = ['complete', 'fraud', 'aborted', 'expired'];
+    for (const [id, row] of this._documentExchanges) {
+      row.exchange.tick();
+      if (finished.includes(row.exchange.status) && !row.keep) this._documentExchanges.delete(id);
+      else if (this._creditOverdue(row)) {
+        // Revealed on credit, never settled, past its deadline: it no longer
+        // holds an exchange slot, but stays a receivable the host can still
+        // confirm (`confirmDocumentExchangeCredit`) when a transfer arrives.
+        this._documentExchanges.delete(id);
+        this._creditReceivables.set(id, row);
+        this.emit('documentExchangeCreditOverdue', { exchangeId: id, priceSats: row.exchange.priceSats, origin: row.peer });
+      }
+    }
+    const maxReceivables = this._exchangeLimits().maxOpen * 4;
+    for (const [id, row] of this._creditReceivables) {
+      if (this._creditReceivables.size <= maxReceivables) break;
+      this._creditReceivables.delete(id);
+      // Drop the live row, not the debt: the host gets a compact receivable
+      // to persist, and a late confirm still names what was owed.
+      const receivable = {
+        exchangeId: id,
+        priceSats: row.exchange.priceSats,
+        origin: row.peer,
+        expiresAt: row.exchange.terms ? row.exchange.terms.expiresAt : null,
+        evictedAt: Date.now()
+      };
+      this._creditEvicted.set(id, receivable);
+      this.emit('documentExchangeCreditEvicted', receivable);
+    }
+    for (const id of this._creditEvicted.keys()) {
+      if (this._creditEvicted.size <= maxReceivables * 16) break;
+      this._creditEvicted.delete(id);
+    }
+    const { maxOpen, maxPerPeer } = this._exchangeLimits();
+    if (this._documentExchanges.size >= maxOpen) return false;
+    let mine = 0;
+    for (const row of this._documentExchanges.values()) if (row.peer === peerAddress) mine++;
+    return mine < maxPerPeer;
+  }
+
+  /**
+   * A seller's credit exchange, revealed but unsettled past its deadline.
+   * @private
+   */
+  _creditOverdue (row) {
+    const ex = row.exchange;
+    if (row.role !== 'seller' || ex.status !== 'revealed' || !ex.terms || ex.terms.rail !== 'credit') return false;
+    return Number(ex.terms.expiresAt) <= Date.now();
+  }
+
+  /**
+   * An exchange row by id, including overdue credit receivables.
+   * @private
+   */
+  _exchangeRowById (exchangeId) {
+    const id = String(exchangeId || '').toLowerCase();
+    return this._documentExchanges.get(id) || (this._creditReceivables && this._creditReceivables.get(id)) || null;
+  }
+
+  /**
+   * Wire one exchange's outbound bodies and ciphertexts to its peer.
+   * @private
+   */
+  _bindExchange (exchange, peerAddress, row = null) {
+    // The row's address can change when its counterparty reconnects.
+    const target = () => (row && row.peer) || peerAddress;
+    exchange.on('send', (body) => {
+      const sent = this._writeExchangeFrame(target(), 'DOCUMENT_EXCHANGE', body);
+      if (row) row.lastSendOk = sent !== false;
+      return sent;
+    });
+    exchange.on('deliver', (d) => {
+      const sent = this._writeExchangeFrame(target(), 'DOCUMENT_EXCHANGE_BLOB', {
+        exchangeId: d.exchangeId,
+        index: d.index,
+        ciphertext: Buffer.from(d.ciphertext).toString('base64')
+      });
+      // Tell the exchange: a refused ciphertext stays pending, and a free
+      // exchange does not reveal (or complete) until it goes out.
+      if (sent === false) d.sent = false;
+    });
+    exchange.on('state', (ev) => {
+      const view = exchange.toJSON();
+      this.emit('documentExchangeState', Object.assign({}, view, ev));
+    });
+  }
+
+  /**
+   * Whether a frame from `peerAddress`, signed by `author`, belongs to an
+   * exchange. The address it was opened on matches. So does the exchange's
+   * counterparty key on another address (a reconnect from a new port, or a
+   * row restored by {@link Peer#importDocumentExchanges}); the row then
+   * follows it to that address.
+   * @private
+   */
+  _exchangeFrameFrom (row, peerAddress, author) {
+    // The key that must sign: the exchange's counterparty once the terms (or
+    // open) name it, else the authenticated key of the connection it was
+    // opened on. Checked on every address, the saved one included: a row
+    // restored with an address does not prove who now holds that address.
+    const expected = row.exchange.counterparty || row.peerKey || null;
+    if (expected) {
+      if (!author || Key.pubkeyXOnly(expected) !== author) return false;
+      if (row.peer !== peerAddress) row.peer = peerAddress;
+      return true;
+    }
+    return row.peer === peerAddress;
+  }
+
+  /**
+   * The authenticated key of a connection, x-only, when known.
+   * @private
+   */
+  _connectionPeerKey (peerAddress) {
+    const p = this.peers && this.peers[peerAddress];
+    const pk = p && p.publicKey ? normalizePeerPubkeyHex(p.publicKey) : null;
+    return pk ? Key.pubkeyXOnly(pk) : null;
+  }
+
+  /** @private */
+  _writeExchangeFrame (peerAddress, type, body) {
+    const conn = this.connections[peerAddress];
+    if (!conn || typeof conn._writeFabric !== 'function') {
+      this.emit('warning', `[FABRIC:PEER] ${type} not sent: no connection to ${peerAddress}`);
+      return false;
+    }
+    const msg = Message.fromLegacyBody(type, body).signWithKey(this.key);
+    return conn._writeFabric(msg.toBuffer());
+  }
+
+  /**
+   * Handle one directed exchange frame. The body's own signer must be the
+   * AMP author, and an exchange only talks to the peer it was opened with.
+   * @private
+   */
+  _handleDocumentExchangeFrame (wireType, body, origin, signerPubkeyHex) {
+    const peerAddress = origin && (origin.name != null ? origin.name : origin);
+    const author = Key.pubkeyXOnly(signerPubkeyHex);
+    if (!peerAddress || !author) return;
+    if (wireType === 'DOCUMENT_EXCHANGE_BLOB') {
+      const row = this._documentExchanges.get(String(body.exchangeId || '').toLowerCase());
+      if (!row || row.role !== 'buyer' || !this._exchangeFrameFrom(row, peerAddress, author)) return;
+      let ciphertext;
+      try { ciphertext = Buffer.from(String(body.ciphertext || ''), 'base64'); } catch (_) { return; }
+      const out = row.exchange.receiveBlob({ index: body.index, ciphertext });
+      if (!out.ok) {
+        this.emit('documentExchangeRejected', { exchangeId: row.exchange.exchangeId, error: out.error, origin: peerAddress });
+        return;
+      }
+      if (out.delivered && row.exchange.status === 'delivered') this._emitExchangeDelivered(row);
+      if (out.blobs) this._emitExchangeComplete(row);
+      if (out.fraud) this.emit('documentExchangeFraud', { exchangeId: row.exchange.exchangeId, proof: out.fraud, origin: peerAddress });
+      return;
+    }
+    const T = DocumentExchange.TYPES;
+    const exchangeId = String(body.exchangeId || '').toLowerCase();
+    if (body.type === T.OPEN) {
+      if (body.buyer !== author) return this.emit('warning', '[FABRIC:PEER] DocumentExchangeOpen not signed by its sender');
+      if (this._documentExchanges.has(exchangeId)) return;
+      return this._answerDocumentExchange(body, peerAddress);
+    }
+    const row = this._exchangeRowById(exchangeId);
+    if (!row || !this._exchangeFrameFrom(row, peerAddress, author)) return;
+    const ex = row.exchange;
+    if (body.type === T.ABORT) {
+      if (ex.receiveAbort(body).ok) this.emit('documentExchangeAborted', { exchangeId, by: 'counterparty', reason: body.reason || '' });
+      return;
+    }
+    if (row.role === 'buyer') {
+      if (body.type === T.TERMS) {
+        const out = ex.receiveTerms(body, { seller: author });
+        if (!out.ok) {
+          this.emit('documentExchangeRejected', { exchangeId, error: out.error, origin: peerAddress });
+          ex.abort(`terms refused: ${out.error}`);
+          return;
+        }
+        this.emit('documentExchangeTerms', { exchangeId, terms: ex.terms, origin: peerAddress });
+        return;
+      }
+      if (body.type === T.REVEAL) {
+        const out = ex.receiveSecret({ reveal: body });
+        return this._afterExchangeSecret(row, out);
+      }
+      return;
+    }
+    if (row.role === 'seller' && body.type === T.FUNDED) {
+      const out = ex.receiveFunded(body);
+      if (!out.ok) {
+        this.emit('documentExchangeRejected', { exchangeId, error: out.error, origin: peerAddress });
+        return;
+      }
+      // The host checks the payment (L1 HTLC, channel HTLC, credit transfer)
+      // before revealing; see revealDocumentExchange / documentExchangePreimage.
+      // Credit completes only once the ledger shows the transfer: the
+      // `sealedBlobCreditSettled(ref)` hook here, or confirmDocumentExchangeCredit later.
+      if (ex.terms.rail === 'credit' && ex.status === 'revealed' && typeof this.settings.sealedBlobCreditSettled === 'function') {
+        let settled = false;
+        try {
+          const r = this.settings.sealedBlobCreditSettled({ ref: exchangeId, exchangeId, priceSats: ex.terms.priceSats, creditRef: out.funded && out.funded.creditRef, origin: peerAddress });
+          settled = r === true || !!(r && r.ok === true);
+        } catch (_) {}
+        if (settled) ex.confirmCredit();
+      }
+      // Lightning: the notice is only a hint to ask the node now.
+      if (ex.terms.rail === 'lightning' && ex.status === 'quoted') this._checkDocumentExchangeLightning(row);
+      this.emit('documentExchangeFunded', { exchangeId, rail: ex.terms.rail, funded: out.funded, terms: ex.terms, origin: peerAddress, complete: ex.status === 'complete' });
+    }
+  }
+
+  /**
+   * Seller: answer an open with terms and per-exchange ciphertexts.
+   * @private
+   */
+  _answerDocumentExchange (body, peerAddress) {
+    const abortRaw = (reason) => {
+      try {
+        const abort = DocumentExchange.createAbort({ exchangeId: body.exchangeId, reason }, this._exchangeKey());
+        this._writeExchangeFrame(peerAddress, 'DOCUMENT_EXCHANGE', abort);
+      } catch (_) {}
+      this.emit('documentExchangeRefused', { exchangeId: body.exchangeId, reason, origin: peerAddress });
+    };
+    if (!this._exchangeRoom(peerAddress)) return abortRaw('too many open exchanges');
+    const read = DocumentExchange.readOpen(body);
+    if (!read.ok) return abortRaw(read.error);
+    const open = read.open;
+    const doc = this._getSealedBlobDocument(open.documentId);
+    if (!doc) return abortRaw('document not held');
+    // Every requested blob, before any hook runs (a refused open must not
+    // leave credit reserved).
+    for (const index of open.blobs) {
+      if (!doc.blob(index) || !doc.bytesFor(index) || !doc.keyFor(index)) return abortRaw(`blob ${index} is not held`);
+    }
+    const rate = this._sealedBlobPriceSats(open.documentId);
+    const credit = this._sealedBlobCreditTerms(open.documentId);
+    // A credit-only listing (no base rate) is priced, never free.
+    const priced = rate > 0 || !!(credit && credit.rateSats > 0);
+    let priceSats = rate * open.blobs.length;
+    if (open.rail === 'free' && priced) return abortRaw('this document is not free');
+    if (open.rail !== 'free' && !priced) return abortRaw('this document is free: use the free rail');
+    if ((open.rail === 'htlc' || open.rail === 'channel' || open.rail === 'lightning') && rate <= 0) return abortRaw('this document is sold on credit only');
+    // Lightning rail: the seller's node must issue an invoice locked to the
+    // exchange secret; without the hook this seller does not take Lightning.
+    if (open.rail === 'lightning' && typeof this.settings.lightningInvoice !== 'function') return abortRaw('no lightning on this seller');
+    let creditRequest = null;
+    if (open.rail === 'credit') {
+      const hook = this.settings.sealedBlobCredit;
+      if (!credit || typeof hook !== 'function') return abortRaw('no credit on this document');
+      priceSats = credit.rateSats * open.blobs.length;
+      // Before the hook: a refused open must not leave credit reserved.
+      if (priceSats > open.maxSats) return abortRaw('price is above maxSats');
+      const row = this.peers && this.peers[peerAddress];
+      const request = { buyer: peerAddress, buyerPubkey: (row && row.publicKey) || null, documentId: open.documentId, blobIndexes: open.blobs.slice(), priceSats, ref: open.exchangeId, limitSats: credit.limitSats };
+      let ok = false;
+      try {
+        const out = hook(request);
+        ok = out === true || !!(out && out.ok === true);
+      } catch (_) {}
+      this.emit('documentBlobCredit', Object.assign({ ok }, request));
+      if (!ok) return abortRaw('credit refused');
+      creditRequest = request;
+    }
+    if (open.rail === 'htlc' && priceSats < HTLC_MINIMUM_SATS) return abortRaw(`price below the ${HTLC_MINIMUM_SATS}-sat HTLC minimum`);
+    if (priceSats > open.maxSats) return abortRaw('price is above maxSats');
+    const exchange = new DocumentExchange({ role: 'seller', key: this._exchangeKey() });
+    const row = { exchange, role: 'seller', peer: peerAddress, created: Date.now() };
+    this._documentExchanges.set(open.exchangeId, row);
+    this._bindExchange(exchange, peerAddress, row);
+    const plaintextFor = (index) => {
+      const leaf = doc.blob(index);
+      const ct = doc.bytesFor(index);
+      const key = doc.keyFor(index);
+      if (!leaf || !ct || !key) return null;
+      try { return Document.openCiphertext(ct, key, leaf.iv); } catch (_) { return null; }
+    };
+    if (open.rail === 'lightning') {
+      // Diverges here: the invoice must exist before the terms that commit
+      // to it, and the seller's node needs the preimage `S` to issue it. Draw
+      // `S`, ask the node for an invoice locked to it, then quote with both.
+      const secretHex = crypto.randomBytes(32).toString('hex');
+      const paymentHashHex = crypto.createHash('sha256').update(Buffer.from(secretHex, 'hex')).digest('hex');
+      const expirySeconds = Math.max(60, Math.ceil((open.expiresAt - Date.now()) / 1000) + 60);
+      const request = { preimageHex: secretHex, paymentHashHex, amountMsat: priceSats * 1000, label: `fabric-dx-${open.exchangeId}`, description: 'Fabric document exchange', expirySeconds };
+      Promise.resolve()
+        .then(() => this.settings.lightningInvoice(request))
+        .then((result) => {
+          const invoice = typeof result === 'string' ? result : (result && (result.bolt11 || result.invoice));
+          if (!invoice) throw new Error('the lightning node issued no invoice');
+          if (this._documentExchanges.get(open.exchangeId) !== row || exchange.status !== 'new') return;
+          this._quoteDocumentExchange(row, body, open, { plaintextFor, priceSats, secret: secretHex, invoice }, abortRaw, null);
+        })
+        .catch((err) => {
+          if (this._documentExchanges.get(open.exchangeId) === row) this._documentExchanges.delete(open.exchangeId);
+          abortRaw(`lightning invoice failed: ${err && err.message ? err.message : err}`);
+        });
+      return;
+    }
+    this._quoteDocumentExchange(row, body, open, { plaintextFor, priceSats, refundLocktime: this.settings.inventoryHtlcLocktimeHeight || undefined }, abortRaw, creditRequest);
+  }
+
+  /**
+   * Seller: quote an open whose price and rail are settled, and send terms
+   * and ciphertexts.
+   * @private
+   */
+  _quoteDocumentExchange (row, body, open, offer, abortRaw, creditRequest) {
+    const exchange = row.exchange;
+    const priceSats = offer.priceSats;
+    const out = exchange.quote(body, offer);
+    if (!out.ok) {
+      this._documentExchanges.delete(open.exchangeId);
+      // Credit was reserved for terms the buyer will never get: release it.
+      if (creditRequest && typeof this.settings.sealedBlobCreditRelease === 'function') {
+        try { this.settings.sealedBlobCreditRelease(creditRequest); } catch (_) {}
+      }
+      return abortRaw(out.error);
+    }
+    if (out.undelivered && out.undelivered.length) {
+      this.emit('documentExchangeUndelivered', { exchangeId: open.exchangeId, blobs: out.undelivered.slice(), origin: row.peer });
+    }
+    if (open.rail === 'credit') exchange.reveal();
+    this.emit('documentExchangeQuoted', { exchangeId: open.exchangeId, documentId: open.documentId, blobs: open.blobs.slice(), rail: open.rail, priceSats, origin: row.peer });
+  }
+
+  /**
+   * Buyer: open an exchange with a seller for some blobs of a document.
+   * @param {string} peerAddress connected seller
    * @param {Object} opts
    * @param {string} opts.documentId
-   * @param {number} opts.start
-   * @param {number} opts.end
-   * @param {number} [opts.amountSats] Ask above the listed price (rate × blobs). It never lowers it: a lower, non-finite, or negative amount quotes the listed price.
-   * @param {number} [opts.maxSats] The buyer's ceiling: a price above it is refused, and no quote is kept.
-   * @param {number} [opts.ttlMs] default `sealedBlobQuoteTtlMs` (1 h); the quote expires after it.
-   * @returns {{ ok: boolean, batch: (Object|undefined), error: (string|undefined) }}
+   * @param {number[]} opts.blobs strictly increasing indices (at most `DocumentExchange.MAX_EXCHANGE_BLOBS`)
+   * @param {number} opts.maxSats most to pay for them
+   * @param {string} [opts.rail='htlc'] `htlc`, `channel`, `lightning`, `credit`, or `free`
+   * @param {number} [opts.ttlMs] how long the open stands (default one hour)
+   * @returns {{ ok: boolean, exchangeId: (string|undefined), error: (string|undefined) }}
    */
-  quoteSealedBatch (opts = {}) {
-    const documentId = String(opts.documentId || '').trim();
-    const start = Math.round(Number(opts.start));
-    const end = Math.round(Number(opts.end));
-    const doc = documentId ? this._getSealedBlobDocument(documentId) : null;
-    if (!doc) return { ok: false, error: 'unknown sealed document' };
-    if (!Number.isInteger(start) || !Number.isInteger(end) || end < start) return { ok: false, error: 'bad batch range' };
-    const rangeSetting = Number(this.settings.maxSealedBlobBatchBlobs);
-    const maxRange = Number.isSafeInteger(rangeSetting) && rangeSetting > 0 ? rangeSetting : 4096;
-    if (end - start + 1 > maxRange) return { ok: false, error: `batch range over ${maxRange} blobs` };
-    const blobs = [];
-    for (let i = start; i <= end; i++) {
-      const leaf = doc.blob(i);
-      const keyHex = leaf ? doc.keyFor(i) : null;
-      if (!leaf || !keyHex) return { ok: false, error: `unknown blob index ${i}` };
-      blobs.push({ blobIndex: i, blobHashHex: leaf.blobHashHex, keyHex });
+  openDocumentExchange (peerAddress, opts = {}) {
+    if (!peerAddress || !this.connections[peerAddress]) return { ok: false, error: 'not connected to that peer' };
+    if (!this._exchangeRoom(peerAddress)) return { ok: false, error: 'too many open exchanges' };
+    let exchange;
+    try {
+      exchange = new DocumentExchange({ role: 'buyer', key: this._exchangeKey(), lightningNetwork: this.settings.lightningNetwork || null });
+    } catch (err) {
+      return { ok: false, error: err.message };
     }
-    const listed = this._sealedBlobPriceSats(documentId) * blobs.length;
-    if (!Number.isSafeInteger(listed) || listed < 0) return { ok: false, error: 'bad listed price' };
-    const asked = opts.amountSats != null ? Math.floor(Number(opts.amountSats)) : NaN;
-    const price = Number.isSafeInteger(asked) && asked > listed ? asked : listed;
-    const ceiling = opts.maxSats != null ? Number(opts.maxSats) : NaN;
-    if (Number.isFinite(ceiling) && price > ceiling) return { ok: false, error: 'price above maxSats' };
-    if (!this._reserveSealedBlobQuoteSlot()) return { ok: false, error: 'too many funded quotes waiting to settle' };
-    const ttlSetting = Number(opts.ttlMs || this.settings.sealedBlobQuoteTtlMs);
-    const ttl = Number.isFinite(ttlSetting) && ttlSetting > 0 ? ttlSetting : 60 * 60 * 1000;
-    const { batch, secretHex } = createBlobBatch({
-      documentId,
-      merkleRootHex: doc.merkleRootHex,
+    const row = { exchange, role: 'buyer', peer: peerAddress, peerKey: this._connectionPeerKey(peerAddress), created: Date.now() };
+    try {
+      const ttl = Number(opts.ttlMs);
+      const params = {
+        documentId: opts.documentId,
+        blobs: opts.blobs,
+        maxSats: opts.maxSats,
+        rail: opts.rail || 'htlc'
+      };
+      if (ttl > 0) params.expiresAt = Date.now() + Math.min(ttl, DocumentExchange.MAX_EXCHANGE_TTL_MS);
+      // Bind before start so the open goes out on `send`.
+      const id = { value: null };
+      exchange.once('send', (b) => { id.value = b.exchangeId; this._documentExchanges.set(b.exchangeId, row); });
+      this._bindExchange(exchange, peerAddress, row);
+      exchange.start(params);
+      if (row.lastSendOk === false) {
+        // The seller never got the open: no row for an exchange that never began.
+        if (id.value) this._documentExchanges.delete(id.value);
+        return { ok: false, error: 'open not sent (connection refused the frame)' };
+      }
+      return { ok: true, exchangeId: id.value };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+
+  /**
+   * Buyer: every committed ciphertext is held; pay to `paymentHashHex`.
+   * @private
+   */
+  _emitExchangeDelivered (row) {
+    const ex = row.exchange;
+    this.emit('documentExchangeDelivered', {
+      exchangeId: ex.exchangeId,
+      documentId: ex.terms.documentId,
+      rail: ex.terms.rail,
+      priceSats: ex.terms.priceSats,
+      paymentHashHex: ex.terms.paymentHashHex,
+      sellerPubkey: ex.terms.seller,
+      refundLocktime: ex.terms.refundLocktime != null ? ex.terms.refundLocktime : null,
+      // Lightning rail: the BOLT11 the signed terms commit to.
+      invoice: ex.terms.invoice || null,
+      origin: row.peer
+    });
+  }
+
+  /** @private */
+  _emitExchangeComplete (row) {
+    const ex = row.exchange;
+    const opened = ex.export();
+    const blobs = (ex._state.plaintexts || []).map((b) => ({ index: b.index, plaintext: b.plaintext }));
+    this.emit('documentExchangeComplete', {
+      exchangeId: ex.exchangeId,
+      documentId: ex.terms.documentId,
+      rail: ex.terms.rail,
+      priceSats: ex.terms.priceSats,
+      // A reveal that came before the last ciphertext completes without a
+      // delivered event: listeners check the signed terms from here.
+      sellerPubkey: ex.terms.seller,
       blobs,
-      amountSats: price,
-      expiresAt: Date.now() + ttl
+      paid: opened.paid,
+      // The buyer's own secret: lets its channel host fulfil the HTLC it offered.
+      secretHex: opened.secretHex,
+      paymentHashHex: ex.terms.paymentHashHex,
+      origin: row.peer
     });
-    this._sealedBlobQuotes.set(batch.paymentHashHex, {
-      documentId,
-      blobIndex: start,
-      batchEnd: end,
-      secretHex,
-      priceSats: price,
-      expiresAt: batch.expiresAt,
-      keyHashHex: null
-    });
-    return { ok: true, batch };
+  }
+
+  /** @private */
+  _afterExchangeSecret (row, out) {
+    if (!out) return out;
+    if (out.fraud) {
+      this.emit('documentExchangeFraud', { exchangeId: row.exchange.exchangeId, proof: out.fraud, origin: row.peer });
+    } else if (out.ok && out.blobs) {
+      this._emitExchangeComplete(row);
+    }
+    return out;
   }
 
   /**
-   * Seller: the HTLC for a funded quote has settled (or failed for good), so
-   * its secret is no longer needed.
+   * Buyer: report payment (HTLC funded to the terms' payment hash, or a
+   * channel HTLC). Only once every ciphertext is held.
+   * @param {string} exchangeId
+   * @param {Object} [details] `{ txid?, vout?, channelId?, htlcId? }`
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  fundDocumentExchange (exchangeId, details = {}) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    try {
+      row.lastSendOk = undefined;
+      row.exchange.markFunded(details);
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+    // Recorded either way; a refused send is retried with resendDocumentExchangeFunded.
+    if (row.lastSendOk === false) return { ok: false, recorded: true, error: 'funded notice not sent (connection refused the frame)' };
+    return { ok: true, recorded: true };
+  }
+
+  /**
+   * Buyer: send a recorded funded notice again (after a refused send or a
+   * reconnect).
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  resendDocumentExchangeFunded (exchangeId) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    // The seller may have reconnected on another connection: send where its
+    // key is authenticated now, not to a stale address.
+    const sellerKey = Key.pubkeyXOnly(row.exchange.counterparty || row.peerKey || '');
+    if (sellerKey && (!this.connections[row.peer] || this._connectionPeerKey(row.peer) !== sellerKey)) {
+      const live = Object.keys(this.connections || {}).find((addr) => this._connectionPeerKey(addr) === sellerKey);
+      // No connection authenticated as the seller: keep the notice pending
+      // rather than write it to whoever holds the old address now.
+      if (!live) return { ok: false, error: 'seller not connected' };
+      row.peer = live;
+    }
+    row.lastSendOk = undefined;
+    if (!row.exchange.resendFunded()) return { ok: false, error: `no funded notice while ${row.exchange.status}` };
+    return row.lastSendOk === false ? { ok: false, error: 'funded notice not sent (connection refused the frame)' } : { ok: true };
+  }
+
+  /**
+   * Buyer: may new funding for this exchange start now (all ciphertexts held,
+   * terms not expired)? Check before committing funds.
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  canFundDocumentExchange (exchangeId) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    return row.exchange.canFund();
+  }
+
+  /**
+   * Buyer: a payment for this exchange is about to start. Checks
+   * {@link Peer#canFundDocumentExchange}; from then on the deadline no longer
+   * expires it, so a payment that confirms late is still recorded. End it
+   * with {@link Peer#refundDocumentExchange} if the HTLC is refunded.
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  beginDocumentExchangeFunding (exchangeId) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    return row.exchange.beginFunding();
+  }
+
+  /**
+   * Buyer: the payment for this exchange was refunded (or abandoned); end
+   * it and drop its ciphertexts.
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  refundDocumentExchange (exchangeId) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    return row.exchange.markRefunded();
+  }
+
+  /**
+   * Buyer on the lightning rail: pay the invoice the signed terms carry
+   * through `settings.lightningPay` (for example
+   * {@link Lightning#documentExchangeHooks}), and open the ciphertexts with
+   * the preimage the payment returns. The seller is told with a funded
+   * notice. A thrown or unresolved payment leaves funding begun: the host
+   * ends it with {@link Peer#refundDocumentExchange} only once its node
+   * reports the payment failed, since a pending HTLC may still settle.
+   * @param {string} exchangeId
+   * @returns {Promise<{ ok: boolean, blobs: (Array|undefined), fraud: (Object|undefined), pending: (boolean|undefined), error: (string|undefined) }>}
+   */
+  async payDocumentExchangeLightning (exchangeId) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    const ex = row.exchange;
+    if (!ex.terms || ex.terms.rail !== 'lightning') return { ok: false, error: 'not a lightning exchange' };
+    if (typeof this.settings.lightningPay !== 'function') return { ok: false, error: 'no lightning on this peer' };
+    // Paid already: the blobs are open. Ended otherwise: a payment now could
+    // not be received, so the node is not asked to pay.
+    if (ex.status === 'complete') return { ok: true, complete: true };
+    if (!['delivered', 'funded'].includes(ex.status)) return { ok: false, error: `cannot pay while ${ex.status}` };
+    if (!ex.fundingStarted) {
+      const begun = ex.beginFunding();
+      if (!begun.ok) return begun;
+    }
+    let result;
+    try {
+      result = await this.settings.lightningPay({ invoice: ex.terms.invoice, paymentHashHex: ex.terms.paymentHashHex, amountMsat: ex.terms.priceSats * 1000, exchangeId: ex.exchangeId });
+    } catch (err) {
+      // The seller's reveal may have opened the blobs while the node paid.
+      if (ex.status === 'complete') return { ok: true, complete: true };
+      return { ok: false, pending: true, error: `lightning payment did not complete: ${err && err.message ? err.message : err}` };
+    }
+    // Opened by the seller's reveal meanwhile: already complete (and
+    // announced); the preimage adds nothing.
+    if (ex.status === 'complete') return { ok: true, complete: true };
+    const preimage = result && (result.paymentPreimage || result.payment_preimage || result.preimageHex);
+    if (!preimage) return { ok: false, pending: true, error: 'lightning payment returned no preimage' };
+    if (ex.status === 'delivered') {
+      try { ex.markFunded({}); } catch (_) {}
+    }
+    return this._afterExchangeSecret(row, ex.receiveSecret({ secretHex: String(preimage) }));
+  }
+
+  /**
+   * Seller on the lightning rail: its node reports the invoice for this
+   * exchange paid. Completes the exchange and sends a signed reveal (the
+   * buyer already has `S` from the payment; the reveal covers a lost
+   * payment result).
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  settleDocumentExchangeLightning (exchangeId) {
+    const row = this._exchangeRowById(exchangeId);
+    if (!row || row.role !== 'seller') return { ok: false, error: 'unknown exchange' };
+    const settledBefore = row.exchange.status === 'complete';
+    row.lastSendOk = undefined;
+    try {
+      row.exchange.settleLightning();
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+    // Settled either way; a refused write is reported, and the row (with its
+    // signed reveal) is kept so the host can call this again to resend it.
+    // Marked before listeners run: one that opens another exchange triggers
+    // the admission sweep, which must not drop this row.
+    row.keep = row.lastSendOk === false;
+    if (!settledBefore) this.emit('documentExchangeLightningSettled', { exchangeId: row.exchange.exchangeId, priceSats: row.exchange.priceSats, origin: row.peer });
+    if (row.lastSendOk === false) return { ok: true, settled: true, sent: false, error: 'reveal not sent (connection refused the frame)' };
+    return { ok: true, settled: true, sent: true };
+  }
+
+  /**
+   * Seller: ask `settings.lightningInvoiceStatus` whether the exchange's
+   * invoice is paid, and settle when it is.
+   * @private
+   */
+  _checkDocumentExchangeLightning (row) {
+    if (typeof this.settings.lightningInvoiceStatus !== 'function') return;
+    const ex = row.exchange;
+    if (ex._settling > 0) return;
+    ex.holdSettlement(true);
+    Promise.resolve()
+      .then(() => this.settings.lightningInvoiceStatus({ paymentHashHex: ex.paymentHashHex, label: `fabric-dx-${ex.exchangeId}`, amountMsat: ex.priceSats * 1000 }))
+      .then((status) => {
+        const paid = status === true || !!(status && status.paid === true);
+        if (paid && ex.status === 'quoted') this.settleDocumentExchangeLightning(ex.exchangeId);
+      })
+      .catch((err) => this.emit('warning', `[FABRIC:PEER] lightning invoice status failed: ${err && err.message ? err.message : err}`))
+      .finally(() => ex.holdSettlement(false));
+  }
+
+  /**
+   * Seller: resend ciphertexts the buyer's connection refused (reported by
+   * `documentExchangeUndelivered`). A free exchange reveals once all went out.
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, undelivered: (number[]|undefined), error: (string|undefined) }}
+   */
+  redeliverDocumentExchange (exchangeId) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'seller') return { ok: false, error: 'unknown exchange' };
+    return row.exchange.redeliver();
+  }
+
+  /**
+   * Seller on the credit rail: the ledger shows the buyer's transfer for
+   * this exchange; complete it.
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  confirmDocumentExchangeCredit (exchangeId) {
+    const row = this._exchangeRowById(exchangeId);
+    if (!row) {
+      // Evicted receivable: the live row is gone, so it cannot complete here,
+      // but the host learns what was owed and can reconcile it itself.
+      const evicted = this._creditEvicted && this._creditEvicted.get(String(exchangeId || '').toLowerCase());
+      if (evicted) {
+        this._creditEvicted.delete(evicted.exchangeId);
+        this.emit('documentExchangeCreditSettled', { exchangeId: evicted.exchangeId, origin: evicted.origin, evicted: true });
+        return { ok: true, evicted: true, receivable: evicted };
+      }
+    }
+    if (!row || row.role !== 'seller') return { ok: false, error: 'unknown exchange' };
+    const out = row.exchange.confirmCredit();
+    if (out.ok && this._creditReceivables) this._creditReceivables.delete(row.exchange.exchangeId);
+    if (out.ok) this.emit('documentExchangeCreditSettled', { exchangeId: row.exchange.exchangeId, origin: row.peer });
+    return out;
+  }
+
+  /**
+   * Buyer on the credit rail: the blobs opened; report the transfer.
+   * @param {string} exchangeId
+   * @param {Object} details `{ creditRef, channelId? }`
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  payDocumentExchange (exchangeId, details = {}) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    try {
+      row.exchange.markPaid(Object.assign({ creditRef: exchangeId }, details));
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+
+  /**
+   * Buyer: open with a secret learned from the seller's HTLC claim witness
+   * or a channel fulfil. Looked up by exchange id or payment hash.
+   * @param {string} idOrPaymentHash
+   * @param {string} secretHex
+   * @returns {Object} `{ ok, blobs?, fraud?, error? }`
+   */
+  openDocumentExchangeWithSecret (idOrPaymentHash, secretHex) {
+    const key = String(idOrPaymentHash || '').toLowerCase();
+    let row = this._documentExchanges.get(key);
+    if (!row) {
+      for (const r of this._documentExchanges.values()) {
+        if (r.role === 'buyer' && r.exchange.paymentHashHex === key) { row = r; break; }
+      }
+    }
+    if (!row || row.role !== 'buyer') return { ok: false, error: 'unknown exchange' };
+    return this._afterExchangeSecret(row, row.exchange.receiveSecret({ secretHex }));
+  }
+
+  /**
+   * Seller: the payment checked out; send the secret.
+   * @param {string} exchangeId
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  revealDocumentExchange (exchangeId) {
+    const row = this._documentExchanges.get(String(exchangeId || '').toLowerCase());
+    if (!row || row.role !== 'seller') return { ok: false, error: 'unknown exchange' };
+    try {
+      row.exchange.reveal();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+
+  /**
+   * Seller: the HTLC preimage for an exchange, by payment hash — for a
+   * channel host's `preimageFor`, or to claim the L1 HTLC. Given
+   * `amountSats`, the caller vouches that an HTLC paying that much to this
+   * hash is committed (a channel HTLC, or a confirmed L1 output): the secret
+   * is released when it covers the price, even before the buyer's funded
+   * notice. Without it, only after that notice.
    * @param {string} paymentHashHex
-   * @returns {boolean} Whether a quote was dropped.
+   * @param {Object} [opts] `{ amountSats }` what the committed HTLC pays
+   * @returns {string|null}
    */
-  settleSealedBlobQuote (paymentHashHex) {
+  documentExchangePreimage (paymentHashHex, opts = {}) {
     const ph = String(paymentHashHex || '').toLowerCase();
-    return /^[0-9a-f]{64}$/.test(ph) ? this._sealedBlobQuotes.delete(ph) : false;
+    for (const row of this._documentExchanges.values()) {
+      if (row.role !== 'seller' || row.exchange.paymentHashHex !== ph) continue;
+      const ex = row.exchange;
+      if (opts.amountSats != null) {
+        const amount = Number(opts.amountSats);
+        if (!Number.isSafeInteger(amount) || amount < 0 || !Number.isSafeInteger(ex.priceSats) || amount < ex.priceSats) return null;
+        if (['quoted', 'funded', 'revealed', 'complete'].includes(ex.status)) return ex.export().secretHex;
+        return null;
+      }
+      return ex.preimage();
+    }
+    return null;
   }
 
   /**
-   * Is a quote past use? An unfunded quote lapses at `expiresAt`; a funded
-   * one `sealedBlobFundedRetentionMs` (default 7 days) after it was funded.
-   * @private
-   * @param {Object} quote
-   * @param {number} now
-   * @returns {boolean}
+   * Snapshot of every unfinished exchange, for the host to persist and hand
+   * back to {@link Peer#importDocumentExchanges} after a restart. It holds
+   * the seller's secrets and the buyer's ciphertexts: store it as sensitive.
+   * Without it a buyer that restarts after funding keeps its HTLC but loses
+   * the ciphertext the revealed secret would open.
+   * @returns {Object} `{ type: 'DocumentExchanges', exchanges: [{ peer, created, state }] }`
    */
-  _sealedBlobQuoteLapsed (quote, now) {
-    if (quote.fundedAt) {
-      const setting = Number(this.settings.sealedBlobFundedRetentionMs);
-      const retention = Number.isFinite(setting) && setting > 0 ? setting : PEER_SEALED_BLOB_FUNDED_RETENTION_MS;
-      return now > quote.fundedAt + retention;
+  exportDocumentExchanges () {
+    const finished = ['complete', 'fraud', 'aborted', 'expired'];
+    const exchanges = [];
+    for (const row of [...this._documentExchanges.values(), ...this._creditReceivables.values()]) {
+      // A settled seller whose reveal or ciphertext was refused still owes a
+      // send: keep it, with its retry flag, so a restart can resend.
+      const owes = row.exchange.status === 'complete' && (row.keep === true || (row.exchange.undelivered && row.exchange.undelivered.length > 0));
+      if (finished.includes(row.exchange.status) && !owes) continue;
+      const item = { peer: row.peer, peerKey: row.peerKey || null, created: row.created, state: row.exchange.export() };
+      if (row.keep === true) item.keep = true;
+      exchanges.push(item);
     }
-    return !!(quote.expiresAt && now > quote.expiresAt);
+    return { type: 'DocumentExchanges', version: 1, exchanges };
   }
 
   /**
-   * Seller: drop lapsed quotes, then the oldest unfunded ones, until one more
-   * fits under `maxSealedBlobQuotes`. Every kept quote holds a preimage, so a
-   * peer asking again and again cannot grow the table. Funded quotes are
-   * never evicted: when they alone fill the table, no new quote is made.
-   * @private
-   * @returns {boolean} Whether a slot is free.
+   * Restore exchanges from {@link Peer#exportDocumentExchanges}. Each one is
+   * bound to its saved address, and follows its counterparty to a new address
+   * when a frame signed by the counterparty key arrives from there.
+   * @param {Object} snapshot
+   * @returns {number} exchanges restored
    */
-  _reserveSealedBlobQuoteSlot () {
-    const now = Date.now();
-    for (const [h, q] of this._sealedBlobQuotes) {
-      if (this._sealedBlobQuoteLapsed(q, now)) this._sealedBlobQuotes.delete(h);
+  importDocumentExchanges (snapshot = {}) {
+    const list = snapshot && Array.isArray(snapshot.exchanges) ? snapshot.exchanges : [];
+    let n = 0;
+    for (const item of list) {
+      try {
+        const exchange = DocumentExchange.import(item.state, { key: this._exchangeKey() });
+        const id = exchange.exchangeId;
+        if (!id || this._documentExchanges.has(id)) continue;
+        const row = { exchange, role: exchange.role, peer: String(item.peer), peerKey: item.peerKey ? String(item.peerKey) : null, created: Number(item.created) || Date.now() };
+        if (item.keep === true) row.keep = true;
+        this._documentExchanges.set(id, row);
+        this._bindExchange(exchange, row.peer, row);
+        n++;
+      } catch (err) {
+        this.emit('warning', `[FABRIC:PEER] could not restore a document exchange: ${err.message}`);
+      }
     }
-    const capSetting = Number(this.settings.maxSealedBlobQuotes);
-    const cap = Number.isFinite(capSetting) && capSetting > 0 ? capSetting : 4096;
-    if (this._sealedBlobQuotes.size < cap) return true;
-    for (const [h, q] of this._sealedBlobQuotes) {
-      if (this._sealedBlobQuotes.size < cap) break;
-      if (!q.fundedAt) this._sealedBlobQuotes.delete(h);
-    }
-    return this._sealedBlobQuotes.size < cap;
+    return n;
   }
 
   /**
-   * Seller: drop the private keys / ciphertext and live quotes of a document.
+   * Public view of this Peer's exchanges (no secrets, no bytes).
+   * @returns {Object[]}
+   */
+  listDocumentExchanges () {
+    const open = [...this._documentExchanges.values()].map((row) => Object.assign({ peer: row.peer }, row.exchange.toJSON()));
+    const overdue = [...this._creditReceivables.values()].map((row) => Object.assign({ peer: row.peer, creditOverdue: true }, row.exchange.toJSON()));
+    return open.concat(overdue);
+  }
+
+  /**
+   * Seller: stop listing a sealed document (published with
+   * {@link Peer#publishSealedDocument}) and drop its keys and ciphertext.
+   * Exchanges already open for it keep their own copy and finish.
+   * @param {string} documentId
+   * @returns {boolean} true when it was listed
+   */
+  withdrawSealedDocument (documentId) {
+    const id = String(documentId || '').trim();
+    const content = this._state.content;
+    const listed = !!(content.documentSealedBlobs && content.documentSealedBlobs[id]);
+    this._forgetSealedBlobDocument(id);
+    if (!listed) return false;
+    delete content.documentSealedBlobs[id];
+    // A priced publish from an older build kept its plaintext here; without
+    // the listing it would be served as a free document.
+    if (content.documents && Object.prototype.hasOwnProperty.call(content.documents, id)) delete content.documents[id];
+    if (content.documentRates) delete content.documentRates[id];
+    if (content.documentCreditRates) delete content.documentCreditRates[id];
+    this.commit();
+    this.emit('documentSealedBlobsWithdrawn', { documentId: id });
+    return true;
+  }
+
+  /**
+   * Seller: drop the private keys / ciphertext of a document.
    * @param {string} documentId
    * @private
    */
   _forgetSealedBlobDocument (documentId) {
-    const held = this._sealedBlobSecrets.get(documentId);
-    if (held && held.doc) {
-      for (const b of held.doc.blobs) {
-        const hit = b.paymentHashHex && this._sealedBlobByPaymentHash.get(b.paymentHashHex);
-        if (hit && hit.documentId === documentId) this._sealedBlobByPaymentHash.delete(b.paymentHashHex);
-      }
-    }
-    // A funded quote stays until it settles: its buyer has already paid.
-    for (const [h, q] of this._sealedBlobQuotes) {
-      if (q.documentId === documentId && !q.fundedAt) this._sealedBlobQuotes.delete(h);
-    }
     this._sealedBlobSecrets.delete(documentId);
   }
 
@@ -5745,13 +6610,22 @@ class Peer extends Service {
     if (held && held.doc) return held.doc;
     const reg = this._state.content.documentSealedBlobs || {};
     const row = reg[documentId];
+    // A listed free document whose keys were not kept (a restart): seal its
+    // plaintext again. Nothing is owed on a free listing, so new keys (and a
+    // new root in the next inventory) lose nothing.
+    if (row && !row.keys && !this._documentPriced(documentId)) {
+      const docs = this._state.content.documents || {};
+      if (Object.prototype.hasOwnProperty.call(docs, documentId) && this._listFreeDocumentForExchange(documentId, this.getDocumentBuffer(documentId))) {
+        const again = this._sealedBlobSecrets.get(documentId);
+        if (again && again.doc) return again.doc;
+      }
+    }
     if (!row || !row.record || !row.keys || !row.ciphertextsBase64) return null;
     const doc = Document.fromRecord(row.record);
     for (const b of doc.blobs) {
       const ct = row.ciphertextsBase64[b.index];
       if (ct) doc.acceptBytes(b.index, Buffer.from(String(ct), 'base64'));
       if (row.keys[b.index]) doc.setKey(b.index, row.keys[b.index]);
-      if (b.paymentHashHex) this._sealedBlobByPaymentHash.set(b.paymentHashHex, { documentId, blobIndex: b.index });
     }
     this._sealedBlobSecrets.set(documentId, { doc });
     reg[documentId] = { record: row.record };
@@ -5769,8 +6643,6 @@ class Peer extends Service {
     const reg = this._state.content.documentSealedBlobs || {};
     const rates = this._state.content.documentRates || {};
     const maxSats = req.maxSats;
-    const wantBlob = /^[0-9a-f]{64}$/i.test(String(req.blobHashHex || '')) ? String(req.blobHashHex).toLowerCase() : null;
-    const wantRoot = /^[0-9a-f]{64}$/i.test(String(req.merkleRootHex || '')) ? String(req.merkleRootHex).toLowerCase() : null;
     const items = [];
     for (const docId of Object.keys(reg)) {
       const doc = Document.fromRecord(reg[docId].record);
@@ -5778,40 +6650,10 @@ class Peer extends Service {
       const credit = this._sealedBlobCreditTerms(docId);
       const cheapest = credit ? Math.min(rateSats || Infinity, credit.rateSats) : rateSats;
       if (maxSats != null && Number.isFinite(maxSats) && cheapest > maxSats) continue;
-      if (wantRoot && String(doc.merkleRootHex || '').toLowerCase() !== wantRoot) continue;
-      let indexes;
-      if (wantBlob) {
-        indexes = doc.blobs.filter((b) => b.blobHashHex === wantBlob).map((b) => b.index);
-        if (!indexes.length) continue;
-      }
-      // A subset carries an inclusion proof per blob.
-      const item = doc.inventoryItem({ documentId: docId, rateSats, indexes, creditRateSats: credit && credit.rateSats });
-      if (this.settings.attachInventoryHtlc && rateSats > 0) {
-        try {
-          for (const b of item.blobs) {
-            const htlc = this._attachHtlcOfferToItem({ id: `${docId}#${b.index}` }, req, b.contentHashHex, rateSats);
-            if (htlc) b.htlc = htlc;
-          }
-        } catch (e) {
-          this.emit('warning', `[FABRIC:PEER] inventory HTLC attach failed for ${docId}: ${e.message}`);
-        }
-      }
-      items.push(item);
+      // Public: id, size, blob count, price. Everything else is negotiated.
+      items.push(doc.inventoryItem({ documentId: docId, rateSats, creditRateSats: credit && credit.rateSats }));
     }
     return items;
-  }
-
-  _getDocumentSealedMeta (documentId) {
-    const sealed = this._state.content.documentSealed || {};
-    const row = sealed[documentId];
-    if (!row || !row.ciphertextBase64) return null;
-    return {
-      ciphertext: Buffer.from(String(row.ciphertextBase64), 'base64'),
-      paymentHashHex: row.paymentHashHex,
-      encryption: row.encryption,
-      plaintextSha256: row.plaintextSha256,
-      keyHex: (this._state.content.documentContentKeys || {})[documentId] || row.keyHex || null
-    };
   }
 
   /**
@@ -5858,20 +6700,24 @@ class Peer extends Service {
 
   /**
    * Send a locally stored document as indexed, wire-sized `P2P_FILE_SEND` blobs.
-   * Priced sealed docs send **ciphertext** (safe without the content key).
+   * Sealed (priced) documents are refused here: they go only through an exchange.
    * @param {string} documentId
    * @param {string} peerAddress connection key in {@link Peer#connections}
    * @param {Object} [opts]
    * @param {number} [opts.blobIndex]
-   * @param {boolean} [opts.revealKey]
    * @param {string} [opts.settlementId]
    * @param {string} [opts.routeId]
    * @returns {boolean} true if at least one frame was written
    */
   _sendP2pFileSendToPeer (documentId, peerAddress, opts = {}) {
     if (!isWireDocumentId(documentId)) return false;
-    const sealedBlobDoc = this._getSealedBlobDocument(documentId);
-    if (sealedBlobDoc) return this._sendSealedBlobsToPeer(sealedBlobDoc, documentId, peerAddress, opts);
+    // A priced document is sold only through a negotiated exchange: its
+    // stored ciphertext, hashes, and keys never go out as such. A free one
+    // (listed for exchange too) may still be sent directly.
+    if (this._documentPriced(documentId) && this._getSealedBlobDocument(documentId)) {
+      this.emit('documentRequestRefused', { documentId, peerAddress, reason: 'sold through a document exchange (openDocumentExchange)' });
+      return false;
+    }
     const span = this._documentSpan(documentId);
     if (span) return this._sendSpanToPeer(span, documentId, peerAddress, opts);
     const docs = this._state.content.documents;
@@ -5879,8 +6725,7 @@ class Peer extends Service {
     const conn = peerAddress && this.connections[peerAddress];
     if (!conn || !conn._writeFabric) return false;
     const chunkBytes = Math.max(1, Number(this.settings.inventoryBlobChunkBytes) || Document.CHUNK_BYTES);
-    const sealedMeta = this._getDocumentSealedMeta(documentId);
-    const bodyBuf = sealedMeta ? sealedMeta.ciphertext : this.getDocumentBuffer(documentId);
+    const bodyBuf = this.getDocumentBuffer(documentId);
     let split;
     try {
       split = Document.split(bodyBuf, chunkBytes, documentId);
@@ -5888,9 +6733,7 @@ class Peer extends Service {
       this.emit('warning', `[FABRIC:PEER] Cannot send document ${documentId}: ${err && err.message ? err.message : err}`);
       return false;
     }
-    const merkleRootHex = sealedMeta
-      ? Document.rootHexFromBlobHashes(split.blobs.map((b) => b.blobHashHex), { paymentHashHex: sealedMeta.paymentHashHex })
-      : split.merkleRootHex;
+    const merkleRootHex = split.merkleRootHex;
     const only = opts.blobIndex != null ? Math.round(Number(opts.blobIndex)) : null;
     let wrote = 0;
     for (const b of split.blobs) {
@@ -5906,69 +6749,13 @@ class Peer extends Service {
         chunkBytes: split.chunkBytes
       };
       if (opts.routeId) fileObj.routeId = String(opts.routeId);
-      if (sealedMeta) {
-        fileObj.sealed = true;
-        fileObj.paymentHashHex = sealedMeta.paymentHashHex;
-        fileObj.iv = sealedMeta.encryption && sealedMeta.encryption.iv;
-        fileObj.scheme = sealedMeta.encryption && sealedMeta.encryption.scheme;
-      }
       const reply = Message.fromLegacyBody('P2P_FILE_SEND', fileObj);
       reply.signWithKey(this.key);
       const buf = reply.toBuffer();
       if (this._refuseDocumentFrame(conn, buf, documentId, peerAddress)) break;
       if (conn._writeFabric(buf) !== false) wrote += 1;
     }
-    if (wrote > 0 && opts.revealKey && sealedMeta && sealedMeta.keyHex) {
-      this._sendDocumentContentKeyReveal(documentId, peerAddress, {
-        settlementId: opts.settlementId || null,
-        routeId: opts.routeId || null
-      });
-    }
     return wrote > 0;
-  }
-
-  /**
-   * Reveal the AES content key to a peer (only after payment-hash match).
-   * @param {string} documentId
-   * @param {string} peerAddress
-   * @param {Object} [opts]
-   * @param {string} [opts.settlementId]
-   * @returns {boolean}
-   */
-  _sendDocumentContentKeyReveal (documentId, peerAddress, opts = {}) {
-    if (opts.blobIndex != null) {
-      const doc = this._getSealedBlobDocument(documentId);
-      if (doc) return this._sendSealedBlobKeyReveal(doc, documentId, peerAddress, Number(opts.blobIndex), opts);
-    }
-    const sealedMeta = this._getDocumentSealedMeta(documentId);
-    if (!sealedMeta || !sealedMeta.keyHex) return false;
-    const conn = peerAddress && this.connections[peerAddress];
-    if (!conn || !conn._writeFabric) return false;
-    let body;
-    try {
-      body = buildKeyRevealMessage({
-        documentId,
-        keyHex: sealedMeta.keyHex,
-        paymentHashHex: sealedMeta.paymentHashHex,
-        iv: sealedMeta.encryption && sealedMeta.encryption.iv,
-        scheme: sealedMeta.encryption && sealedMeta.encryption.scheme,
-        plaintextSha256: sealedMeta.plaintextSha256,
-        settlementId: opts.settlementId
-      });
-    } catch (err) {
-      this.emit('warning', `[FABRIC:PEER] key reveal build failed: ${err.message}`);
-      return false;
-    }
-    if (opts.routeId) body.object.routeId = String(opts.routeId);
-    const msg = Message.fromLegacyBody('DOCUMENT_KEY_REVEAL', body);
-    msg.signWithKey(this.key);
-    if (conn._writeFabric(msg.toBuffer()) === false) return false;
-    this.emit('documentContentKeyRevealed', {
-      documentId,
-      peerAddress,
-      paymentHashHex: sealedMeta.paymentHashHex
-    });
-    return true;
   }
 
   /**
@@ -5992,1073 +6779,6 @@ class Peer extends Service {
   }
 
   /**
-   * Send per-blob sealed ciphertext frames (and, when authorized, one key
-   * reveal per blob) from a {@link Document}.
-   * @param {Document} doc
-   * @param {string} documentId
-   * @param {string} peerAddress
-   * @param {Object} [opts]
-   * @param {number} [opts.blobIndex] One blob only.
-   * @param {boolean} [opts.revealKey]
-   * @param {string} [opts.settlementId]
-   * @param {string} [opts.routeId]
-   * @returns {boolean}
-   * @private
-   */
-  _sendSealedBlobsToPeer (doc, documentId, peerAddress, opts = {}) {
-    const conn = peerAddress && this.connections[peerAddress];
-    if (!conn || !conn._writeFabric) return false;
-    const indexes = opts.blobIndex != null ? [Number(opts.blobIndex)] : undefined;
-    const frames = doc.fileSendObjects({ documentId, indexes });
-    const sent = [];
-    for (const fileObj of frames) {
-      if (opts.routeId) fileObj.routeId = String(opts.routeId);
-      const reply = Message.fromLegacyBody('P2P_FILE_SEND', fileObj);
-      reply.signWithKey(this.key);
-      const buf = reply.toBuffer();
-      if (this._refuseDocumentFrame(conn, buf, documentId, peerAddress)) break;
-      if (conn._writeFabric(buf) !== false) sent.push(fileObj.blobIndex);
-    }
-    if (opts.revealKey) {
-      for (const blobIndex of sent) this._sendSealedBlobKeyReveal(doc, documentId, peerAddress, blobIndex, opts);
-    }
-    return sent.length > 0;
-  }
-
-  /**
-   * One existing `DocumentContentKeyReveal` for one blob (`K_i`).
-   * @param {Document} doc
-   * @param {string} documentId
-   * @param {string} peerAddress
-   * @param {number} blobIndex
-   * @param {Object} [opts]
-   * @returns {boolean}
-   * @private
-   */
-  _sendSealedBlobKeyReveal (doc, documentId, peerAddress, blobIndex, opts = {}) {
-    const conn = peerAddress && this.connections[peerAddress];
-    if (!conn || !conn._writeFabric) return false;
-    let body;
-    try {
-      body = doc.keyRevealFor(blobIndex, { documentId, settlementId: opts.settlementId });
-    } catch (err) {
-      this.emit('warning', `[FABRIC:PEER] blob key reveal build failed: ${err.message}`);
-      return false;
-    }
-    if (opts.routeId) body.object.routeId = String(opts.routeId);
-    const msg = Message.fromLegacyBody('DOCUMENT_KEY_REVEAL', body);
-    msg.signWithKey(this.key);
-    if (conn._writeFabric(msg.toBuffer()) === false) return false;
-    this.emit('documentContentKeyRevealed', {
-      documentId,
-      peerAddress,
-      blobIndex: Number(blobIndex),
-      paymentHashHex: body.object.paymentHashHex
-    });
-    return true;
-  }
-
-  /**
-   * Store one per-blob sealed ciphertext frame until its key reveal arrives.
-   *
-   * Reassembly is keyed by **document id + Merkle root**; the first frame no
-   * longer dictates the shape. Every frame must carry a 64-hex root and a
-   * sane `blobTotal`; frames whose root / total / origin disagree with the
-   * row already being assembled (or with what `blobTransfers.expectTransfer`
-   * registered for the purchase: blob hash, payment hash, and advertised IV per
-   * blob index, and no index that was not bought) are rejected. Held frames
-   * that violate pins registered after they arrived are replaced by one that
-   * satisfies them. Otherwise an index already held never takes different
-   * ciphertext; the same ciphertext with another payment hash or IV is kept as
-   * a bounded alternate until the key reveal shows which one opens, and only
-   * the seller the index was bought from may displace another origin's
-   * alternate once the list is full. Both the number of rows and
-   * the parts per row are capped. The exact signed wire frame (`frameHex`) is
-   * kept per part so a `wrong-bytes` fraud proof can cite it.
-   * @param {Object} obj raw `P2P_FILE_SEND` body (`perBlob: true`)
-   * @param {Object} origin
-   * @param {string|null} [frameHex] raw AMP frame bytes (hex) the body arrived in
-   * @returns {Object}
-   * @private
-   */
-  _ingestSealedBlobFrame (obj, origin, frameHex = null) {
-    const frame = DocumentBlobTransferBook.parseFrame(obj);
-    if (!frame.ok || frame.unindexed) {
-      return { status: 'reject', error: (frame && frame.error) || 'bad per-blob frame' };
-    }
-    if (!Document.verifyBlob(frame.bytes, frame.blobHashHex)) {
-      return { status: 'reject', error: 'blob hash mismatch', documentId: frame.documentId, blobIndex: frame.blobIndex };
-    }
-    const root = String(frame.merkleRootHex || '').toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(root)) {
-      return { status: 'reject', error: 'per-blob frame missing merkleRootHex', documentId: frame.documentId, blobIndex: frame.blobIndex };
-    }
-    const maxParts = Math.max(1, Number(this.settings.maxSealedBlobParts) || PEER_MAX_SEALED_BLOB_PARTS);
-    if (!(frame.blobTotal >= 1) || frame.blobTotal > maxParts || frame.blobIndex >= frame.blobTotal) {
-      return { status: 'reject', error: `per-blob frame blobTotal/blobIndex out of range (max ${maxParts})`, documentId: frame.documentId, blobIndex: frame.blobIndex };
-    }
-    const paymentHashHex = /^[0-9a-f]{64}$/i.test(String(obj.paymentHashHex || ''))
-      ? String(obj.paymentHashHex).toLowerCase()
-      : null;
-    if (!paymentHashHex || !obj.iv) {
-      return { status: 'reject', error: 'per-blob frame missing paymentHashHex or iv', documentId: frame.documentId };
-    }
-    const originName = origin && typeof origin === 'object' ? (origin.name || origin.address || origin.id || null) : (origin || null);
-    // Every frame proves its leaf (blob hash, payment hash, IV) and the blob
-    // count against the root, so unpaid ciphertext is checked before funding.
-    const verified = Document.verifyInclusion({
-      merkleRootHex: root,
-      blobTotal: frame.blobTotal,
-      blobIndex: frame.blobIndex,
-      blobHashHex: frame.blobHashHex,
-      paymentHashHex,
-      iv: obj.iv,
-      proof: obj.proof
-    });
-    if (!verified) {
-      return { status: 'reject', error: 'per-blob frame is not committed by its document root (inclusion proof)', documentId: frame.documentId, blobIndex: frame.blobIndex, merkleRootHex: root };
-    }
-    // Purchase expectations win over whatever the wire claims.
-    const expected = this.blobTransfers && typeof this.blobTransfers.expectedFor === 'function' ? this.blobTransfers.expectedFor(frame.documentId) : [];
-    let pin = null;
-    if (expected.length) {
-      const match = expected.find((e) => (!e.merkleRootHex || e.merkleRootHex === root) && (!e.total || e.total === frame.blobTotal));
-      if (!match) {
-        return { status: 'reject', error: 'per-blob frame does not match the expected transfer (root / total)', documentId: frame.documentId, blobIndex: frame.blobIndex, merkleRootHex: root };
-      }
-      const wantHash = match.expectedHashes ? match.expectedHashes[frame.blobIndex] : null;
-      if (!wantHash && match.expectedHashes && match.expectedHashes.some(Boolean)) {
-        return { status: 'reject', error: 'per-blob frame is for a blob index we did not buy', documentId: frame.documentId, blobIndex: frame.blobIndex, merkleRootHex: root };
-      }
-      if (wantHash && wantHash !== frame.blobHashHex) {
-        return { status: 'reject', error: 'per-blob frame blob hash is not the one we asked for at that index', documentId: frame.documentId, blobIndex: frame.blobIndex, merkleRootHex: root };
-      }
-      const wantPayment = match.expectedPaymentHashes ? match.expectedPaymentHashes[frame.blobIndex] : null;
-      if (wantPayment && wantPayment !== paymentHashHex) {
-        return { status: 'reject', error: 'per-blob frame payment hash is not the one we paid for at that index', documentId: frame.documentId, blobIndex: frame.blobIndex, merkleRootHex: root };
-      }
-      const wantIv = match.expectedIvs ? match.expectedIvs[frame.blobIndex] : null;
-      if (wantIv && !Document.sameIv(wantIv, obj.iv)) {
-        return { status: 'reject', error: 'per-blob frame iv is not the one advertised at that index', documentId: frame.documentId, blobIndex: frame.blobIndex, merkleRootHex: root };
-      }
-      this.blobTransfers.touch(frame.documentId, match.merkleRootHex);
-      pin = {
-        hash: wantHash || null,
-        payment: wantPayment || null,
-        iv: wantIv || null,
-        origin: match.expectedOrigins ? match.expectedOrigins[frame.blobIndex] || null : null
-      };
-    }
-    const rowKey = `${frame.documentId}|${root}`;
-    let row = this.pendingSealedBlobs[rowKey];
-    if (row && row.total !== frame.blobTotal && !row.opened.size) {
-      // Planted before the purchase: the proven total wins.
-      this._dropSealedRow(rowKey);
-      row = null;
-    }
-    if (row && pin && !row.pinned) {
-      row.pinned = true;
-      this._resizeSealedRow(row);
-    }
-    if (row) {
-      if (row.total !== frame.blobTotal) {
-        return { status: 'reject', error: 'per-blob frame blobTotal disagrees with the tree being assembled', documentId: frame.documentId, blobIndex: frame.blobIndex, merkleRootHex: root };
-      }
-      // No row-level origin lock: a per-blob plan buys blob i from one seller
-      // and blob j from another under the same root. The row key binds the
-      // root, held parts cannot be overwritten, and the final Merkle check
-      // covers the whole tree; each part records its own origin instead.
-      // Sellers of one tree share ciphertext and K_i, so an honest resend
-      // carries the same payment hash and IV. Different ciphertext never
-      // replaces a held part. The same ciphertext with another payment hash or
-      // IV is kept as a bounded alternate (the first frame might be a peer's
-      // poison, not the paid delivery); the key reveal opens whichever decrypts.
-      let held = row.parts.get(frame.blobIndex);
-      if (held && pin && !row.opened.has(frame.blobIndex)) {
-        // Frames held from before the purchase pins existed may violate them
-        // (any peer can send self-hashed junk under an advertised root); a
-        // frame that satisfies the pins replaces them instead of bouncing off.
-        const fits = (c) => (!pin.payment || c.paymentHashHex === pin.payment) && (!pin.iv || Document.sameIv(c.iv, pin.iv));
-        const keep = pin.hash && held.blobHashHex !== pin.hash
-          ? []
-          : [held, ...(held.alternates || [])].filter(fits);
-        if (!keep.length) {
-          row.parts.delete(frame.blobIndex);
-          held = null;
-        } else if (keep.length !== 1 + (held.alternates || []).length) {
-          const [first, ...rest] = keep;
-          const next = {
-            ciphertext: held.ciphertext,
-            blobHashHex: held.blobHashHex,
-            paymentHashHex: first.paymentHashHex,
-            iv: first.iv,
-            scheme: first.scheme,
-            convergence: first.convergence || null,
-            verified: !!first.verified,
-            origin: first.origin,
-            frame: first.frame
-          };
-          if (rest.length) next.alternates = rest;
-          row.parts.set(frame.blobIndex, next);
-          held = next;
-        }
-        this._resizeSealedRow(row);
-      }
-      if (held) {
-        if (held.blobHashHex !== frame.blobHashHex) {
-          return { status: 'reject', error: 'per-blob frame would overwrite a held blob with a different hash', documentId: frame.documentId, blobIndex: frame.blobIndex, merkleRootHex: root };
-        }
-        const candidates = [held, ...(held.alternates || [])];
-        const known = candidates.some((c) => c.paymentHashHex === paymentHashHex && Document.sameIv(c.iv, obj.iv));
-        if (!known && verified && held.verified) {
-          // Two proofs for one index under one root cannot differ.
-          return { status: 'reject', error: 'per-blob frame conflicts with a proven held blob', documentId: frame.documentId, blobIndex: frame.blobIndex, merkleRootHex: root };
-        }
-        if (!known) {
-          const conflict = { status: 'reject', error: 'per-blob frame conflicts with a held blob (payment hash or iv)', documentId: frame.documentId, blobIndex: frame.blobIndex, merkleRootHex: root };
-          if (row.opened.has(frame.blobIndex)) return conflict;
-          held.alternates = held.alternates || [];
-          if (held.alternates.length >= PEER_MAX_SEALED_BLOB_ALTERNATES) {
-            // Only the seller this index was bought from may displace another
-            // origin's alternate (covers offers that did not advertise an IV).
-            const preferred = pin && pin.origin && originName && String(originName) === pin.origin;
-            const victim = preferred ? held.alternates.findIndex((a) => a.origin !== pin.origin) : -1;
-            if (victim < 0) return conflict;
-            held.alternates.splice(victim, 1);
-          }
-          const altFrame = frameHex ? (Buffer.isBuffer(frameHex) ? Buffer.from(frameHex) : Buffer.from(String(frameHex), 'hex')) : null;
-          const reserved = this._reserveSealedBytes(row, rowKey, originName, altFrame ? altFrame.length : 0);
-          if (!reserved.ok) return Object.assign(reserved, { documentId: frame.documentId, blobIndex: frame.blobIndex, merkleRootHex: root });
-          held.alternates.push({
-            paymentHashHex,
-            iv: String(obj.iv),
-            scheme: obj.scheme || null,
-            convergence: Peer._frameConvergence(obj),
-            origin: originName ? String(originName) : null,
-            frame: altFrame
-          });
-          row.updated = Date.now();
-          const room = this._settleSealedRow(row, rowKey);
-          if (!room.ok) return Object.assign(room, { documentId: frame.documentId, blobIndex: frame.blobIndex, merkleRootHex: root });
-        }
-        return {
-          status: 'awaiting_key',
-          sealed: true,
-          perBlob: true,
-          awaitingKey: true,
-          duplicate: known,
-          alternate: !known,
-          documentId: frame.documentId,
-          blobIndex: frame.blobIndex,
-          received: row.parts.size,
-          total: row.total,
-          merkleRootHex: row.merkleRootHex,
-          origin
-        };
-      }
-    } else {
-      if (!pin) this._limitUnpinnedSealedRows(originName, rowKey);
-      row = {
-        documentId: frame.documentId,
-        total: frame.blobTotal,
-        merkleRootHex: root,
-        parts: new Map(),
-        opened: new Map(),
-        origin: origin || null,
-        originName: originName ? String(originName) : null,
-        pinned: !!pin,
-        bytes: 0,
-        originBytes: new Map(),
-        created: Date.now(),
-        updated: Date.now()
-      };
-      this.pendingSealedBlobs[rowKey] = row;
-    }
-    row.updated = Date.now();
-    let frame64 = null;
-    if (frameHex) frame64 = Buffer.isBuffer(frameHex) ? Buffer.from(frameHex) : Buffer.from(String(frameHex), 'hex');
-    const reserved = this._reserveSealedBytes(row, rowKey, originName, frame.bytes.length + (frame64 ? frame64.length : 0));
-    if (!reserved.ok) {
-      if (!row.parts.size && !row.opened.size) this._dropSealedRow(rowKey);
-      return Object.assign(reserved, { documentId: frame.documentId, blobIndex: frame.blobIndex, merkleRootHex: root });
-    }
-    row.parts.set(frame.blobIndex, {
-      ciphertext: frame.bytes,
-      blobHashHex: frame.blobHashHex,
-      paymentHashHex,
-      iv: String(obj.iv),
-      scheme: obj.scheme || null,
-      convergence: Peer._frameConvergence(obj),
-      verified,
-      origin: originName ? String(originName) : null,
-      frame: frame64
-    });
-    const room = this._settleSealedRow(row, rowKey);
-    if (!room.ok) return Object.assign(room, { documentId: frame.documentId, blobIndex: frame.blobIndex, merkleRootHex: root });
-    this.emit('documentCiphertextReceived', {
-      documentId: frame.documentId,
-      blobIndex: frame.blobIndex,
-      blobTotal: frame.blobTotal,
-      buffer: frame.bytes,
-      merkleRootHex: row.merkleRootHex,
-      paymentHashHex,
-      perBlob: true,
-      verified: true,
-      committed: verified,
-      origin
-    });
-    return {
-      status: 'awaiting_key',
-      sealed: true,
-      perBlob: true,
-      awaitingKey: true,
-      committed: verified,
-      documentId: frame.documentId,
-      blobIndex: frame.blobIndex,
-      received: row.parts.size,
-      total: row.total,
-      merkleRootHex: row.merkleRootHex,
-      origin
-    };
-  }
-
-  /**
-   * Find the sealed per-blob row for a document. Rows are keyed by
-   * `documentId|merkleRootHex`; callers that know the root or the payment
-   * hash of one part can disambiguate when two roots are in flight.
-   * @param {string} documentId
-   * @param {string} [merkleRootHex]
-   * @param {string} [paymentHashHex] payment hash of the part at `blobIndex`
-   * @param {number} [blobIndex]
-   * @returns {Object|null}
-   * @private
-   */
-  _sealedBlobRow (documentId, merkleRootHex = null, paymentHashHex = null, blobIndex = null) {
-    const id = String(documentId || '').trim();
-    if (!id) return null;
-    const root = merkleRootHex ? String(merkleRootHex).toLowerCase() : null;
-    if (root) return this.pendingSealedBlobs[`${id}|${root}`] || null;
-    const ph = paymentHashHex ? String(paymentHashHex).toLowerCase() : null;
-    const candidates = Object.values(this.pendingSealedBlobs).filter((r) => r && r.documentId === id);
-    if (!candidates.length) return null;
-    if (ph != null && Number.isFinite(Number(blobIndex))) {
-      const hit = candidates.find((r) => {
-        const p = r.parts.get(Number(blobIndex));
-        return p && (p.paymentHashHex === ph || (p.alternates || []).some((a) => a.paymentHashHex === ph));
-      });
-      if (hit) return hit;
-    }
-    return candidates.length === 1 ? candidates[0] : null;
-  }
-
-  /**
-   * bytes held by one pending sealed row (ciphertext + retained frames)
-   * @private
-   */
-  static _sealedRowBytes (row) {
-    let total = 0;
-    for (const p of row.parts.values()) {
-      total += (p.ciphertext ? p.ciphertext.length : 0) + (p.frame ? p.frame.length : 0);
-      for (const a of p.alternates || []) total += a.frame ? a.frame.length : 0;
-    }
-    for (const o of row.opened.values()) total += o ? o.length : 0;
-    return total;
-  }
-
-  /**
-   * global byte budget for `pendingSealedBlobs`
-   * @private
-   */
-  _pendingSealedBudget () {
-    const budgetSetting = Number(this.settings.maxPendingSealedBytes);
-    return Number.isFinite(budgetSetting) && budgetSetting > 0 ? budgetSetting : PEER_MAX_PENDING_SEALED_BYTES;
-  }
-
-  /**
-   * Re-measure one row and move the running totals (`_pendingSealedBytes`,
-   * and per part origin for unpinned rows) by the difference. Cost is one
-   * row, not the whole map.
-   * @param {Object} row
-   * @private
-   */
-  _resizeSealedRow (row) {
-    const bytes = Peer._sealedRowBytes(row);
-    const byOrigin = new Map();
-    if (!row.pinned) {
-      const add = (name, n) => { if (n) byOrigin.set(name || '', (byOrigin.get(name || '') || 0) + n); };
-      for (const [i, p] of row.parts) {
-        add(p.origin, (p.ciphertext ? p.ciphertext.length : 0) + (p.frame ? p.frame.length : 0));
-        for (const a of p.alternates || []) add(a.origin, a.frame ? a.frame.length : 0);
-        const o = row.opened.get(i);
-        if (o) add(p.origin, o.length);
-      }
-    }
-    this._pendingSealedBytes += bytes - (row.bytes || 0);
-    const shift = (name, n) => {
-      const next = (this._pendingSealedOriginBytes.get(name) || 0) + n;
-      if (next > 0) this._pendingSealedOriginBytes.set(name, next);
-      else this._pendingSealedOriginBytes.delete(name);
-    };
-    for (const [name, n] of row.originBytes || []) shift(name, -n);
-    for (const [name, n] of byOrigin) shift(name, n);
-    row.bytes = bytes;
-    row.originBytes = byOrigin;
-  }
-
-  /**
-   * Remove a pending sealed row and release its bytes.
-   * @param {string} key
-   * @private
-   */
-  _dropSealedRow (key) {
-    const row = this.pendingSealedBlobs[key];
-    if (!row) return;
-    this._pendingSealedBytes -= row.bytes || 0;
-    for (const [name, n] of row.originBytes || []) {
-      const next = (this._pendingSealedOriginBytes.get(name) || 0) - n;
-      if (next > 0) this._pendingSealedOriginBytes.set(name, next);
-      else this._pendingSealedOriginBytes.delete(name);
-    }
-    delete this.pendingSealedBlobs[key];
-  }
-
-  /**
-   * Unpinned row keys started by `originName`, oldest first.
-   * @param {string|null} originName
-   * @param {string} [skip]
-   * @returns {string[]}
-   * @private
-   */
-  _unpinnedSealedRowsFrom (originName, skip = null) {
-    const name = originName ? String(originName) : null;
-    return Object.keys(this.pendingSealedBlobs)
-      .filter((k) => {
-        const r = this.pendingSealedBlobs[k];
-        return k !== skip && r && !r.pinned && (r.originName || null) === name;
-      })
-      .sort((a, b) => (this.pendingSealedBlobs[a].updated || 0) - (this.pendingSealedBlobs[b].updated || 0));
-  }
-
-  /**
-   * Per-origin row quota for unsolicited trees (`maxPendingSealedRowsPerOrigin`,
-   * default `DocumentBlobTransferBook.MAX_PENDING_PER_ORIGIN`): a peer over it loses its
-   * own oldest unsolicited row, never someone else's.
-   * @param {string|null} originName
-   * @param {string} rowKey row about to be created
-   * @private
-   */
-  _limitUnpinnedSealedRows (originName, rowKey) {
-    const setting = Number(this.settings.maxPendingSealedRowsPerOrigin);
-    const limit = Number.isFinite(setting) && setting > 0 ? setting : DocumentBlobTransferBook.MAX_PENDING_PER_ORIGIN;
-    const own = this._unpinnedSealedRowsFrom(originName, rowKey);
-    for (let i = 0; i <= own.length - limit; i++) this._dropSealedRow(own[i]);
-  }
-
-  /**
-   * Before holding `incoming` more bytes from `originName` in `row`: unsolicited
-   * bytes count against a per-origin quota (`maxPendingSealedBytesPerOrigin`,
-   * default a quarter of the default budget, at most the budget). Over it, the
-   * origin's own older unsolicited rows go first; then the frame is refused.
-   * @param {Object} row
-   * @param {string} rowKey
-   * @param {string|null} originName
-   * @param {number} incoming
-   * @returns {{ ok: boolean, status: (string|undefined), error: (string|undefined) }}
-   * @private
-   */
-  _reserveSealedBytes (row, rowKey, originName, incoming) {
-    const budget = this._pendingSealedBudget();
-    if (incoming > budget) return { ok: false, status: 'reject', error: 'pending sealed-blob memory budget exceeded' };
-    if (row.pinned) return { ok: true };
-    const setting = Number(this.settings.maxPendingSealedBytesPerOrigin);
-    const limit = Number.isFinite(setting) && setting > 0
-      ? setting
-      : Math.min(budget, Math.floor(PEER_MAX_PENDING_SEALED_BYTES / 4));
-    const name = originName ? String(originName) : '';
-    const used = () => this._pendingSealedOriginBytes.get(name) || 0;
-    if (used() + incoming > limit) {
-      for (const key of this._unpinnedSealedRowsFrom(originName, rowKey)) {
-        if (used() + incoming <= limit) break;
-        this._dropSealedRow(key);
-      }
-    }
-    if (used() + incoming > limit) {
-      return { ok: false, status: 'reject', error: 'pending sealed-blob memory budget exceeded for this peer' };
-    }
-    return { ok: true };
-  }
-
-  /**
-   * After a row changed: update the running totals and enforce the global caps.
-   * @param {Object} row
-   * @param {string} rowKey
-   * @returns {{ ok: boolean, status: (string|undefined), error: (string|undefined) }}
-   * @private
-   */
-  _settleSealedRow (row, rowKey) {
-    this._resizeSealedRow(row);
-    this._capPendingSealedBlobs();
-    if (!this.pendingSealedBlobs[rowKey]) {
-      return { ok: false, status: 'reject', error: 'pending sealed-blob memory budget exceeded' };
-    }
-    return { ok: true };
-  }
-
-  /**
-   * True while a purchase expectation still backs a pinned row.
-   * @param {Object} row
-   * @returns {boolean}
-   * @private
-   */
-  _sealedRowExpected (row) {
-    if (!this.blobTransfers || typeof this.blobTransfers.expectedFor !== 'function') return false;
-    return this.blobTransfers.expectedFor(row.documentId)
-      .some((e) => !e.merkleRootHex || e.merkleRootHex === row.merkleRootHex);
-  }
-
-  /**
-   * Bound per-blob sealed trees held in memory. Unsolicited rows expire
-   * `pendingSealedTtlMs` after their first frame; a pinned row (a purchase
-   * expectation matched it) lives as long as that expectation. Then rows are
-   * evicted — unpinned before pinned, oldest-updated first — until both the
-   * row cap (`maxPendingSealedDeliveries`) and the byte budget
-   * (`maxPendingSealedBytes`, tracked as a running total) hold.
-   * @private
-   */
-  _capPendingSealedBlobs () {
-    const max = Number(this.settings.maxPendingSealedDeliveries);
-    const cap = Number.isFinite(max) && max > 0 ? max : PEER_MAX_PENDING_SEALED_DELIVERIES;
-    const budget = this._pendingSealedBudget();
-    const ttlSetting = Number(this.settings.pendingSealedTtlMs);
-    const ttl = Number.isFinite(ttlSetting) && ttlSetting > 0 ? ttlSetting : PEER_PENDING_SEALED_TTL_MS;
-    const now = Date.now();
-    for (const [key, row] of Object.entries(this.pendingSealedBlobs)) {
-      if (!row) {
-        delete this.pendingSealedBlobs[key];
-        continue;
-      }
-      if (now - (row.created || row.updated || 0) <= ttl) continue;
-      if (row.pinned && this._sealedRowExpected(row)) continue;
-      this._dropSealedRow(key);
-    }
-    let count = Object.keys(this.pendingSealedBlobs).length;
-    if (count <= cap && this._pendingSealedBytes <= budget) return;
-    const rank = (r) => (r.pinned ? 1 : 0);
-    const keys = Object.keys(this.pendingSealedBlobs).sort((a, b) => {
-      const x = this.pendingSealedBlobs[a];
-      const y = this.pendingSealedBlobs[b];
-      return (rank(x) - rank(y)) || ((x.updated || 0) - (y.updated || 0));
-    });
-    for (const key of keys) {
-      if (count <= cap && this._pendingSealedBytes <= budget) break;
-      this._dropSealedRow(key);
-      count--;
-    }
-  }
-
-  /**
-   * `convergence` claimed by a frame: 'public' | 'scoped' | null
-   * @private
-   */
-  static _frameConvergence (obj) {
-    const c = obj && obj.convergence;
-    return c === 'public' || c === 'scoped' ? c : null;
-  }
-
-  /**
-   * Whether an opened key is the one the plaintext derives. Unauthenticated
-   * frame fields only choose whether to check, so this reports rather than
-   * refuses: GCM under the paid key and the Merkle root already bind the bytes.
-   * @param {Object} candidate held part (scheme, iv, convergence)
-   * @param {Buffer} plaintext
-   * @param {string|null} keyHex
-   * @returns {boolean|null} null when it cannot be checked
-   * @private
-   */
-  _convergentDerivation (candidate, plaintext, keyHex) {
-    if (!candidate || candidate.scheme !== CONVERGENT_SCHEME || !keyHex) return null;
-    const scoped = candidate.convergence === 'scoped';
-    const secret = this.settings.convergenceSecret;
-    if (scoped && (secret == null || secret === '')) return null;
-    return isConvergentKey(plaintext, keyHex, { iv: candidate.iv, secret: scoped ? secret : null });
-  }
-
-  /**
-   * Keep an opened convergent chunk (ciphertext + key) so another document
-   * sharing it opens without buying it again. Oldest go first past
-   * `maxHeldChunkBytes` (0 keeps none).
-   * @param {Object} chunk `{ blobHashHex, paymentHashHex, keyHex, iv, scheme, convergence, ciphertext }`
-   * @private
-   */
-  _rememberHeldChunk (chunk) {
-    const setting = Number(this.settings.maxHeldChunkBytes);
-    const budget = Number.isFinite(setting) && setting >= 0 ? setting : PEER_MAX_HELD_CHUNK_BYTES;
-    const size = chunk.ciphertext ? chunk.ciphertext.length : 0;
-    if (!budget || !size || size > budget) return;
-    const key = `${chunk.blobHashHex}|${chunk.paymentHashHex}`;
-    const prior = this._heldChunks.get(key);
-    if (prior) {
-      this._heldChunks.delete(key);
-      this._heldChunkBytes -= prior.ciphertext.length;
-    }
-    while (this._heldChunks.size && this._heldChunkBytes + size > budget) {
-      const [oldest, value] = this._heldChunks.entries().next().value;
-      this._heldChunks.delete(oldest);
-      this._heldChunkBytes -= value.ciphertext.length;
-    }
-    this._heldChunks.set(key, {
-      keyHex: chunk.keyHex,
-      iv: String(chunk.iv),
-      scheme: chunk.scheme || null,
-      convergence: chunk.convergence || null,
-      ciphertext: chunk.ciphertext
-    });
-    this._heldChunkBytes += size;
-  }
-
-  /**
-   * A chunk this Peer can open without buying it: one opened before (any
-   * document), or one of a sealed document it sells. Chunk identity is the
-   * blob hash plus the payment hash (`SHA256(K_i)`), so a match is the same
-   * ciphertext under the same key.
-   * @param {string} blobHashHex
-   * @param {string} paymentHashHex
-   * @returns {{ keyHex: string, iv: string, scheme: (string|null), convergence: (string|null), ciphertext: Buffer }|null}
-   */
-  /**
-   * Keep the leaf record of a convergent tree just received in full, so it
-   * can be seeded. Random-key trees are not kept: their chunks are not held.
-   * @private
-   * @returns {boolean} kept
-   */
-  _rememberSeedRecord (documentId, row, leaves, plain, size) {
-    const parts = leaves.map((l) => row.parts.get(l.index));
-    if (!parts.length || !parts.every((p) => p && p.scheme === CONVERGENT_SCHEME)) return false;
-    const record = {
-      type: 'Document',
-      documentId,
-      merkleRootHex: row.merkleRootHex,
-      blobTotal: row.total,
-      chunkBytes: parts.reduce((max, p) => Math.max(max, p.ciphertext.length), 0),
-      sealed: true,
-      convergence: parts.some((p) => p.convergence === 'scoped') ? 'scoped' : 'public',
-      size,
-      blobs: parts.map((p, i) => ({
-        index: i,
-        total: row.total,
-        blobHashHex: p.blobHashHex,
-        paymentHashHex: p.paymentHashHex,
-        size: p.ciphertext.length,
-        plaintextSize: plain[i].length,
-        iv: p.iv,
-        scheme: p.scheme
-      }))
-    };
-    this._seedRecords.delete(documentId);
-    this._seedRecords.set(documentId, record);
-    while (this._seedRecords.size > 256) this._seedRecords.delete(this._seedRecords.keys().next().value);
-    return true;
-  }
-
-  /**
-   * @param {string} documentId
-   * @returns {boolean} a convergent tree received here that {@link Peer#seedDocument} may sell
-   */
-  seedableDocument (documentId) {
-    return this._seedRecords.has(String(documentId || '').trim());
-  }
-
-  /**
-   * Seed after download: sell a convergent tree this Peer received, as the
-   * same tree (same root, chunks, and keys), rebuilt from the held chunks —
-   * nothing is resealed. Fails when a chunk was evicted from the held store
-   * (`maxHeldChunkBytes`); reseal the plaintext then, which gives the same
-   * tree for public convergence. Seller terms as {@link Peer#publishSealedDocument}.
-   * @param {string} documentId
-   * @param {Object} [opts] `{ rateSats, creditRateSats, creditLimitSats, convergenceSecret }`
-   * @returns {{ ok: boolean, documentId: (string|undefined), error: (string|undefined) }}
-   */
-  seedDocument (documentId, opts = {}) {
-    const id = String(documentId || '').trim();
-    const record = this._seedRecords.get(id);
-    if (!record) return { ok: false, error: 'no convergent document received under that id' };
-    const doc = Document.fromRecord(record);
-    if (opts.convergenceSecret != null) doc.setConvergenceSecret(opts.convergenceSecret);
-    for (const b of record.blobs) {
-      const held = this.heldChunk(b.blobHashHex, b.paymentHashHex);
-      if (!held) return { ok: false, error: `blob ${b.index} is no longer held (raise maxHeldChunkBytes, or reseal the plaintext)` };
-      if (!doc.acceptBytes(b.index, held.ciphertext) || !doc.setKey(b.index, held.keyHex)) {
-        return { ok: false, error: `held blob ${b.index} does not match the tree` };
-      }
-    }
-    const out = this.publishSealedDocument(doc, Object.assign({}, opts, { documentId: id }));
-    if (out.ok) this.emit('documentSeeded', { documentId: out.documentId, merkleRootHex: doc.merkleRootHex, blobTotal: doc.blobTotal });
-    return out;
-  }
-
-  heldChunk (blobHashHex, paymentHashHex) {
-    const bh = String(blobHashHex || '').toLowerCase();
-    const ph = String(paymentHashHex || '').toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(bh) || !/^[0-9a-f]{64}$/.test(ph)) return null;
-    const key = `${bh}|${ph}`;
-    const own = this._heldChunks.get(key);
-    if (own) {
-      this._heldChunks.delete(key);
-      this._heldChunks.set(key, own);
-      return Object.assign({}, own);
-    }
-    const hit = this._sealedBlobByPaymentHash.get(ph);
-    const doc = hit ? this._getSealedBlobDocument(hit.documentId) : null;
-    const leaf = doc ? doc.blob(hit.blobIndex) : null;
-    if (!leaf || leaf.blobHashHex !== bh) return null;
-    const keyHex = doc.keyFor(hit.blobIndex);
-    const ciphertext = doc.bytesFor(hit.blobIndex);
-    if (!keyHex || !ciphertext) return null;
-    return { keyHex, iv: leaf.iv, scheme: leaf.scheme || null, convergence: doc.convergence || null, ciphertext };
-  }
-
-  /**
-   * Fill one blob of a sealed tree from a held chunk (see {@link Peer#heldChunk})
-   * and open it, as a paid key reveal would. The offer's leaf names the chunk;
-   * the IV must match, an inclusion proof is checked when given, and the whole tree is
-   * still checked against its root once every blob is open.
-   * @param {Object} opts
-   * @param {string} opts.documentId
-   * @param {string} opts.merkleRootHex
-   * @param {number} opts.blobTotal
-   * @param {number} opts.blobIndex
-   * @param {string} opts.blobHashHex
-   * @param {string} opts.paymentHashHex
-   * @param {string} [opts.iv] advertised IV
-   * @param {string[]} [opts.proof] inclusion proof
-   * @returns {Object} same shape as the key-reveal handler
-   */
-  adoptHeldChunk (opts = {}) {
-    const documentId = String(opts.documentId || '').trim();
-    const root = String(opts.merkleRootHex || '').toLowerCase();
-    const blobIndex = Number(opts.blobIndex);
-    const blobTotal = Number(opts.blobTotal);
-    const blobHashHex = String(opts.blobHashHex || '').toLowerCase();
-    const paymentHashHex = String(opts.paymentHashHex || '').toLowerCase();
-    const fail = (error) => ({ ok: false, error, documentId, blobIndex });
-    if (!documentId || !isWireDocumentId(documentId)) return fail('documentId required');
-    if (!/^[0-9a-f]{64}$/.test(root)) return fail('merkleRootHex required');
-    const maxParts = Math.max(1, Number(this.settings.maxSealedBlobParts) || PEER_MAX_SEALED_BLOB_PARTS);
-    if (!Number.isInteger(blobTotal) || blobTotal < 1 || blobTotal > maxParts || !Number.isInteger(blobIndex) || blobIndex < 0 || blobIndex >= blobTotal) {
-      return fail('blobTotal/blobIndex out of range');
-    }
-    const held = this.heldChunk(blobHashHex, paymentHashHex);
-    if (!held) return fail('chunk not held');
-    if (opts.iv && !Document.sameIv(opts.iv, held.iv)) return fail('held chunk iv differs from the offer');
-    let verified = false;
-    if (Array.isArray(opts.proof)) {
-      verified = Document.verifyInclusion({ merkleRootHex: root, blobTotal, blobIndex, blobHashHex, paymentHashHex, iv: held.iv, proof: opts.proof });
-      if (!verified) return fail('held chunk is not committed by the document root (inclusion proof)');
-    }
-    const rowKey = `${documentId}|${root}`;
-    let row = this.pendingSealedBlobs[rowKey];
-    if (row && row.total !== blobTotal) return fail('blobTotal disagrees with the tree being assembled');
-    if (row && row.opened.has(blobIndex)) {
-      const part = row.parts.get(blobIndex);
-      if (part && part.blobHashHex === blobHashHex) return { ok: true, already: true, documentId, blobIndex, opened: row.opened.size, total: row.total };
-      return fail('a different blob is already open at that index');
-    }
-    if (!row) {
-      row = {
-        documentId,
-        total: blobTotal,
-        merkleRootHex: root,
-        parts: new Map(),
-        opened: new Map(),
-        origin: null,
-        originName: null,
-        pinned: true,
-        bytes: 0,
-        originBytes: new Map(),
-        created: Date.now(),
-        updated: Date.now()
-      };
-      this.pendingSealedBlobs[rowKey] = row;
-    } else if (!row.pinned) {
-      row.pinned = true;
-      this._resizeSealedRow(row);
-    }
-    const reserved = this._reserveSealedBytes(row, rowKey, null, held.ciphertext.length);
-    if (!reserved.ok) {
-      if (!row.parts.size && !row.opened.size) this._dropSealedRow(rowKey);
-      return fail(reserved.error);
-    }
-    row.parts.set(blobIndex, {
-      ciphertext: held.ciphertext,
-      blobHashHex,
-      paymentHashHex,
-      iv: held.iv,
-      scheme: held.scheme,
-      convergence: held.convergence,
-      verified,
-      origin: null,
-      frame: null
-    });
-    row.updated = Date.now();
-    const room = this._settleSealedRow(row, rowKey);
-    if (!room.ok) return fail(room.error);
-    return this._handleSealedBlobKeyReveal({
-      documentId,
-      blobIndex,
-      keyHex: held.keyHex,
-      paymentHashHex,
-      merkleRootHex: root,
-      iv: held.iv,
-      held: true
-    }, null);
-  }
-
-  /**
-   * Which held sealed blob a payment hash belongs to. Lets the buyer map a
-   * channel `ChannelHtlcFulfill` preimage back onto the blob it unlocks.
-   * @param {string} paymentHashHex
-   * @returns {{ documentId: string, merkleRootHex: string, blobIndex: number, blobHashHex: string, frameHex: (string|null) }|null}
-   */
-  sealedBlobKeyForPaymentHash (paymentHashHex) {
-    const ph = String(paymentHashHex || '').toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(ph)) return null;
-    for (const row of Object.values(this.pendingSealedBlobs)) {
-      if (!row || !row.parts) continue;
-      for (const [index, part] of row.parts) {
-        const hit = [part, ...(part.alternates || [])].find((c) => c.paymentHashHex === ph);
-        if (hit) {
-          return { documentId: row.documentId, merkleRootHex: row.merkleRootHex, blobIndex: index, blobHashHex: part.blobHashHex, frameHex: hit.frame ? hit.frame.toString('hex') : null };
-        }
-      }
-    }
-    return null;
-  }
-
-  /**
-   * Open a held sealed blob with an HTLC preimage learned out of band
-   * (seller-fulfils channel rail). For a static payment hash the preimage
-   * **is** `K_i`; for a per-buyer `DocumentBlobQuote` it is `s`, which
-   * unwraps `K_i` from the quote (a quote that does not unwrap to the
-   * committed key hash emits `documentBlobQuoteFraud` with the signed quote
-   * frame). Same verification as a wire `DocumentContentKeyReveal`:
-   * SHA256(K_i) must equal the part's payment hash and GCM must authenticate.
-   * @param {Object} opts
-   * @param {string} [opts.documentId]
-   * @param {string} opts.keyHex 32-byte preimage (hex)
-   * @param {number} [opts.blobIndex] resolved from `paymentHashHex` when omitted
-   * @param {string} [opts.paymentHashHex] SHA256(key); defaults to the hash of `keyHex`
-   * @param {string} [opts.merkleRootHex] disambiguates when two roots are pending
-   * @returns {Object} same shape as the key-reveal handler
-   */
-  openSealedBlobWithKey (opts = {}) {
-    let keyHex = String(opts.keyHex || '').toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(keyHex)) return { ok: false, error: 'keyHex must be 32 bytes hex' };
-    let paymentHashHex = opts.paymentHashHex
-      ? String(opts.paymentHashHex).toLowerCase()
-      : crypto.createHash('sha256').update(Buffer.from(keyHex, 'hex')).digest('hex');
-    let blobIndex = opts.blobIndex;
-    let merkleRootHex = opts.merkleRootHex || null;
-    let documentId = opts.documentId;
-    const preimageHex = keyHex;
-    const quoted = this._receivedBlobQuotes.get(paymentHashHex);
-    if (quoted && quoted.quote && quoted.quote.type === BLOB_BATCH_TYPE) {
-      const q = quoted.quote;
-      const idx = Number(blobIndex);
-      if (!Number.isFinite(idx)) return { ok: false, error: 'blobIndex required to open a batch', documentId: q.documentId };
-      const out = openBlobBatch({ batch: q, preimageHex: keyHex, blobIndex: idx });
-      if (!out.ok) {
-        if (out.fraud) {
-          this.emit('documentBlobQuoteFraud', {
-            quote: { type: q.type, documentId: q.documentId, paymentHashHex: q.paymentHashHex, blobIndex: idx },
-            preimageHex: keyHex,
-            origin: quoted.origin,
-            error: out.error
-          });
-        }
-        return { ok: false, error: out.error, fraud: !!out.fraud, documentId: q.documentId, blobIndex: idx };
-      }
-      keyHex = out.keyHex;
-      const leaf = q.blobs.find((b) => Number(b.blobIndex) === idx);
-      paymentHashHex = String(leaf.keyHashHex).toLowerCase();
-      if (!merkleRootHex) merkleRootHex = q.merkleRootHex || null;
-      if (!documentId) documentId = q.documentId;
-    } else if (quoted) {
-      const q = quoted.quote;
-      const row = this._sealedBlobRow(q.documentId, q.merkleRootHex);
-      const part = row ? row.parts.get(Number(q.blobIndex)) : null;
-      const out = checkBlobQuote({ quote: q, preimageHex: keyHex, keyHashHex: part && part.verified ? part.paymentHashHex : null });
-      if (!out.ok) {
-        if (out.fraud) {
-          this.emit('documentBlobQuoteFraud', {
-            quote: Object.assign({}, q),
-            preimageHex: keyHex,
-            quoteFrameHex: quoted.frame ? quoted.frame.toString('hex') : null,
-            origin: quoted.origin,
-            error: out.error
-          });
-        }
-        return { ok: false, error: out.error, fraud: !!out.fraud, documentId: q.documentId, blobIndex: Number(q.blobIndex) };
-      }
-      keyHex = out.keyHex;
-      paymentHashHex = String(q.keyHashHex).toLowerCase();
-      if (!Number.isFinite(Number(blobIndex))) blobIndex = Number(q.blobIndex);
-      if (!merkleRootHex) merkleRootHex = q.merkleRootHex || null;
-      if (!documentId) documentId = q.documentId;
-    }
-    if (!Number.isFinite(Number(blobIndex))) {
-      const located = this.sealedBlobKeyForPaymentHash(paymentHashHex);
-      if (!located) return { ok: false, error: 'no held blob for that payment hash', documentId: opts.documentId || null };
-      blobIndex = located.blobIndex;
-      if (!merkleRootHex) merkleRootHex = located.merkleRootHex;
-      if (!documentId) documentId = located.documentId;
-    }
-    const result = this._handleSealedBlobKeyReveal({
-      documentId,
-      blobIndex: Number(blobIndex),
-      keyHex,
-      paymentHashHex,
-      merkleRootHex,
-      preimageHex
-    }, opts.origin || null);
-    if (quoted && quoted.quote.type !== BLOB_BATCH_TYPE && result && result.ok) {
-      this._receivedBlobQuotes.delete(quoted.quote.paymentHashHex.toLowerCase());
-    }
-    return result;
-  }
-
-  /**
-   * Open one blob of a per-blob sealed tree with its revealed key; emits the
-   * whole document once every blob is open and the Tree root checks out.
-   * @param {Object} reveal `DocumentContentKeyReveal` object with `blobIndex`
-   * @param {Object} [origin]
-   * @returns {Object}
-   * @private
-   */
-  _handleSealedBlobKeyReveal (reveal, origin = null) {
-    const documentId = String((reveal && reveal.documentId) || '').trim();
-    const blobIndex = Number(reveal.blobIndex);
-    const row = documentId ? this._sealedBlobRow(documentId, reveal.merkleRootHex, reveal.paymentHashHex, blobIndex) : null;
-    const part = row ? row.parts.get(blobIndex) : null;
-    if (!row || !part) {
-      return { ok: false, error: 'no pending sealed blob', documentId, blobIndex };
-    }
-    if (reveal.blobHashHex && String(reveal.blobHashHex).toLowerCase() !== part.blobHashHex) {
-      return { ok: false, error: 'reveal blobHashHex mismatch', documentId, blobIndex };
-    }
-    const revealHash = String(reveal.paymentHashHex || '').toLowerCase();
-    const candidates = [part, ...(part.alternates || [])].filter((c) => c.paymentHashHex === revealHash);
-    let opened = null;
-    let chosen = null;
-    for (const candidate of candidates) {
-      const attempt = openSealedDelivery({
-        keyHex: reveal.keyHex,
-        paymentHashHex: revealHash,
-        iv: reveal.iv || candidate.iv,
-        // Not the frame's own claim: it is unauthenticated and would let a
-        // peer veto the paid open. GCM under the paid key plus the Merkle
-        // root already bind the plaintext.
-        plaintextSha256: reveal.plaintextSha256 || null
-      }, part.ciphertext);
-      if (attempt.ok) {
-        opened = attempt;
-        chosen = candidate;
-        break;
-      }
-      if (!opened) opened = attempt;
-    }
-    if (!chosen) {
-      const error = (opened && opened.error) || (candidates.length ? 'open failed' : 'reveal paymentHashHex does not match blob');
-      this.emit('documentBlobRejected', { documentId, blobIndex, error, origin });
-      return { ok: false, error, documentId, blobIndex };
-    }
-    // Keep the frame that actually opened (a `wrong-bytes` proof cites it).
-    const base = Object.assign({}, part);
-    delete base.alternates;
-    row.parts.set(blobIndex, chosen === part ? base : Object.assign(base, {
-      paymentHashHex: chosen.paymentHashHex,
-      iv: chosen.iv,
-      scheme: chosen.scheme,
-      origin: chosen.origin,
-      frame: chosen.frame
-    }));
-    row.opened.set(blobIndex, opened.plaintext);
-    row.updated = Date.now();
-    this._resizeSealedRow(row);
-    const keyHex = reveal.keyHex ? String(reveal.keyHex).toLowerCase() : null;
-    const derived = this._convergentDerivation(chosen, opened.plaintext, keyHex);
-    if (chosen.scheme === CONVERGENT_SCHEME && keyHex) {
-      this._rememberHeldChunk({
-        blobHashHex: part.blobHashHex,
-        paymentHashHex: chosen.paymentHashHex,
-        keyHex,
-        iv: chosen.iv,
-        scheme: chosen.scheme,
-        convergence: chosen.convergence || null,
-        ciphertext: part.ciphertext
-      });
-    }
-    this.emit('documentBlobOpened', {
-      documentId,
-      blobIndex,
-      blobTotal: row.total,
-      buffer: opened.plaintext,
-      opened: row.opened.size,
-      // For a static hash K_i is the payment preimage (paymentHash =
-      // SHA256(K_i)); for a per-buyer quote it is `s` (`preimageHex`).
-      keyHex,
-      preimageHex: reveal.preimageHex ? String(reveal.preimageHex).toLowerCase() : keyHex,
-      paymentHashHex: chosen.paymentHashHex || null,
-      blobHashHex: part.blobHashHex,
-      // true / false when the key could be checked against the content
-      // (convergent scheme, and the scope secret when scoped); null otherwise.
-      derived,
-      held: reveal.held === true,
-      origin: origin || row.origin
-    });
-    if (row.opened.size < row.total) {
-      return { ok: true, documentId, blobIndex, opened: row.opened.size, total: row.total, complete: false };
-    }
-    const leaves = [];
-    const plain = [];
-    for (let i = 0; i < row.total; i++) {
-      const p = row.parts.get(i);
-      const o = row.opened.get(i);
-      if (!p || !o) return { ok: true, documentId, blobIndex, complete: false };
-      leaves.push({ index: i, blobHashHex: p.blobHashHex, paymentHashHex: p.paymentHashHex, iv: p.iv });
-      plain.push(o);
-    }
-    if (row.merkleRootHex) {
-      const check = Document.verifyOfferLeaves({
-        merkleRootHex: row.merkleRootHex,
-        blobTotal: row.total,
-        blobs: leaves
-      });
-      if (!check.ok) {
-        this.emit('documentBlobRejected', { documentId, error: 'merkle root mismatch', origin });
-        return { ok: false, error: 'merkle root mismatch', documentId };
-      }
-    }
-    this._dropSealedRow(`${documentId}|${row.merkleRootHex}`);
-    const buffer = Buffer.concat(plain);
-    this._storeReceivedDocument(documentId, buffer);
-    const seedable = this._rememberSeedRecord(documentId, row, leaves, plain, buffer.length);
-    const ev = {
-      documentId,
-      buffer,
-      merkleRootHex: row.merkleRootHex,
-      verified: true,
-      sealed: true,
-      perBlob: true,
-      opened: true,
-      seedable,
-      origin: origin || row.origin
-    };
-    this.emit('documentReceived', ev);
-    this.emit('documentOpened', ev);
-    return { ok: true, documentId, blobIndex, complete: true, buffer };
-  }
-
-  /**
    * Verify / accumulate an inbound `P2P_FILE_SEND` against the DocumentBlobIndex rules.
    * Sealed frames store ciphertext until {@link KEY_REVEAL_TYPE}.
    * @param {Message|Object} message
@@ -7067,7 +6787,7 @@ class Peer extends Service {
    * @param {Message} [wireMessage] raw signed AMP frame (kept per sealed blob for fraud proofs)
    * @returns {Object}
    */
-  _ingestP2pFileSend (message, origin, wireMessage = null) {
+  _ingestP2pFileSend (message, origin) {
     // Typed wire → Generic dispatch uses `{ type, object }`; raw Message has `.data`.
     let obj = null;
     if (message && message.object && typeof message.object === 'object' && !Array.isArray(message.object)) {
@@ -7082,136 +6802,16 @@ class Peer extends Service {
     if (!obj) {
       return { status: 'reject', error: 'invalid P2P_FILE_SEND JSON' };
     }
-    if (obj.sealed && obj.perBlob === true) {
-      let frameHex = null;
-      try {
-        const src = wireMessage || message;
-        // Proof material only; `FraudProof` re-verifies the author signature itself.
-        if (src && typeof src.toBuffer === 'function') frameHex = src.toBuffer().toString('hex');
-      } catch (_) { /* synthetic frame — no proof material */ }
-      return this._ingestSealedBlobFrame(obj, origin, frameHex);
-    }
+    // Sealed documents are delivered only inside a negotiated exchange; a
+    // sealed file frame is from the retired static-hash path and is refused.
+    if (obj.sealed) return { status: 'reject', error: 'sealed P2P_FILE_SEND is retired (use a document exchange)' };
     const frame = DocumentBlobTransferBook.parseFrame(obj);
     const originName = origin && typeof origin === 'object' ? (origin.name || origin.address || origin.id || null) : (origin || null);
     const result = this.blobTransfers.ingest(frame, { origin: originName });
     if (result.status === 'complete' && result.buffer && result.documentId) {
-      const sealed = !!(obj.sealed || (frame && !frame.unindexed && obj.paymentHashHex && obj.iv));
-      if (sealed) {
-        // No frame-supplied plaintextSha256: it is unauthenticated (a peer
-        // could veto the paid open); the key reveal may carry one.
-        this.pendingSealedDeliveries[result.documentId] = {
-          ciphertext: result.buffer,
-          merkleRootHex: result.merkleRootHex,
-          paymentHashHex: obj.paymentHashHex || null,
-          iv: obj.iv || null,
-          scheme: obj.scheme || null,
-          origin: origin || null,
-          updated: Date.now()
-        };
-        this._capPendingSealedDeliveries();
-        this.emit('documentCiphertextReceived', {
-          documentId: result.documentId,
-          buffer: result.buffer,
-          merkleRootHex: result.merkleRootHex,
-          paymentHashHex: obj.paymentHashHex || null,
-          verified: true,
-          origin
-        });
-        return Object.assign({ origin, sealed: true, awaitingKey: true }, result, {
-          // Do not treat ciphertext as the final document.
-          status: 'awaiting_key',
-          buffer: null
-        });
-      }
       this._storeReceivedDocument(result.documentId, result.buffer, { overwrite: false });
     }
     return Object.assign({ origin }, result);
-  }
-
-  /**
-   * Apply a content-key reveal to a pending sealed delivery.
-   * @param {Object} reveal
-   * @param {Object} [origin]
-   * @param {string} [origin.name]
-   * @returns {Object}
-   */
-  _handleDocumentContentKeyReveal (reveal, origin = null) {
-    const documentId = String((reveal && reveal.documentId) || '').trim();
-    if (reveal && reveal.blobIndex != null && documentId && this._sealedBlobRow(documentId, reveal.merkleRootHex, reveal.paymentHashHex, Number(reveal.blobIndex))) {
-      return this._handleSealedBlobKeyReveal(reveal, origin);
-    }
-    const pending = documentId ? this.pendingSealedDeliveries[documentId] : null;
-    if (!pending) {
-      return { ok: false, error: 'no pending sealed delivery', documentId };
-    }
-    const opened = openSealedDelivery({
-      keyHex: reveal.keyHex,
-      paymentHashHex: reveal.paymentHashHex || pending.paymentHashHex,
-      iv: reveal.iv || pending.iv,
-      plaintextSha256: reveal.plaintextSha256 || null
-    }, pending.ciphertext);
-    if (!opened.ok) {
-      this.emit('documentBlobRejected', {
-        documentId,
-        error: opened.error || 'open failed',
-        origin
-      });
-      return { ok: false, error: opened.error, documentId };
-    }
-    delete this.pendingSealedDeliveries[documentId];
-    this._storeReceivedDocument(documentId, opened.plaintext);
-    const ev = {
-      documentId,
-      buffer: opened.plaintext,
-      merkleRootHex: pending.merkleRootHex,
-      verified: true,
-      sealed: true,
-      opened: true,
-      origin: origin || pending.origin
-    };
-    this.emit('documentReceived', ev);
-    this.emit('documentOpened', ev);
-    return { ok: true, documentId, buffer: opened.plaintext };
-  }
-
-  /**
-   * Open a pending sealed delivery using an HTLC claim preimage (on-chain witness).
-   * @param {string} documentId
-   * @param {string} preimageHex
-   * @returns {{ok: boolean, error: (string|undefined), buffer: (Buffer|undefined)}}
-   */
-  openSealedDeliveryWithPreimage (documentId, preimageHex) {
-    const id = String(documentId || '').trim();
-    const pending = id ? this.pendingSealedDeliveries[id] : null;
-    if (!pending) return { ok: false, error: 'no pending sealed delivery', documentId: id };
-    const opened = openWithClaimPreimage({
-      ciphertext: pending.ciphertext,
-      preimageHex,
-      paymentHashHex: pending.paymentHashHex,
-      iv: pending.iv
-    });
-    if (!opened.ok) {
-      this.emit('documentBlobRejected', {
-        documentId: id,
-        error: opened.error || 'open with preimage failed'
-      });
-      return { ok: false, error: opened.error, documentId: id };
-    }
-    delete this.pendingSealedDeliveries[id];
-    this._storeReceivedDocument(id, opened.plaintext);
-    const ev = {
-      documentId: id,
-      buffer: opened.plaintext,
-      merkleRootHex: pending.merkleRootHex,
-      verified: true,
-      sealed: true,
-      opened: true,
-      fromClaim: true,
-      origin: pending.origin
-    };
-    this.emit('documentReceived', ev);
-    this.emit('documentOpened', ev);
-    return { ok: true, documentId: id, buffer: opened.plaintext };
   }
 
   /**
@@ -7389,32 +6989,15 @@ class Peer extends Service {
    * @param {string} requestKey pending key, or document id when unique
    * @returns {{ok: boolean, error: (string|undefined), documentId: (string|undefined), peerAddress: (string|undefined)}}
    */
-  approveDocumentRequest (requestKey, opts = {}) {
+  approveDocumentRequest (requestKey) {
     const row = this._findPendingDocumentRequest(requestKey);
     if (!row) return { ok: false, error: 'pending request not found' };
     if (!this._documentRequestNamesBlob(row.documentId, row.parsed || {})) {
       return { ok: false, error: 'blobIndex required for a per-blob sealed document' };
     }
-    if (row.parsed && row.parsed.quote === true && this._getSealedBlobDocument(row.documentId)) {
-      if (row.parsed.batchEnd != null) {
-        // A refused batch quote (listed total above the buyer's maxSats) sends nothing; keep the request.
-        const quoted = this._sendSealedBlobBatch(row.documentId, Number(row.parsed.blobIndex), Number(row.parsed.batchEnd), row.peerAddress, { routeId: row.parsed.routeId, amountSats: row.parsed.maxSats, maxSats: row.parsed.maxSats });
-        if (!quoted) return { ok: false, error: 'batch quote refused (listed price above maxSats)' };
-      } else {
-        this._sendSealedBlobQuote(row.documentId, Number(row.parsed.blobIndex), row.peerAddress, { routeId: row.parsed.routeId });
-      }
-    }
     const sendOpts = {};
     if (row.parsed && row.parsed.blobIndex != null) {
       sendOpts.blobIndex = Number(row.parsed.blobIndex);
-    }
-    if (opts.forceReveal === true) sendOpts.forceReveal = true;
-    const sealedMeta = this._getDocumentSealedMeta(row.documentId);
-    // Sealed key reveal requires prior authorizeDocumentKeyReveal (or explicit force).
-    if (sealedMeta && this._mayRevealDocumentContentKey(row.documentId, sealedMeta.paymentHashHex, row.parsed || {}, opts)) {
-      sendOpts.revealKey = true;
-    } else if (!sealedMeta && this._mayRevealSealedBlobKey(row.documentId, row.parsed || {}, Object.assign({}, opts, { peerAddress: row.peerAddress }))) {
-      sendOpts.revealKey = true;
     }
     if (!this._sendP2pFileSendToPeer(row.documentId, row.peerAddress, sendOpts)) {
       return { ok: false, error: 'could not send P2P_FILE_SEND (missing document or connection)' };
@@ -7422,45 +7005,6 @@ class Peer extends Service {
     delete this.pendingDocumentRequests[row.key];
     this.emit('documentRequestApproved', row);
     return { ok: true, documentId: row.documentId, peerAddress: row.peerAddress };
-  }
-
-  /**
-   * Record that settlement for a sealed document was verified so a matching
-   * DocumentRequest may receive the AES content key (not merely the ciphertext).
-   * @param {object} opts
-   * @param {string} opts.documentId
-   * @param {string} opts.contentHashHex payment hash SHA256(K)
-   * @param {string} [opts.settlementId]
-   * @param {string} [opts.txid]
-   * @returns {Object} `{ ok, error?, key? }`
-   */
-  authorizeDocumentKeyReveal (opts = {}) {
-    const documentId = String(opts.documentId || '').trim();
-    const contentHashHex = String(opts.contentHashHex || opts.paymentHashHex || '').trim().toLowerCase();
-    if (!documentId) return { ok: false, error: 'documentId required' };
-    if (!/^[0-9a-f]{64}$/.test(contentHashHex)) {
-      return { ok: false, error: 'contentHashHex must be 64 hex chars' };
-    }
-    const settlementId = opts.settlementId != null ? String(opts.settlementId).trim() : '';
-    const txid = opts.txid != null ? String(opts.txid).trim() : '';
-    // Require a settlement handle so callers cannot authorize from public hash echo alone.
-    if (!settlementId && !txid) {
-      return { ok: false, error: 'settlementId or txid required to authorize key reveal' };
-    }
-    const key = `${documentId}|${contentHashHex}`;
-    this._authorizedDocumentKeyReveals.set(key, {
-      documentId,
-      contentHashHex,
-      settlementId: settlementId || null,
-      txid: txid || null,
-      authorizedAt: Date.now()
-    });
-    while (this._authorizedDocumentKeyReveals.size > 4096) {
-      const first = this._authorizedDocumentKeyReveals.keys().next().value;
-      this._authorizedDocumentKeyReveals.delete(first);
-    }
-    this.emit('documentKeyRevealAuthorized', this._authorizedDocumentKeyReveals.get(key));
-    return { ok: true, key };
   }
 
   /**
@@ -7503,34 +7047,6 @@ class Peer extends Service {
   }
 
   /**
-   * @param {string} documentId
-   * @param {string} paymentHashHex
-   * @param {object} parsed
-   * @param {Object} [opts]
-   * @param {boolean} [opts.forceReveal]
-   * @returns {boolean}
-   */
-  /**
-   * Per-blob sealed documents: the request must name one blob (`blobIndex`)
-   * and its payment hash `SHA256(K_i)`; authorization is keyed
-   * `documentId|paymentHash_i` exactly like whole-document reveals.
-   * @param {string} documentId
-   * @param {Object} parsed DocumentRequest body
-   * @param {Object} [opts]
-   * @returns {boolean}
-   * @private
-   */
-  _mayRevealSealedBlobKey (documentId, parsed, opts = {}) {
-    const doc = this._getSealedBlobDocument(documentId);
-    if (!doc || !parsed || parsed.blobIndex == null) return false;
-    const pay = doc.paymentHashFor(Number(parsed.blobIndex));
-    if (!pay) return false;
-    if (this._mayRevealDocumentContentKey(documentId, pay, parsed, opts)) return true;
-    if (parsed.credit !== true || opts.forceReveal === true) return false;
-    return this._extendSealedBlobCredit(documentId, Number(parsed.blobIndex), pay, parsed, opts.peerAddress || null);
-  }
-
-  /**
    * A request for a per-blob sealed document, or a Directory file kept on
    * disk, must name one blob. An index-less request would send every chunk
    * of a multi-gigabyte part for one small message.
@@ -7540,7 +7056,7 @@ class Peer extends Service {
    * @private
    */
   _documentRequestNamesBlob (documentId, parsed) {
-    const doc = this._getSealedBlobDocument(documentId);
+    const doc = this._documentPriced(documentId) ? this._getSealedBlobDocument(documentId) : null;
     const span = this._documentSpan(documentId);
     if (!doc && !span) return true;
     if (!parsed || parsed.blobIndex == null || parsed.blobIndex === '') return false;
@@ -7548,122 +7064,6 @@ class Peer extends Service {
     if (!Number.isInteger(idx)) return false;
     if (doc) return !!doc.blob(idx);
     return !!(span.blobs && span.blobs[idx]);
-  }
-
-  /**
-   * Seller: send a signed `DocumentBlobQuote` (per-buyer payment hash) for one blob.
-   * @param {string} documentId
-   * @param {number} blobIndex
-   * @param {string} peerAddress
-   * @param {Object} [opts] `{ routeId }`
-   * @returns {Object|null} the quote sent
-   * @private
-   */
-  _sendSealedBlobQuote (documentId, blobIndex, peerAddress, opts = {}) {
-    const conn = peerAddress && this.connections[peerAddress];
-    if (!conn || !conn._writeFabric) return null;
-    const out = this.quoteSealedBlob({ documentId, blobIndex });
-    if (!out.ok) {
-      this.emit('warning', `[FABRIC:PEER] blob quote failed for ${documentId}#${blobIndex}: ${out.error}`);
-      return null;
-    }
-    const object = Object.assign({}, out.quote);
-    if (opts.routeId) object.routeId = String(opts.routeId);
-    const msg = Message.fromLegacyBody('DOCUMENT_BLOB_QUOTE', { type: BLOB_QUOTE_TYPE, object });
-    msg.signWithKey(this.key);
-    conn._writeFabric(msg.toBuffer());
-    this.emit('documentBlobQuoted', { documentId, blobIndex, peerAddress, paymentHashHex: out.quote.paymentHashHex, amountSats: out.quote.amountSats });
-    return out.quote;
-  }
-
-  /**
-   * Seller: send one `DocumentBlobBatch` for `start`..`end` to the buyer.
-   * @private
-   * @returns {Object|null}
-   */
-  _sendSealedBlobBatch (documentId, start, end, peerAddress, opts = {}) {
-    const conn = peerAddress && this.connections[peerAddress];
-    if (!conn || !conn._writeFabric) return null;
-    const out = this.quoteSealedBatch({ documentId, start, end, amountSats: opts.amountSats, maxSats: opts.maxSats });
-    if (!out.ok) {
-      this.emit('warning', `[FABRIC:PEER] blob batch failed for ${documentId}#${start}-${end}: ${out.error}`);
-      return null;
-    }
-    const object = Object.assign({}, out.batch);
-    if (opts.routeId) object.routeId = String(opts.routeId);
-    const msg = Message.fromLegacyBody('DOCUMENT_BLOB_BATCH', { type: BLOB_BATCH_TYPE, object });
-    msg.signWithKey(this.key);
-    conn._writeFabric(msg.toBuffer());
-    this.emit('documentBlobBatch', { documentId, start, end, peerAddress, paymentHashHex: out.batch.paymentHashHex });
-    return out.batch;
-  }
-
-  /**
-   * Buyer: keep a batch quote. Wraps stay on this quote, never on inventory.
-   * @param {Object} batch
-   * @param {Object|string} [origin]
-   * @param {Message|null} [wireMessage]
-   * @returns {{ ok: boolean, error: (string|undefined), paymentHashHex: (string|undefined) }}
-   */
-  _ingestSealedBlobBatch (batch, origin = null, wireMessage = null) {
-    if (!isWellFormedBlobBatch(batch)) return { ok: false, error: 'malformed DocumentBlobBatch' };
-    const paymentHashHex = String(batch.paymentHashHex).toLowerCase();
-    let frame = null;
-    try {
-      if (wireMessage && typeof wireMessage.toBuffer === 'function') frame = wireMessage.toBuffer();
-    } catch (_) { /* synthetic */ }
-    const capSetting = Number(this.settings.maxSealedBlobQuotes);
-    const cap = Number.isFinite(capSetting) && capSetting > 0 ? capSetting : 4096;
-    this._receivedBlobQuotes.delete(paymentHashHex);
-    while (this._receivedBlobQuotes.size >= cap) {
-      this._receivedBlobQuotes.delete(this._receivedBlobQuotes.keys().next().value);
-    }
-    const originName = origin && typeof origin === 'object' ? (origin.name || origin.address || null) : (origin || null);
-    this._receivedBlobQuotes.set(paymentHashHex, { quote: Object.assign({}, batch), origin: originName, frame, received: Date.now() });
-    this.emit('documentBlobQuote', { quote: Object.assign({}, batch), origin: originName });
-    return { ok: true, paymentHashHex };
-  }
-
-  /**
-   * Buyer: keep a seller's `DocumentBlobQuote` so the HTLC preimage it
-   * settles with (`s`) can be unwrapped to `K_i` ({@link Peer#openSealedBlobWithKey}).
-   * The signed frame is kept as fraud evidence.
-   * @param {Object} quote
-   * @param {Object|string} [origin]
-   * @param {Message|null} [wireMessage]
-   * @returns {{ ok: boolean, error: (string|undefined), paymentHashHex: (string|undefined) }}
-   */
-  _ingestSealedBlobQuote (quote, origin = null, wireMessage = null) {
-    if (!isWellFormedBlobQuote(quote)) return { ok: false, error: 'malformed DocumentBlobQuote' };
-    const paymentHashHex = String(quote.paymentHashHex).toLowerCase();
-    let frame = null;
-    try {
-      if (wireMessage && typeof wireMessage.toBuffer === 'function') frame = wireMessage.toBuffer();
-    } catch (_) { /* synthetic — no evidence */ }
-    const capSetting = Number(this.settings.maxSealedBlobQuotes);
-    const cap = Number.isFinite(capSetting) && capSetting > 0 ? capSetting : 4096;
-    this._receivedBlobQuotes.delete(paymentHashHex);
-    while (this._receivedBlobQuotes.size >= cap) {
-      this._receivedBlobQuotes.delete(this._receivedBlobQuotes.keys().next().value);
-    }
-    const originName = origin && typeof origin === 'object' ? (origin.name || origin.address || null) : (origin || null);
-    this._receivedBlobQuotes.set(paymentHashHex, { quote: Object.assign({}, quote), origin: originName, frame, received: Date.now() });
-    this.emit('documentBlobQuote', { quote: Object.assign({}, quote), origin: originName });
-    return { ok: true, paymentHashHex };
-  }
-
-  _mayRevealDocumentContentKey (documentId, paymentHashHex, parsed, opts = {}) {
-    if (opts.forceReveal === true) {
-      if (this.settings.allowForceDocumentKeyReveal !== true) {
-        this.emit('warning',
-          '[FABRIC:PEER] forceReveal ignored (set allowForceDocumentKeyReveal to enable)');
-        return false;
-      }
-      return requestMatchesPaymentHash(parsed, paymentHashHex);
-    }
-    const authKey = `${String(documentId)}|${String(paymentHashHex || '').toLowerCase()}`;
-    const settlementVerified = this._authorizedDocumentKeyReveals.has(authKey);
-    return requestUnlocksContentKey(parsed, paymentHashHex, { settlementVerified });
   }
 
   /**
@@ -7710,40 +7110,18 @@ class Peer extends Service {
   }
 
   /**
-   * AMP buffers for one document: canonical `DocumentPublish`, then optional pricing `P2P_DOCUMENT_PUBLISH`.
+   * AMP buffers for one free document: the canonical `DocumentPublish` only.
    * @param {string} documentId
    * @param {string} body UTF-8 body
-   * @param {number} rateSats
    * @returns {Buffer[]}
    */
-  _buildPublishDocumentWireBuffers (documentId, body, rateSats) {
+  _buildPublishDocumentWireBuffers (documentId, body) {
     const parsed = this._buildDocumentParsedForPublish(documentId, body);
     const canonical = documentPublishMessage(documentId, parsed);
     canonical.signWithKey(this.key);
-    const buffers = [canonical.toBuffer()];
-    if (rateSats > 0) {
-      const sealedMeta = this._getDocumentSealedMeta(documentId);
-      const resolved = resolveDocumentContentHashHex({
-        documentId,
-        parsed,
-        sealedMeta: sealedMeta || undefined,
-        sealed: !!sealedMeta
-      });
-      const contentHash = resolved.contentHashHex;
-      const rateMsg = Message.fromLegacyBody('P2P_DOCUMENT_PUBLISH', {
-        type: 'P2P_DOCUMENT_PUBLISH',
-        object: {
-          hash: documentId,
-          rate: rateSats,
-          contentHash,
-          contentHashHex: contentHash,
-          binding: resolved.binding
-        }
-      });
-      rateMsg.signWithKey(this.key);
-      buffers.push(rateMsg.toBuffer());
-    }
-    return buffers;
+    // Priced documents never come here: they are sealed and sold only by
+    // exchange, with no hashed announcement (see _publishDocument).
+    return [canonical.toBuffer()];
   }
 
   /**
@@ -7759,8 +7137,9 @@ class Peer extends Service {
     for (const docId of Object.keys(docs)) {
       if (this._documentRetained(docId)) continue;
       const body = docs[docId];
-      const rateSats = Object.prototype.hasOwnProperty.call(rates, docId) ? rates[docId] : 0;
-      const buffers = this._buildPublishDocumentWireBuffers(docId, body, rateSats);
+      // Priced documents are listed for exchange only, never announced by hash.
+      if (Object.prototype.hasOwnProperty.call(rates, docId) && rates[docId] > 0) continue;
+      const buffers = this._buildPublishDocumentWireBuffers(docId, body);
       for (const buf of buffers) {
         conn._writeFabric(buf);
       }
@@ -7808,11 +7187,13 @@ class Peer extends Service {
 
   /**
    * Store a document locally and gossip to peers.
-   * 1) **Canonical** `DOCUMENT_PUBLISH` field frame (`documentPublishEnvelopeBuffer` plus this peer's author and signature) for L1 `contentHash`.
-   * 2) If `rateSats > 0`, a **pricing** `GENERIC` `P2P_DOCUMENT_PUBLISH` with `rate` and `contentHash` (sat ask).
+   * Free (`rateSats` 0): a **canonical** `DOCUMENT_PUBLISH` field frame
+   * (`documentPublishEnvelopeBuffer` plus this peer's author and signature).
+   * Priced: sealed and listed for document exchanges only, with no hash
+   * announced (`publishSealedDocument`).
    * @param {String} documentId - Catalog key (e.g. CLI document name).
    * @param {String} [content=''] - UTF-8 body stored under {@link Peer#state}.documents.
-   * @param {Number} [rateSats=0] - Ask price in satoshis (gossip only; not part of canonical hash).
+   * @param {Number} [rateSats=0] - Ask price in satoshis; above 0 the document is sold by exchange only.
    */
   _publishDocument (documentId, content = '', rateSats = 0) {
     if (!isWireDocumentId(documentId)) {
@@ -7828,30 +7209,44 @@ class Peer extends Service {
     this._state.content.documents[documentId] = body;
     this._state.content.documentRates[documentId] = rateSats;
 
-    // Priced docs: seal plaintext; HTLC payment hash = SHA256(content key).
-    if (rateSats > 0 && this.settings.sealPricedDocuments !== false) {
-      const sale = prepareSealedSale(Buffer.from(body, 'utf8'));
-      this._state.content.documentSealed[documentId] = {
-        ciphertextBase64: sale.ciphertext.toString('base64'),
-        paymentHashHex: sale.paymentHashHex,
-        encryption: sale.encryption,
-        plaintextSha256: sale.plaintextSha256
-      };
-      this._state.content.documentContentKeys[documentId] = sale.keyHex;
-    } else {
-      delete this._state.content.documentSealed[documentId];
-      delete this._state.content.documentContentKeys[documentId];
+    delete this._state.content.documentSealed[documentId];
+    delete this._state.content.documentContentKeys[documentId];
+
+    // Priced docs are sealed with random blob keys and sold only through
+    // negotiated exchanges. Nothing derived from the content is published:
+    // the listing names the id, size, blob count, and price.
+    if (rateSats > 0) {
+      // The plaintext is never kept in the public catalog: inventory,
+      // announcements and file delivery read `documents`, and a withdrawal
+      // would otherwise leave it there unpriced.
+      delete this._state.content.documents[documentId];
+      const doc = Document.seal(Buffer.from(body, 'utf8'));
+      const perBlob = Math.max(HTLC_MINIMUM_SATS, Math.ceil(rateSats / Math.max(1, doc.blobTotal)));
+      this.commit();
+      const out = this.publishSealedDocument(doc, { rateSats: perBlob, documentId });
+      if (!out.ok) this.emit('warning', `[FABRIC:PEER] could not list ${documentId} for exchange: ${out.error}`);
+      return out.ok;
+    }
+    // Free documents are listed for exchange too (the free rail), so every
+    // buyer uses one protocol and checks each chunk as it arrives. The
+    // plaintext stays in the catalog for consent requests and direct sends.
+    // This replaces any earlier priced listing and its credit terms, which
+    // this seller could no longer serve; open exchanges keep their own bytes.
+    if (!this._listFreeDocumentForExchange(documentId, body)) {
+      this._forgetSealedBlobDocument(documentId);
+      if (this._state.content.documentSealedBlobs) delete this._state.content.documentSealedBlobs[documentId];
+      if (this._state.content.documentCreditRates) delete this._state.content.documentCreditRates[documentId];
     }
 
     this.commit();
 
-    const buffers = this._buildPublishDocumentWireBuffers(documentId, body, rateSats);
+    const buffers = this._buildPublishDocumentWireBuffers(documentId, body);
     for (const buf of buffers) {
       this.broadcast(buf);
     }
 
     if (this.settings.debug) {
-      this.emit('debug', '[FABRIC:PEER] Published canonical DOCUMENT_PUBLISH + pricing gossip (if rate > 0)');
+      this.emit('debug', '[FABRIC:PEER] Published canonical DOCUMENT_PUBLISH');
     }
   }
 
@@ -8296,23 +7691,9 @@ class Peer extends Service {
       this.emit('warning', `[FABRIC:PEER] DOCUMENT_REQUEST for per-blob document ${docId} without a valid blobIndex from ${(origin && origin.name) || 'unknown'}`);
       return;
     }
-    if (parsed.quote === true && this._getSealedBlobDocument(docId)) {
-      if (parsed.batchEnd != null) {
-        this._sendSealedBlobBatch(docId, Number(parsed.blobIndex), Number(parsed.batchEnd), origin.name, { routeId: parsed.routeId, amountSats: parsed.maxSats, maxSats: parsed.maxSats });
-      } else {
-        this._sendSealedBlobQuote(docId, Number(parsed.blobIndex), origin.name, { routeId: parsed.routeId });
-      }
-    }
     const sendOpts = {};
     if (parsed.blobIndex != null) sendOpts.blobIndex = Number(parsed.blobIndex);
     if (parsed.routeId) sendOpts.routeId = String(parsed.routeId);
-    const sealedMeta = this._getDocumentSealedMeta(docId);
-    // Ciphertext anytime; content key only after authorizeDocumentKeyReveal (never hash echo).
-    if (sealedMeta && this._mayRevealDocumentContentKey(docId, sealedMeta.paymentHashHex, parsed)) {
-      sendOpts.revealKey = true;
-    } else if (!sealedMeta && this._mayRevealSealedBlobKey(docId, parsed, { peerAddress: origin && origin.name })) {
-      sendOpts.revealKey = true;
-    }
     const span = this._documentSpan(docId);
     const spanIndex = parsed.blobIndex != null ? Math.round(Number(parsed.blobIndex)) : null;
     if (span && Math.floor(Number(span.rateSats) || 0) > 0 &&
@@ -8810,7 +8191,8 @@ class Peer extends Service {
     // Ensure initial peers from config are in the registry
     if (this.settings.peers && Array.isArray(this.settings.peers)) {
       for (const candidate of this.settings.peers) {
-        this._upsertPeerRegistry(candidate, { address: candidate });
+        // Configured by the operator: never treated as learned.
+        this._upsertPeerRegistry(candidate, { address: candidate, learned: null });
       }
     }
 
@@ -8869,7 +8251,8 @@ class Peer extends Service {
       for (const candidate of this.settings.peers) {
         this.emit('debug', `[FABRIC:PEER] Connecting to peer: ${candidate}`);
         try {
-          this._connect(candidate);
+          // Configured by the operator: trusted, whatever was learned before.
+          this._connect(candidate, { trusted: true });
           this.emit('debug', `[FABRIC:PEER] Connection attempt initiated for: ${candidate}`);
         } catch (error) {
           this.emit('error', `[FABRIC:PEER] Failed to initiate connection to ${candidate}: ${error.message}`);
@@ -9111,6 +8494,7 @@ class Peer extends Service {
           this.server.close(() => {
             if (this.settings.listen) {
               this.server = net.createServer(this._NOISESocketHandler.bind(this));
+              this.server.maxConnections = this._inboundLimits().max;
               this._peerServerRuntimeErrorBound = false;
             }
             rejectListen(error);

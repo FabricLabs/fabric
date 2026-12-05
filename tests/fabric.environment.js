@@ -1265,10 +1265,11 @@ describe('@fabric/core/types/environment home', function () {
   it('fills missing env keys from ~/.fabric/env without overriding process env', function () {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabric-home-env-'));
     try {
-      upsertFabricHomeEnv({
-        FABRIC_XPRV: 'xprv-from-file',
-        FABRIC_SEED: 'aa'.repeat(32)
-      }, { store: dir });
+      // Hand-written secrets are still read; upsert never writes them.
+      fs.writeFileSync(path.join(dir, 'env'), [
+        'FABRIC_XPRV=xprv-from-file',
+        `FABRIC_SEED=${'aa'.repeat(32)}`
+      ].join('\n') + '\n', { encoding: 'utf8', mode: 0o600 });
       const env = { FABRIC_XPRV: 'xprv-already-set' };
       const n = loadFabricHomeEnv(env, { store: dir });
       assert.ok(n >= 1);
@@ -1277,6 +1278,48 @@ describe('@fabric/core/types/environment home', function () {
       assert.ok(HOME_ENV_KEYS.has('FABRIC_XPRV'));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('upsertFabricHomeEnv refuses to write secret material', function () {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabric-home-env-secret-'));
+    try {
+      for (const key of ['FABRIC_XPRV', 'FABRIC_SEED', 'FABRIC_MNEMONIC', 'FABRIC_PASSWORD', 'FABRIC_PASSPHRASE']) {
+        assert.throws(() => upsertFabricHomeEnv({ [key]: 'secret' }, { store: dir }), /secret material/);
+      }
+      assert.ok(!fs.existsSync(path.join(dir, 'env')));
+      upsertFabricHomeEnv({ FABRIC_XPUB: 'xpub-public', FABRIC_XPRV: null }, { store: dir });
+      const parsed = parseDotEnvText(fs.readFileSync(path.join(dir, 'env'), 'utf8'));
+      assert.strictEqual(parsed.FABRIC_XPUB, 'xpub-public');
+      assert.strictEqual(parsed.FABRIC_XPRV, undefined);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('home-env stamps no identity for a wallet.json key and drops its own old FABRIC_XPUB', function () {
+    const { runEnsureHomeEnvCli } = require('../types/environment/home');
+    const iso = withIsolatedHome('fabric-home-env-wallet-');
+    const origLoad = Key.loadIdentityFromWalletFile;
+    const origLog = console.log;
+    try {
+      iso.clearIdentityEnv();
+      const key = new Key({ mnemonic: FIXTURE_SEED });
+      fs.mkdirSync(iso.store, { recursive: true });
+      fs.writeFileSync(path.join(iso.store, 'env'), `FABRIC_XPUB=${key.xpub}\nFABRIC_NETWORK=regtest\n`, { mode: 0o600 });
+      Key.loadIdentityFromWalletFile = () => ({ xprv: key.xprv });
+      console.log = () => {};
+      assert.strictEqual(runEnsureHomeEnvCli(['node', 'home.js', '--wallet-only']), 0);
+      console.log = origLog;
+      const written = parseDotEnvText(fs.readFileSync(path.join(iso.store, 'env'), 'utf8'));
+      assert.strictEqual(written.FABRIC_XPRV, undefined);
+      assert.strictEqual(written.FABRIC_XPUB, undefined, 'a stamped xpub would shadow wallet.json as watch-only');
+      assert.strictEqual(written.FABRIC_NETWORK, 'regtest');
+      assert.ok(written.FABRIC_HUB_ADMIN_TOKEN_FILE);
+    } finally {
+      console.log = origLog;
+      Key.loadIdentityFromWalletFile = origLoad;
+      iso.restore();
     }
   });
 

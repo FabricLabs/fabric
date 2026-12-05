@@ -3,22 +3,25 @@
 /**
  * @fileoverview Consumer budget agent for the Fabric document market.
  *
- * A `Market` holds a sats budget and a list of wanted documents (by id,
- * optionally Tree root + blob total). On each `tick()` it refreshes peer
- * inventories (filtered by `merkleRootHex` / `maxSats`), asks the local
- * `DocumentBook` for the cheapest / fastest / most reliable blob plan,
- * and — when the plan fits `perPlanMaxSats` and the remaining budget — opens
- * one purchase session per blob (`createDocumentPurchaseSession`, one HTLC per
- * seller per blob). Only sealed blobs are bought for sats: an unsealed seller
- * could claim the payment without delivering, so unsealed blobs are taken only
- * when free. Paid sealed blobs are verified before paying: the seller's
- * free ciphertext must be held and committed by the root. With `quotes`, a
- * per-buyer `DocumentBlobQuote` replaces the static payment hash; that is not
- * atomic (the wrapped key can only be checked once the seller claims), so it
- * is opt-in. The session is then funded on a payment channel or through the
- * injected `pay` callback (L1 HTLC), confirmed with `verify`, and the paid
- * `DocumentRequest` goes out. Delivery, refund, and fraud outcomes feed back
- * into the offer book's local telemetry.
+ * A `Market` holds a sats budget and a list of wanted documents. On each
+ * `tick()` it refreshes peer inventories, asks the local `DocumentBook` for
+ * the best seller of each wanted document (public listings name only a
+ * document id, its size, blob count, and price), and buys the blobs it still
+ * needs through negotiated exchanges (`types/documentExchange`, driven by
+ * `Peer#openDocumentExchange`), at most `DocumentExchange.MAX_EXCHANGE_BLOBS`
+ * blobs per exchange.
+ *
+ * One exchange is one purchase session. The seller re-encrypts the blobs
+ * under a fresh secret for this buyer and sends signed terms (price, the
+ * ciphertext hashes, `paymentHash = SHA256(S)`) and the ciphertexts. Only once
+ * every committed ciphertext is held (`documentExchangeDelivered`) does the
+ * session pay: an L1 HTLC built here from the terms (funded through the
+ * injected `pay` callback), or an HTLC on an open payment channel. Credit
+ * (pay after the blobs open, by channel transfer) and free exchanges get the
+ * secret first. The secret arrives as the seller's reveal, its on-chain claim
+ * witness (`claimObserved` / `observeTransaction`), or a channel fulfil; a
+ * blob that does not open under it is a fraud proof against the signed
+ * terms. Delivery, refund, and fraud outcomes feed the book's local telemetry.
  *
  * Budget: every sat is in exactly one bucket — `reservedSats` (committed to
  * a session that has not paid yet, including fundings whose outcome is
@@ -29,20 +32,21 @@
  * provably cannot pay out (refund confirmed, channel HTLC failed, or funding
  * definitively absent past `fundingSafetyMs`).
  *
- * Follows the Fabric Agent contract: `start()` / `stop()` / `tick()`, state
- * under `_state.content`, `debug` / `error` events. No wire changes: it only
- * drives existing `Peer` / `ChannelBook` methods and existing message types.
+ * Opened blobs are kept in memory until the document is whole, then emitted
+ * as `documentAssembled` (and stored on the Peer when it can). Follows the
+ * Fabric Agent contract: `start()` / `stop()` / `tick()`, state under
+ * `_state.content`, `debug` / `error` events.
  */
 
 const crypto = require('crypto');
 const bitcoin = require('bitcoinjs-lib');
-const { HTLC_MINIMUM_SATS, MAX_DOCUMENT_BLOBS, DOCUMENT_L1_BATCH_BLOBS } = require('../constants');
+const { HTLC_MINIMUM_SATS, MAX_DOCUMENT_BLOBS } = require('../constants');
 const Service = require('../types/service');
 const DocumentBook = require('../types/documentBook');
+const DocumentExchange = require('../types/documentExchange');
 const Htlc = require('../types/htlc');
 const { networkForFabricName } = require('../types/policy');
 const { isTestNetwork, normalizeNetworkName } = require('../types/channel');
-const { contentHashHexFromObject } = require('../types/document').resolveContentHash;
 
 /** @private */
 const HEX64 = /^[0-9a-f]{64}$/i;
@@ -57,16 +61,6 @@ const RESERVED_STATUSES = ['open', 'quote_pending', 'awaiting_funding', 'funding
  * @private
  */
 const LOCKED_STATUSES = ['delivery_pending', 'settling', 'refund_pending'];
-/**
- * statuses that may still receive the blob key
- * @private
- */
-const KEY_STATUSES = ['delivery_pending', 'settling', 'refund_pending', 'claimed'];
-/**
- * statuses before any payment went out (prepay = verify-before-pay)
- * @private
- */
-const PREPAY_STATUSES = ['open', 'quote_pending'];
 /**
  * sessions that block another purchase of the same blob
  * @private
@@ -89,15 +83,16 @@ function weightsForProximity (proximityWeight) {
 }
 
 /**
- * Seller-scoped settlement key: one purchase of a blob per seller. A failed
- * or refunded purchase from one seller never blocks buying the blob from
- * another.
+ * Seller-scoped settlement key: one purchase of a set of blobs per seller. A
+ * failed or refunded purchase from one seller never blocks buying the blobs
+ * from another.
  * @param {Object} session
  * @returns {string}
  * @private
  */
 function sellerDedupeKey (session = {}) {
-  return `${DocumentBook.settlementDedupeKey(session)}|${String(session.sellerId || session.seller || '')}`;
+  const blobs = Array.isArray(session.blobIndexes) ? session.blobIndexes.join(',') : String(session.blobIndex != null ? session.blobIndex : 'all');
+  return `${session.documentId}|${blobs}|${String(session.sellerId || session.seller || '')}`;
 }
 
 /**
@@ -144,21 +139,6 @@ function xOnlyHex (key) {
 }
 
 /**
- * Compare two strings without leaking how long a shared prefix is.
- * A different length still returns early, the same as `===`.
- * @param {*} left
- * @param {*} right
- * @returns {boolean}
- * @private
- */
-function timingSafeEqualString (left, right) {
-  const a = Buffer.from(String(left), 'utf8');
-  const b = Buffer.from(String(right), 'utf8');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
-}
-
-/**
  * @param {Buffer|string} buf
  * @returns {string}
  * @private
@@ -191,6 +171,26 @@ function originName (origin) {
   return String(origin);
 }
 
+/**
+ * Whether an offer is from the named seller: its id, its address, or its
+ * public key (compressed or x-only).
+ * @param {Object} offer
+ * @param {string} seller
+ * @returns {boolean}
+ * @private
+ */
+function sellerMatches (offer, seller) {
+  const want = String(seller || '').trim();
+  if (!want) return true;
+  if (String(offer.sellerId) === want || String(offer.sellerAddress) === want) return true;
+  const xOnly = (v) => {
+    const h = String(v || '').toLowerCase();
+    return /^(02|03)[0-9a-f]{64}$/.test(h) ? h.slice(2) : (/^[0-9a-f]{64}$/.test(h) ? h : null);
+  };
+  const named = xOnly(want);
+  return !!named && (named === xOnly(offer.sellerPubkey) || named === xOnly(offer.ampSignerPubkey));
+}
+
 class Market extends Service {
   /**
    * @param {Object} [settings]
@@ -200,11 +200,8 @@ class Market extends Service {
    * @param {number} [settings.tickMs=15000] Scheduler interval (0 = manual `tick()` only).
    * @param {number} [settings.inventoryEveryMs=30000] Minimum spacing between inventory refreshes per want.
    * @param {number} [settings.deliveryTimeoutMs=600000] Paid sessions without delivery time out after this (0 = never); funded L1 HTLCs then wait for refund.
-   * @param {number} [settings.prepayTimeoutMs=60000] Verify-before-pay: wait this long for the seller's free ciphertext (and quote).
-   * @param {boolean} [settings.verifyBeforePay=true] Pay a sealed blob only once its ciphertext is held and committed by the root.
-   * @param {boolean} [settings.quotes=false] Ask sellers for a per-buyer `DocumentBlobQuote`. The HTLC still pays the committed content hash. A quote hash is `SHA256(s)` and the wrap cannot be checked until `s` is revealed, so paying it lets the seller claim without delivering the key.
-   * @param {boolean} [settings.credit=true] Take a seller's credit offer (`creditRateSats`) when a channel with it can pay: the key comes first, and the blob is paid with a channel transfer only once it opens. A blob that does not open is never paid.
-   * @param {Object|boolean} [settings.seed] Seed after download: sell every received convergent document again as the same tree, on these `Peer#publishSealedDocument` terms (`{ rateSats, creditRateSats, creditLimitSats }`; `true` = free).
+   * @param {number} [settings.prepayTimeoutMs=60000] Wait this long for an exchange's terms and every ciphertext before giving up on the seller (nothing is paid before).
+   * @param {boolean} [settings.credit=true] Take a seller's credit offer (`creditRateSats`) when a channel with it can pay: the secret comes first, and the blobs are paid with a channel transfer only once they open. Blobs that do not open are never paid.
    * @param {number} [settings.fundingSafetyMs=3600000] A funding whose outcome is unknown is released only after the address is reported unfunded this long after the last pay attempt.
    * @param {number} [settings.minHtlcLockBlocks=24] Refuse L1 HTLCs whose refund locktime is closer than this to the tip (or past).
    * @param {number} [settings.maxHtlcLockBlocks=4032] Refuse L1 HTLCs that lock funds longer than this (0 = no cap).
@@ -216,7 +213,6 @@ class Market extends Service {
    * @param {Function} [settings.tipHeight] `() => number` chain tip (else `attach({ tipHeight })`, the channel book, or `onBlock`).
    * @param {Function} [settings.now] clock override (`() => ms`), for tests.
    * @param {number} [settings.claimFeerate=1] sat/vB assumed when opening an L1 document HTLC. No fee oracle.
-   * @param {boolean} [settings.l1Batch] Pay 128 chunks per L1 HTLC. Default on for mainnet.
    * @param {string} [settings.network='regtest'] `regtest` / `signet` / `testnet` / `testnet4` / `testnet5` / `mainnet`.
    * @param {Object} [settings.book] `DocumentBook` settings.
    */
@@ -232,8 +228,6 @@ class Market extends Service {
       inventoryEveryMs: 30000,
       deliveryTimeoutMs: 10 * 60 * 1000,
       prepayTimeoutMs: 60 * 1000,
-      verifyBeforePay: true,
-      quotes: false,
       credit: true,
       fundingSafetyMs: 60 * 60 * 1000,
       minHtlcLockBlocks: 24,
@@ -246,9 +240,6 @@ class Market extends Service {
       book: {}
     }, settings);
     this.settings.network = marketNetwork(this.settings.network);
-    if (this.settings.network === 'mainnet') {
-      if (this.settings.l1Batch !== false) this.settings.l1Batch = true;
-    }
 
     this.peer = null;
     this.book = (settings.book instanceof DocumentBook) ? settings.book : new DocumentBook(this.settings.book || {});
@@ -267,6 +258,9 @@ class Market extends Service {
     this._channelsBound = null;
     // seller-scoped dedupe key → settlementId of the session that may have paid it
     this.paidSettlements = new Map();
+    // documentId → Map(blobIndex → plaintext): opened blobs until the document
+    // is whole. Saved in `export()`, so blobs already paid for survive a restart.
+    this._parts = new Map();
 
     this._state.content = {
       status: 'idle',
@@ -289,7 +283,7 @@ class Market extends Service {
 
   /**
    * @param {Object} deps
-   * @param {Object} deps.peer `@fabric/core` Peer (inventory, requests, delivery events).
+   * @param {Object} deps.peer `@fabric/core` Peer (inventory, document exchanges).
    * @param {DocumentBook} [deps.book] shared offer book (defaults to the agent's own).
    * @param {Function} [deps.pay] `async (session) => txid | { txid, txHex }` — funds the session HTLC address.
    * @param {Function} [deps.verify] `async (session, txid) => boolean` — L1 / Hub payment proof.
@@ -413,6 +407,61 @@ class Market extends Service {
     const rate = Math.max(0, Math.floor(Number(offer.rateSats) || 0));
     const credit = this._creditFor(offer);
     return credit && (rate === 0 || credit.rateSats <= rate) ? credit.rateSats : rate;
+  }
+
+  /**
+   * The rail and price for `count` blobs from `offer`, the same choice
+   * {@link Market#openSession} makes. Credit is used only while the channel
+   * has room for it (after `owedSats` already planned on that channel) and
+   * the seller has not refused this want credit.
+   * @private
+   * @param {Object} want
+   * @param {Object} offer
+   * @param {number} count blobs
+   * @param {Map<string, number>} [planned] credit already planned per channel id
+   * @returns {{ rail: (string|null), amountSats: number, credit: (Object|null), channel: (Object|null), error: (string|undefined) }}
+   */
+  _railFor (want, offer, count, planned = null) {
+    const rate = Math.max(0, Math.floor(Number(offer.rateSats) || 0));
+    const refused = want && Array.isArray(want.creditRefused) && want.creditRefused.includes(String(offer.sellerId || offer.sellerAddress || ''));
+    const credit = refused ? null : this._creditFor(offer);
+    const plannedOwed = credit && planned ? (planned.get(String(credit.channel.channelId)) || 0) : 0;
+    const onCredit = !!credit && (rate === 0 || credit.rateSats <= rate) &&
+      credit.rateSats * count + this._creditOwed(credit.channel) + plannedOwed <= this._creditRoom(credit.channel);
+    if (onCredit) return { rail: 'credit', amountSats: credit.rateSats * count, credit, channel: null };
+    if (rate === 0) {
+      // A credit-only listing is priced, never free.
+      if (Math.floor(Number(offer.creditRateSats) || 0) > 0) return { rail: null, amountSats: 0, credit: null, channel: null, error: 'credit unavailable for a credit-only listing' };
+      return { rail: 'free', amountSats: 0, credit: null, channel: null };
+    }
+    const amountSats = rate * count;
+    const channel = this._channelFor(offer, amountSats);
+    return { rail: channel ? 'channel' : 'htlc', amountSats, credit: null, channel };
+  }
+
+  /**
+   * Price of buying `indexes` from `offer` in runs of
+   * `DocumentExchange.MAX_EXCHANGE_BLOBS`, each on the rail it would use.
+   * @private
+   * @returns {{ costSats: number, groups: Array<{ indexes: number[], rail: (string|null), amountSats: number }>, error: (string|undefined) }}
+   */
+  _planGroups (want, offer, indexes) {
+    const size = DocumentExchange.MAX_EXCHANGE_BLOBS;
+    const planned = new Map();
+    const groups = [];
+    let costSats = 0;
+    for (let i = 0; i < indexes.length; i += size) {
+      const group = indexes.slice(i, i + size);
+      const r = this._railFor(want, offer, group.length, planned);
+      if (!r.rail) return { costSats, groups, error: r.error };
+      if (r.rail === 'credit') {
+        const id = String(r.credit.channel.channelId);
+        planned.set(id, (planned.get(id) || 0) + r.amountSats);
+      }
+      groups.push({ indexes: group, rail: r.rail, amountSats: r.amountSats });
+      costSats += r.amountSats;
+    }
+    return { costSats, groups };
   }
 
   /**
@@ -549,6 +598,11 @@ class Market extends Service {
         // Bytes already open; the HTLC simply never paid out.
         this._finish(session, 'complete', { buffer: null });
       } else if (!['complete', 'failed', 'fraud'].includes(session.status)) {
+        // The HTLC resolved without paying: the buyer's exchange (still
+        // waiting for the secret, and exempt from its deadline) ends too.
+        if (session.exchangeId && this.peer && typeof this.peer.refundDocumentExchange === 'function') {
+          try { this.peer.refundDocumentExchange(session.exchangeId); } catch (_) {}
+        }
         this._fail(session, `channel HTLC failed: ${ev.reason || 'unknown'}`, { penalize: false });
       }
     }
@@ -617,36 +671,21 @@ class Market extends Service {
   }
 
   /**
-   * Open a held sealed blob with a preimage learned out of band (channel
-   * fulfil, on-chain claim witness). A key that does not open the committed
-   * blob is fraud evidence, never a delivery.
+   * Open a session's exchange with a secret learned out of band (channel
+   * fulfil, on-chain claim witness). The Peer emits the outcome.
    * @private
    * @returns {boolean} opened
    */
   _tryOpenWithKey (session, keyHex = null) {
     const key = keyHex || session.revealedKeyHex;
-    if (!key || !this.peer || typeof this.peer.openSealedBlobWithKey !== 'function') return false;
+    if (!key || !session.exchangeId || !this.peer || typeof this.peer.openDocumentExchangeWithSecret !== 'function') return false;
     let res = null;
-    const outer = this._opening;
-    this._opening = session.settlementId;
     try {
-      res = this.peer.openSealedBlobWithKey({
-        documentId: session.documentId,
-        blobIndex: session.blobIndex,
-        keyHex: key,
-        paymentHashHex: session.paymentHashHex || session.contentHashHex
-      });
+      res = this.peer.openDocumentExchangeWithSecret(session.exchangeId, key);
     } catch (e) {
       res = { ok: false, error: errorMessage(e) };
-    } finally {
-      this._opening = outer;
     }
-    if (res && res.ok) return true;
-    const error = res && res.error ? String(res.error) : 'open failed';
-    // Ciphertext not here yet: `documentCiphertextReceived` retries.
-    if (!res || /no pending sealed blob|no held blob|keyHex must be/.test(error)) return false;
-    this._onFraud(session, res.fraud ? 'bad-key' : 'wrong-bytes', error);
-    return false;
+    return !!(res && res.ok && res.blobs);
   }
 
   /** @private */
@@ -656,41 +695,30 @@ class Market extends Service {
     this.peer = peer;
     this._bound = {
       inventory: (ev) => this._onInventoryResponse(ev),
-      received: (ev) => this._onDocumentReceived(ev),
-      blob: (ev) => this._onBlobOpened(ev),
-      ciphertext: (ev) => this._onCiphertextReceived(ev),
-      quote: (ev) => this._onBlobQuote(ev),
-      rejected: (ev) => this._onBlobRejected(ev)
+      delivered: (ev) => this._onExchangeDelivered(ev),
+      complete: (ev) => this._onExchangeComplete(ev),
+      fraud: (ev) => this._onExchangeFraud(ev),
+      aborted: (ev) => this._onExchangeEnded(ev, 'aborted'),
+      rejected: (ev) => this._onExchangeEnded(ev, 'rejected')
     };
     peer.on('inventoryResponse', this._bound.inventory);
-    peer.on('documentReceived', this._bound.received);
-    peer.on('documentBlobOpened', this._bound.blob);
-    peer.on('documentCiphertextReceived', this._bound.ciphertext);
-    peer.on('documentBlobQuote', this._bound.quote);
-    peer.on('documentBlobRejected', this._bound.rejected);
+    peer.on('documentExchangeDelivered', this._bound.delivered);
+    peer.on('documentExchangeComplete', this._bound.complete);
+    peer.on('documentExchangeFraud', this._bound.fraud);
+    peer.on('documentExchangeAborted', this._bound.aborted);
+    peer.on('documentExchangeRejected', this._bound.rejected);
   }
 
   /** @private */
   _unbindPeer () {
     if (!this.peer || !this._bound) return;
     this.peer.removeListener('inventoryResponse', this._bound.inventory);
-    this.peer.removeListener('documentReceived', this._bound.received);
-    this.peer.removeListener('documentBlobOpened', this._bound.blob);
-    this.peer.removeListener('documentCiphertextReceived', this._bound.ciphertext);
-    this.peer.removeListener('documentBlobQuote', this._bound.quote);
-    this.peer.removeListener('documentBlobRejected', this._bound.rejected);
+    this.peer.removeListener('documentExchangeDelivered', this._bound.delivered);
+    this.peer.removeListener('documentExchangeComplete', this._bound.complete);
+    this.peer.removeListener('documentExchangeFraud', this._bound.fraud);
+    this.peer.removeListener('documentExchangeAborted', this._bound.aborted);
+    this.peer.removeListener('documentExchangeRejected', this._bound.rejected);
     this._bound = null;
-  }
-
-  /**
-   * the ciphertext may land after the channel already revealed K_i
-   * @private
-   */
-  _onCiphertextReceived (ev) {
-    if (!ev || !ev.documentId) return;
-    for (const s of this._sessionsFor(ev.documentId, ev.blobIndex)) {
-      if (s.revealedKeyHex && !s.fraud) this._tryOpenWithKey(s);
-    }
   }
 
   // ---------------------------------------------------------------------
@@ -804,19 +832,28 @@ class Market extends Service {
    * @param {string} documentId
    * @param {Object} [opts]
    * @param {number} [opts.blobTotal] Known blob count (else the first offer's).
-   * @param {string} [opts.merkleRootHex] Tree root selector for inventory + plans.
-   * @param {number} [opts.maxSats] Per-document cap (defaults to `perPlanMaxSats`).
+   * @param {number} [opts.maxSats] Per-document cap (defaults to `perPlanMaxSats`);
+   * `0` buys from free listings only and spends nothing.
+   * @param {string} [opts.sha256Hex] SHA-256 of the plaintext from a source
+   * the buyer already trusts (a signed revision, a pinned hash). An exchange
+   * proves only that the seller's committed ciphertext opens; without this
+   * pin a seller could deliver other bytes under the requested id. With it,
+   * an assembled document that does not match is rejected (never stored) and
+   * its sellers penalized.
+   * @param {string} [opts.seller] Buy only from this seller (its id or address).
    * @returns {Object} want record
    */
   want (documentId, opts = {}) {
     const id = String(documentId || '').trim();
     if (!id) throw new Error('documentId is required');
-    const root = opts.merkleRootHex && HEX64.test(String(opts.merkleRootHex)) ? String(opts.merkleRootHex).toLowerCase() : null;
+    const pin = opts.sha256Hex != null ? String(opts.sha256Hex).trim().toLowerCase() : null;
+    if (pin != null && !/^[0-9a-f]{64}$/.test(pin)) throw new Error('sha256Hex must be 64 hex characters');
     const record = {
+      sha256Hex: pin,
       documentId: id,
-      merkleRootHex: root,
       blobTotal: opts.blobTotal != null ? Math.max(1, Math.round(Number(opts.blobTotal))) : null,
       maxSats: opts.maxSats != null ? Math.max(0, Math.floor(Number(opts.maxSats))) : null,
+      seller: opts.seller != null && String(opts.seller).trim() !== '' ? String(opts.seller).trim() : null,
       status: 'wanted',
       created: this._now(),
       lastInventoryAt: 0,
@@ -825,7 +862,7 @@ class Market extends Service {
     };
     setRecord(this._state.content.wants, id, record);
     this.commit();
-    this.emit('debug', `[MARKET] want ${id}${root ? ' root=' + root.slice(0, 8) : ''}`);
+    this.emit('debug', `[MARKET] want ${id}`);
     return record;
   }
 
@@ -846,6 +883,7 @@ class Market extends Service {
       const s = this._state.content.sessions[sid];
       if (!s) continue;
       if (['open', 'quote_pending', 'channel_pending'].includes(s.status)) {
+        this._abortExchange(s, 'want forgotten');
         s.status = 'cancelled';
         s.error = 'want forgotten';
         this._moveBudget(s, 'released');
@@ -855,6 +893,7 @@ class Market extends Service {
       }
     }
     delete this._state.content.wants[id];
+    this._parts.delete(id);
     this.commit();
     return true;
   }
@@ -884,7 +923,6 @@ class Market extends Service {
       proximityWeight: Math.min(1, Math.max(0, Number(this.settings.proximityWeight) || 0)),
       wants: Object.values(c.wants).map((w) => ({
         documentId: w.documentId,
-        merkleRootHex: w.merkleRootHex,
         blobTotal: w.blobTotal,
         maxSats: w.maxSats,
         status: w.status,
@@ -893,8 +931,10 @@ class Market extends Service {
       })),
       sessions: Object.values(c.sessions).map((s) => ({
         settlementId: s.settlementId,
+        exchangeId: s.exchangeId || null,
         documentId: s.documentId,
-        blobIndex: s.blobIndex != null ? s.blobIndex : null,
+        blobIndexes: Array.isArray(s.blobIndexes) ? s.blobIndexes.slice() : [],
+        rail: s.rail || null,
         seller: s.seller,
         amountSats: s.amountSats,
         status: s.status,
@@ -924,117 +964,91 @@ class Market extends Service {
     const caps = [this.remainingSats];
     const perPlan = Math.floor(Number(this.settings.perPlanMaxSats) || 0);
     if (perPlan > 0) caps.push(perPlan);
-    if (want && want.maxSats != null && want.maxSats > 0) caps.push(want.maxSats);
+    // A cap of 0 means free only (S1): it never draws on the remaining budget.
+    if (want && want.maxSats === 0) return 0;
+    // A want's cap covers the whole document: deduct what its earlier
+    // batches and plans hold or spent, until a reservation is released.
+    if (want && want.maxSats != null && want.maxSats > 0) caps.push(want.maxSats - this._wantCommittedSats(want));
     return Math.max(0, Math.min(...caps));
   }
 
   /**
-   * Build the blob plan for a want without spending anything. Blobs this
-   * agent already bought (or is buying) for the want are left out of the
-   * cost.
+   * Sats this want's sessions hold (reserved, locked) or spent.
+   * @private
    * @param {Object} want
-   * @returns {{ ok: boolean, plan: (Map<number, Object>|undefined), costSats: (number|undefined), blobTotal: (number|undefined), error: (string|undefined) }}
+   * @returns {number}
+   */
+  _wantCommittedSats (want) {
+    let sum = 0;
+    for (const s of Object.values(this._state.content.sessions)) {
+      if (s.documentId !== want.documentId) continue;
+      if (!['reserved', 'locked', 'spent'].includes(this._bucketOf(s))) continue;
+      sum += Math.max(0, Math.floor(Number(s.amountSats) || 0));
+    }
+    return sum;
+  }
+
+  /**
+   * Plan a want without spending anything: the best-ranked seller listing
+   * the document (sellers that failed this want are skipped), and the blobs
+   * still needed (not opened, and not in a live session).
+   * @param {Object} want
+   * @returns {{ ok: boolean, offer: (Object|undefined), indexes: (number[]|undefined), costSats: (number|undefined), blobTotal: (number|undefined), error: (string|undefined) }}
    */
   planFor (want) {
     const id = want.documentId;
-    const offers = this.book.listOffers(want.merkleRootHex ? { documentId: id, merkleRootHex: want.merkleRootHex } : { documentId: id });
+    const failed = Array.isArray(want.failedSellers) ? want.failedSellers : [];
+    const freeOnly = want.maxSats === 0;
+    const offers = this.book.listOffers({ documentId: id }).filter((o) => o.exchange === true && !failed.includes(String(o.sellerId)) &&
+      (!want.seller || sellerMatches(o, want.seller)) &&
+      (!freeOnly || (Math.floor(Number(o.rateSats) || 0) === 0 && !(Number(o.creditRateSats) > 0))));
     if (!offers.length) return { ok: false, error: 'no offers' };
-    const advertised = offers.map((o) => Number(o.blobTotal)).find((n) => Number.isSafeInteger(n) && n > 0);
-    const blobTotal = want.blobTotal || advertised || 1;
-    if (!Number.isSafeInteger(blobTotal) || blobTotal > MAX_DOCUMENT_BLOBS) {
-      return { ok: false, error: `blob total ${blobTotal} exceeds ${MAX_DOCUMENT_BLOBS}` };
-    }
-    const weights = this.weights();
-    // Paid offers below the HTLC minimum can't be settled enforceably on either
-    // rail, and a paid unsealed one can be claimed without delivering.
-    const pick = { weights, merkleRootHex: want.merkleRootHex || undefined, minPaidSats: HTLC_MINIMUM_SATS, paidSealedOnly: true };
-    const plan = new Map();
-    if (blobTotal > 1) {
-      const picked = this.book.pickBlobPlan(id, blobTotal, pick);
-      for (const [i, o] of picked.entries()) plan.set(i, o);
-      if (plan.size < blobTotal) return { ok: false, error: `plan incomplete (${plan.size}/${blobTotal})`, plan, blobTotal };
-    } else {
-      const best = this.book.pickBest(id, pick);
-      if (!best) return { ok: false, error: 'no offers' };
-      plan.set(0, best);
-    }
-    // A seller already paid (or maybe paid) for a blob is not asked again:
-    // take the next-best seller for that blob instead.
-    for (const [i, o] of plan.entries()) {
-      const indexed = blobTotal > 1 || o.blobIndex != null;
-      if (!this._sellerPaidFor(id, indexed ? i : undefined, o)) continue;
-      const alternatives = this.book.listOffers({ documentId: id, blobIndex: o.blobIndex != null ? o.blobIndex : undefined, merkleRootHex: o.merkleRootHex || want.merkleRootHex || undefined })
-        .filter((x) => {
-          const rate = Math.max(0, Math.floor(Number(x.rateSats) || 0));
-          return (rate === 0 || (rate >= HTLC_MINIMUM_SATS && x.sealed === true)) && !this._sellerPaidFor(id, indexed ? i : undefined, x);
-        });
-      const next = alternatives.length ? this.book.rankOffers(alternatives, weights)[0] : null;
-      if (next) plan.set(i, next);
-    }
-    // A plan is for one tree: every picked offer must agree on the root.
-    const roots = new Set([...plan.values()].map((o) => o.merkleRootHex).filter(Boolean));
-    if (roots.size > 1) return { ok: false, error: 'plan mixes merkle roots', plan, blobTotal };
-    let costSats = 0;
-    for (const [i, o] of plan.entries()) {
-      const hash = contentHashHexFromObject(o);
-      if (this._blobCovered(id, blobTotal > 1 || o.blobIndex != null ? i : undefined, hash, o.blobHashHex)) continue;
-      if (this._holds(id, i, o, hash)) continue;
-      costSats += this._priceOf(o);
-    }
-    return { ok: true, plan, costSats, blobTotal, merkleRootHex: roots.size ? [...roots][0] : (want.merkleRootHex || null) };
-  }
-
-  /**
-   * this seller holds a dedupe key (paid, or maybe paid) for the blob
-   * @private
-   */
-  _sellerPaidFor (documentId, blobIndex, offer) {
-    const probe = {
-      documentId,
-      blobIndex,
-      contentHashHex: contentHashHexFromObject(offer),
-      sellerId: String(offer.sellerId || offer.sellerAddress || '')
-    };
-    return !!this._dedupeOwner(sellerDedupeKey(probe));
-  }
-
-  /**
-   * True when a blob is already bought or a live purchase is working on it
-   * (from any seller). The same chunk (blob hash and payment hash) in flight
-   * at another index or under another document covers it too: once that
-   * opens, this blob is taken from the Peer's held chunks.
-   * @private
-   */
-  _blobCovered (documentId, blobIndex, contentHashHex, blobHashHex = null) {
-    const idx = blobIndex != null ? Number(blobIndex) : null;
-    const hash = contentHashHex ? String(contentHashHex).toLowerCase() : null;
-    const blob = blobHashHex ? String(blobHashHex).toLowerCase() : null;
-    return Object.values(this._state.content.sessions).some((s) => {
-      if (s.documentId === documentId && Array.isArray(s.blobIndexes) && s.blobIndexes.includes(idx)) {
-        return s.status === 'complete' || s.status === 'claimed' || BLOCKING_STATUSES.includes(s.status);
+    const ranked = this.book.rankOffers(offers.filter((o) => {
+      const rate = Math.max(0, Math.floor(Number(o.rateSats) || 0));
+      return rate === 0 || rate >= 1;
+    }), this.weights());
+    if (!ranked.length) return { ok: false, error: 'no offers' };
+    // Take the best-ranked offer that prices: one whose rail is unusable here
+    // (say, credit-only with no credit channel) must not hide the rest.
+    let error = 'no offers';
+    const cap = this.planCap(want);
+    for (const offer of ranked) {
+      const blobTotal = want.blobTotal || Number(offer.blobTotal) || 1;
+      if (!Number.isSafeInteger(blobTotal) || blobTotal < 1 || blobTotal > MAX_DOCUMENT_BLOBS) {
+        error = `blob total ${blobTotal} exceeds ${MAX_DOCUMENT_BLOBS}`;
+        continue;
       }
-      if (s.documentId === documentId && (s.blobIndex != null ? Number(s.blobIndex) : null) === idx) {
-        if (hash && s.contentHashHex && s.contentHashHex !== hash) return false;
-        return s.status === 'complete' || s.status === 'claimed' || BLOCKING_STATUSES.includes(s.status);
+      if (Number(offer.blobTotal) && Number(offer.blobTotal) !== blobTotal) {
+        error = 'seller lists another blob count';
+        continue;
       }
-      return !!(blob && hash && !s.held && s.blobHashHex === blob && s.contentHashHex === hash && BLOCKING_STATUSES.includes(s.status));
-    });
+      const indexes = [];
+      for (let i = 0; i < blobTotal; i++) if (!this._blobCovered(id, i)) indexes.push(i);
+      const priced = this._planGroups(want, offer, indexes);
+      if (priced.error) {
+        error = priced.error;
+        continue;
+      }
+      // Over the cap: a lower-ranked seller may still fit.
+      if (priced.costSats > cap) {
+        error = `plan costs ${priced.costSats} sats > cap ${cap}`;
+        continue;
+      }
+      return { ok: true, offer, indexes, costSats: priced.costSats, groups: priced.groups, blobTotal };
+    }
+    return { ok: false, error };
   }
 
   /**
-   * The Peer already holds this sealed chunk (opened before, or one it
-   * sells), so it opens without buying. A held open that failed for this blob
-   * is not tried again: the blob is bought instead.
+   * True when a blob is opened already, or a live session is buying it.
    * @private
    */
-  _holds (documentId, blobIndex, offer, contentHashHex) {
-    const peer = this.peer;
-    if (!peer || typeof peer.heldChunk !== 'function' || typeof peer.adoptHeldChunk !== 'function') return false;
-    if (!offer || offer.sealed !== true || !offer.blobHashHex || !contentHashHex || !offer.merkleRootHex) return false;
-    const failed = Object.values(this._state.content.sessions).some((s) => s.held && s.status === 'failed' &&
-      s.documentId === documentId && Number(s.blobIndex) === Number(blobIndex));
-    if (failed) return false;
-    try { return !!peer.heldChunk(offer.blobHashHex, contentHashHex); } catch (_) { return false; }
+  _blobCovered (documentId, blobIndex) {
+    const parts = this._parts.get(documentId);
+    if (parts && parts.has(Number(blobIndex))) return true;
+    return Object.values(this._state.content.sessions).some((s) => s.documentId === documentId &&
+      Array.isArray(s.blobIndexes) && s.blobIndexes.includes(Number(blobIndex)) &&
+      (BLOCKING_STATUSES.includes(s.status) || s.status === 'settling'));
   }
 
   // ---------------------------------------------------------------------
@@ -1091,7 +1105,7 @@ class Market extends Service {
       try {
         switch (s.status) {
           case 'open': await this._settle(s); summary.retried++; break;
-          case 'quote_pending': await this._advancePrepay(s); summary.retried++; break;
+          case 'quote_pending': this._advanceExchange(s); summary.retried++; break;
           case 'channel_pending': await this._fund(s); summary.retried++; break;
           case 'settling': this._complete(s, {}); summary.retried++; break;
           case 'awaiting_funding':
@@ -1104,8 +1118,7 @@ class Market extends Service {
       }
     }
     for (const want of Object.values(this._state.content.wants)) {
-      // Blobs left to a shared chunk in flight elsewhere: once nothing here
-      // is working, plan again (they open from the held chunks or are bought).
+      // Nothing working on it any more: plan again for what is still missing.
       if (want.status === 'buying' && !this._wantLive(want.documentId)) want.status = 'wanted';
       if (want.status !== 'wanted') continue;
       this._refreshInventory(want);
@@ -1115,6 +1128,7 @@ class Market extends Service {
         summary.skipped++;
         continue;
       }
+      if (!planned.indexes.length) continue;
       summary.planned++;
       const cap = this.planCap(want);
       if (planned.costSats > cap) {
@@ -1123,6 +1137,7 @@ class Market extends Service {
         continue;
       }
       try {
+        planned.capSats = cap;
         const opened = await this.purchasePlan(want, planned);
         summary.opened += opened.length;
       } catch (e) {
@@ -1141,10 +1156,7 @@ class Market extends Service {
     const now = this._now();
     if (now - (want.lastInventoryAt || 0) < this.settings.inventoryEveryMs) return;
     want.lastInventoryAt = now;
-    const opts = { offerBtc: true, maxSats: this.planCap(want) || undefined };
-    const buyer = this.buyerRefundPubkeyHex();
-    if (buyer) opts.buyerRefundPublicKey = buyer;
-    if (want.merkleRootHex) opts.merkleRootHex = want.merkleRootHex;
+    const opts = { offerBtc: true };
     for (const address of Object.keys(peer.connections)) {
       try { peer.requestPeerInventory(address, opts); } catch (_) { /* skip dead connection */ }
     }
@@ -1183,150 +1195,98 @@ class Market extends Service {
   }
 
   /**
-   * Group a blob plan into L1 batches of {@link DOCUMENT_L1_BATCH_BLOBS}
-   * consecutive indexes from one seller. Channel and credit purchases stay
-   * one blob each and are returned as singletons only when batching is off.
-   * @private
-   * @param {Object} planned
-   * @returns {Array<{ seller: string, start: number, end: number, rows: Array<{ index: number, offer: Object }> }>}
+   * Open one exchange session per run of at most
+   * `DocumentExchange.MAX_EXCHANGE_BLOBS` needed blobs from the planned
+   * seller, and start each.
+   * @param {Object} want
+   * @param {{ offer: Object, indexes: number[], blobTotal: number }} planned
+   * @returns {Promise<Object[]>} opened sessions
    */
-  _l1BatchRows (planned) {
-    const rows = [];
-    for (const [index, offer] of planned.plan.entries()) rows.push({ index: Number(index), offer });
-    rows.sort((a, b) => a.index - b.index);
-    const batches = [];
-    let cur = null;
-    for (const row of rows) {
-      const seller = String(row.offer.sellerId || row.offer.sellerAddress || '');
-      const room = cur && (cur.end - cur.start + 1) < DOCUMENT_L1_BATCH_BLOBS;
-      if (cur && cur.seller === seller && row.index === cur.end + 1 && room) {
-        cur.end = row.index;
-        cur.rows.push(row);
-      } else {
-        cur = { seller, start: row.index, end: row.index, rows: [row] };
-        batches.push(cur);
-      }
-    }
-    return batches;
-  }
-
   async purchasePlan (want, planned) {
     const sessions = [];
-    const open = (index, offer) => {
-      const session = this.openSession(want, offer, index, planned.blobTotal);
-      if (session) sessions.push(session);
-    };
-    if (this.settings.l1Batch === true) {
-      for (const batch of this._l1BatchRows(planned)) {
-        if (batch.rows.length === 1) {
-          open(batch.start, batch.rows[0].offer);
-          continue;
-        }
-        const session = this.openBatchSession(want, batch, planned.blobTotal);
-        if (session) sessions.push(session);
-        else {
-          for (const row of batch.rows) open(row.index, row.offer);
-        }
+    const size = DocumentExchange.MAX_EXCHANGE_BLOBS;
+    const cap = Number.isFinite(Number(planned.capSats)) ? Number(planned.capSats) : Infinity;
+    let committed = 0;
+    for (let i = 0; i < planned.indexes.length; i += size) {
+      const group = planned.indexes.slice(i, i + size);
+      // The rail can differ from the plan (credit room used meanwhile): check
+      // the price it will really reserve against what is left of the cap.
+      const r = this._railFor(want, planned.offer, group.length);
+      if (!r.rail || committed + r.amountSats > cap) {
+        want.lastError = r.rail ? `plan would cost ${committed + r.amountSats} sats > cap ${cap}` : r.error;
+        break;
       }
-    } else {
-      for (const [index, offer] of planned.plan.entries()) open(index, offer);
+      const session = this.openSession(want, planned.offer, group, planned.blobTotal);
+      if (session) {
+        sessions.push(session);
+        committed += session.amountSats;
+      }
     }
     if (!sessions.length) return sessions;
     want.status = 'buying';
-    for (const session of sessions) {
-      await this._settle(session);
-    }
+    for (const session of sessions) await this._settle(session);
     return sessions;
   }
 
   /**
-   * One purchase session for one blob (one HTLC per seller per blob). The
-   * amount is reserved here; refused when it does not fit the remaining
-   * budget, when the blob is already bought or being bought, or when this
-   * seller was already paid (or may have been) for it.
+   * One exchange session with one seller for some blobs. The most it may cost
+   * (the listed price) is reserved here; refused when it does not fit the
+   * remaining budget, or when this seller was already paid (or may have been)
+   * for the same blobs.
    * @param {Object} want
    * @param {Object} offer
-   * @param {number} blobIndex
+   * @param {number[]} blobIndexes
    * @param {number} blobTotal
    * @returns {Object|null}
    */
-  openSession (want, offer, blobIndex, blobTotal) {
-    const contentHashHex = contentHashHexFromObject(offer);
-    const indexed = blobTotal > 1 || offer.blobIndex != null;
-    // A held chunk is opened locally: nothing to pay, nobody to pay.
-    const held = indexed && this._holds(want.documentId, blobIndex, offer, contentHashHex);
-    const rate = Math.max(0, Math.floor(Number(offer.rateSats) || 0));
-    // Credit (pay after the blob opens) needs a payment hash to ask for and a blob to open.
-    const credit = !held && indexed && contentHashHex ? this._creditFor(offer) : null;
-    const onCredit = !!credit && (rate === 0 || credit.rateSats <= rate);
-    const amountSats = held ? 0 : (onCredit ? credit.rateSats : rate);
-    if (!onCredit && amountSats > 0 && offer.sealed !== true) {
-      want.lastError = 'paid unsealed offer: the seller could claim the payment without delivering';
+  openSession (want, offer, blobIndexes, blobTotal) {
+    const indexes = (Array.isArray(blobIndexes) ? blobIndexes : [blobIndexes]).map(Number).sort((a, b) => a - b);
+    if (!indexes.length) return null;
+    const chosen = this._railFor(want, offer, indexes.length);
+    if (!chosen.rail) {
+      want.lastError = chosen.error;
       return null;
     }
-    if (!onCredit && amountSats > 0 && amountSats < this._l1MinimumSats()) {
-      want.lastError = `offer of ${amountSats} sats is below the ${this._l1MinimumSats()}-sat HTLC minimum at ${this.settings.claimFeerate} sat/vB`;
+    const { rail, amountSats, credit, channel } = chosen;
+    if (rail === 'htlc' && amountSats < this._l1MinimumSats()) {
+      want.lastError = `purchase of ${amountSats} sats is below the ${this._l1MinimumSats()}-sat HTLC minimum at ${this.settings.claimFeerate} sat/vB`;
       return null;
     }
     if (amountSats > this.remainingSats) {
-      want.lastError = `offer of ${amountSats} sats exceeds the ${this.remainingSats} sats left in the budget`;
+      want.lastError = `purchase of ${amountSats} sats exceeds the ${this.remainingSats} sats left in the budget`;
       return null;
     }
-    if (this._blobCovered(want.documentId, indexed ? blobIndex : undefined, contentHashHex, offer.blobHashHex)) return null;
     const sellerId = String(offer.sellerId || offer.sellerAddress || '');
-    const probe = { documentId: want.documentId, blobIndex: indexed ? blobIndex : undefined, contentHashHex, sellerId };
-    if (!held && this._dedupeOwner(sellerDedupeKey(probe))) {
-      want.lastError = `already paid ${sellerId} for this blob`;
+    const session = {
+      settlementId: crypto.randomBytes(16).toString('hex'),
+      documentId: want.documentId,
+      seller: String(offer.sellerAddress || offer.sellerId || ''),
+      sellerId,
+      blobIndexes: indexes,
+      blobTotal,
+      amountSats,
+      rail,
+      network: this.settings.network,
+      status: 'open',
+      exchangeId: null,
+      paymentHashHex: null,
+      contentHashHex: null,
+      paymentAddress: null,
+      htlc: null
+    };
+    session.dedupeKey = sellerDedupeKey(session);
+    if (this._dedupeOwner(session.dedupeKey)) {
+      want.lastError = `already paid ${sellerId} for these blobs`;
       return null;
     }
-    let htlc = null;
-    let paymentAddress = '';
-    const channel = !onCredit && amountSats > 0 && contentHashHex ? this._channelFor(offer, amountSats) : null;
-    if (!onCredit && amountSats > 0 && contentHashHex && !channel) {
-      const built = this._buildHtlc(offer, contentHashHex, amountSats, want.documentId);
-      if (built.error) {
-        want.lastError = built.error;
-        if (!built.local) this.book.recordDelivery(sellerId, { ok: false, kind: 'htlc' });
-        return null;
-      }
-      htlc = built.htlc;
-      paymentAddress = built.htlc ? built.htlc.paymentAddress : '';
-    }
-    const session = DocumentBook.createDocumentPurchaseSession({
-      documentId: want.documentId,
-      seller: offer.sellerAddress || offer.sellerId,
-      contentHashHex,
-      amountSats,
-      paymentAddress,
-      network: this.settings.network,
-      blobIndex: indexed ? blobIndex : undefined,
-      blobTotal: indexed ? blobTotal : undefined,
-      blobHashHex: offer.blobHashHex,
-      merkleRootHex: offer.merkleRootHex || want.merkleRootHex || undefined,
-      htlc
-    });
-    session.sellerId = sellerId;
-    session.dedupeKey = sellerDedupeKey(session);
-    session.sellerPubkeyHex = this._resolveSellerPubkeyHex(offer) || null;
-    session.paymentHashHex = contentHashHex || null;
-    session.iv = offer.iv || null;
-    session.sealed = offer.sealed === true;
-    session.rootVerified = offer.rootVerified === true;
-    if (held) session.held = true;
-    if (channel) {
-      session.rail = 'channel';
-      session.channelId = channel.channelId;
-    } else if (onCredit) {
-      session.rail = 'credit';
-      session.channelId = credit.channel.channelId;
-    }
-    if (channel || onCredit) session.channelSignerHex = xOnlyHex(this._verifiedSellerPubkeyHex(offer));
+    session.channelSignerHex = xOnlyHex(this._verifiedSellerPubkeyHex(offer));
+    if (channel) session.channelId = channel.channelId;
+    if (rail === 'credit') session.channelId = credit.channel.channelId;
     session.openedAt = this._now();
     session.created = session.openedAt;
     this._state.content.sessions[session.settlementId] = session;
     this._moveBudget(session, 'reserved');
     if (!this._checkBudget()) {
-      // Never reached through `remainingSats`; refuse rather than overcommit.
       this._moveBudget(session, 'released');
       delete this._state.content.sessions[session.settlementId];
       want.lastError = 'budget invariant would be violated';
@@ -1338,76 +1298,22 @@ class Market extends Service {
   }
 
   /**
-   * One L1 session for a consecutive run of blobs from one seller.
-   * The HTLC hash is filled in when the seller's batch quote arrives.
+   * Sats still owed on credit sessions over this channel.
    * @private
-   * @param {Object} want
-   * @param {{ start: number, end: number, rows: Array<{ index: number, offer: Object }> }} batch
-   * @param {number} blobTotal
-   * @returns {Object|null}
    */
-  openBatchSession (want, batch, blobTotal) {
-    const rows = batch.rows;
-    let amountSats = 0;
-    for (const row of rows) {
-      const rate = Math.max(0, Math.floor(Number(row.offer.rateSats) || 0));
-      if (row.offer.sealed !== true) {
-        want.lastError = 'paid unsealed offer: the seller could claim the payment without delivering';
-        return null;
-      }
-      if (this._blobCovered(want.documentId, row.index, contentHashHexFromObject(row.offer), row.offer.blobHashHex)) return null;
-      amountSats += rate;
-    }
-    const min = this._l1MinimumSats();
-    if (amountSats < min) {
-      want.lastError = `batch of ${amountSats} sats is below the ${min}-sat HTLC minimum at ${this.settings.claimFeerate} sat/vB`;
-      return null;
-    }
-    if (amountSats > this.remainingSats) {
-      want.lastError = `batch of ${amountSats} sats exceeds the ${this.remainingSats} sats left in the budget`;
-      return null;
-    }
-    const offer = rows[0].offer;
-    const sellerId = String(offer.sellerId || offer.sellerAddress || '');
-    const session = DocumentBook.createDocumentPurchaseSession({
-      documentId: want.documentId,
-      seller: offer.sellerAddress || offer.sellerId,
-      contentHashHex: contentHashHexFromObject(offer),
-      amountSats,
-      paymentAddress: '',
-      network: this.settings.network,
-      blobIndex: batch.start,
-      blobTotal,
-      blobHashHex: offer.blobHashHex,
-      merkleRootHex: offer.merkleRootHex || want.merkleRootHex || undefined,
-      htlc: null
-    });
-    session.sellerId = sellerId;
-    session.batchEnd = batch.end;
-    session.blobIndexes = rows.map((row) => row.index);
-    session.batchOffers = rows.map((row) => ({
-      index: row.index,
-      contentHashHex: contentHashHexFromObject(row.offer),
-      blobHashHex: row.offer.blobHashHex || null
-    }));
-    session.dedupeKey = sellerDedupeKey(session);
-    session.sellerPubkeyHex = this._resolveSellerPubkeyHex(offer) || null;
-    session.paymentHashHex = session.contentHashHex || null;
-    session.sealed = true;
-    session.rootVerified = offer.rootVerified === true;
-    session.openedAt = this._now();
-    session.created = session.openedAt;
-    this._state.content.sessions[session.settlementId] = session;
-    this._moveBudget(session, 'reserved');
-    if (!this._checkBudget()) {
-      this._moveBudget(session, 'released');
-      delete this._state.content.sessions[session.settlementId];
-      want.lastError = 'budget invariant would be violated';
-      return null;
-    }
-    want.sessions.push(session.settlementId);
-    this.emit('sessionOpened', session);
-    return session;
+  _creditOwed (channel) {
+    return Object.values(this._state.content.sessions)
+      .filter((s) => s.rail === 'credit' && !s.creditPaid && String(s.channelId) === String(channel.channelId) && (BLOCKING_STATUSES.includes(s.status) || s.status === 'settling'))
+      .reduce((n, s) => n + s.amountSats, 0);
+  }
+
+  /**
+   * What this channel can pay above its reserve.
+   * @private
+   */
+  _creditRoom (channel) {
+    const reserve = channel.state && channel.state.policy ? Math.max(0, Number(channel.state.policy.channelReserveSats) || 0) : 0;
+    return Math.max(0, channel.balances.localSats - reserve);
   }
 
   /**
@@ -1446,25 +1352,6 @@ class Market extends Service {
     if (left < min) return `HTLC refund locktime ${lock} is ${left <= 0 ? 'already past' : 'too close'} at tip ${tip} (needs ≥ ${min} blocks)`;
     if (max > 0 && left > max) return `HTLC refund locktime ${lock} locks funds ${left} blocks past tip ${tip} (max ${max})`;
     return null;
-  }
-
-  /** @private */
-  _buildHtlc (offer, contentHashHex, amountSats, documentId) {
-    const buyerHex = this.buyerRefundPubkeyHex();
-    const sellerHex = this._resolveSellerPubkeyHex(offer);
-    const lock = this.peer && this.peer.settings && this.peer.settings.inventoryHtlcLocktimeHeight;
-    if (!buyerHex || !sellerHex || !lock) {
-      return { error: 'need buyer refund key, seller pubkey, and inventoryHtlcLocktimeHeight to build a buyer-bound HTLC' };
-    }
-    const ampSigner = offer.ampSignerPubkey || offer.wireSignerPubkey ||
-      (offer.htlc && (offer.htlc.ampSignerPubkey || offer.htlc.sellerPublicKeyHex)) || null;
-    if (ampSigner && !Htlc.pubkeysMatchXOnly(ampSigner, sellerHex)) {
-      return { error: 'offer AMP signer does not match resolved seller pubkey — refusing to fund' };
-    }
-    const lockError = this._lockError(lock);
-    if (lockError) return { error: lockError, local: true };
-    const offerAddress = offer.htlc && offer.htlc.paymentAddress ? String(offer.htlc.paymentAddress).trim() : undefined;
-    return this._htlcFor({ sellerHex, buyerHex, paymentHashHex: contentHashHex, lock: Number(lock), amountSats, documentId, offerAddress });
   }
 
   /**
@@ -1516,58 +1403,66 @@ class Market extends Service {
     return signer && /^(0[23])?[0-9a-f]{64}$/.test(signer) ? signer : null;
   }
 
-  /** @private */
-  _resolveSellerPubkeyHex (offer) {
-    const direct = offer.sellerPubkey || offer.ampSignerPubkey || (offer.htlc && offer.htlc.sellerPublicKeyHex);
-    if (direct && /^[0-9a-f]{66}$/i.test(String(direct))) return String(direct).toLowerCase();
-    const sid = String(offer.sellerId || offer.sellerAddress || '').trim();
-    const peers = (this.peer && this.peer.peers) || {};
-    for (const row of Object.values(peers)) {
-      if (!row || typeof row !== 'object') continue;
-      const pk = row.publicKey || row.id;
-      if (!pk) continue;
-      if (String(row.id) === sid || String(row.address) === sid || String(pk) === sid) {
-        const hex = String(pk).trim().toLowerCase();
-        if (/^[0-9a-f]{66}$/.test(hex)) return hex;
-      }
-    }
-    return null;
-  }
-
   /**
-   * Entry point after `openSession`: paid sealed blobs go through
-   * verify-before-pay first; everything else is funded directly.
+   * Start a session: open its exchange with the seller. Nothing is paid
+   * until every committed ciphertext is held (`documentExchangeDelivered`).
    * @private
    */
   async _settle (session) {
-    if (session.held) return this._openHeld(session);
-    if (session.rail === 'credit') return this._requestCredit(session);
-    if (session.status === 'open' && this._needsPrepay(session)) return this._requestPrepay(session);
-    return this._fund(session);
+    if (session.status !== 'open') return session;
+    const owner = this._dedupeOwner(session.dedupeKey);
+    if (owner && owner !== session.settlementId) return this._fail(session, 'another session already asked this seller for these blobs', { penalize: false });
+    if (!this.peer || typeof this.peer.openDocumentExchange !== 'function') return this._fail(session, 'no Peer to exchange with', { penalize: false });
+    let out = null;
+    try {
+      out = this.peer.openDocumentExchange(session.seller, {
+        documentId: session.documentId,
+        blobs: session.blobIndexes,
+        maxSats: session.amountSats,
+        rail: session.rail,
+        ttlMs: this.settings.exchangeTtlMs || undefined
+      });
+    } catch (e) {
+      out = { ok: false, error: errorMessage(e) };
+    }
+    if (!out || !out.ok) return this._fail(session, `could not open an exchange: ${(out && out.error) || 'unknown'}`, { penalize: false });
+    session.exchangeId = out.exchangeId;
+    session.status = 'quote_pending';
+    session.prepayAt = this._now();
+    this.emit('sessionExchangeOpened', session);
+    this.commit();
+    return session;
   }
 
   /**
-   * Credit rail: ask the seller for the blob and its key on credit, naming
-   * this session as the `creditRef`. Nothing moves yet, so the amount stays
-   * reserved; it is paid (`_payCredit`) only once the blob opens. Seller
-   * scoped like a paid purchase: this seller is not asked for the blob again.
+   * End a session's exchange with the seller (signed abort), when it is open.
    * @private
    */
-  _requestCredit (session) {
-    const owner = this._dedupeOwner(session.dedupeKey);
-    if (owner && owner !== session.settlementId) return this._fail(session, 'another session already asked this seller for this blob', { penalize: false });
-    this.paidSettlements.set(session.dedupeKey, session.settlementId);
-    session.status = 'delivery_pending';
-    session.confirmedAt = this._now();
-    this._expect(session);
-    const reqOpts = { maxSats: session.amountSats, blobIndex: session.blobIndex, credit: true, creditRef: session.settlementId };
-    if (session.blobTotal != null) reqOpts.blobTotal = session.blobTotal;
-    if (session.contentHashHex) reqOpts.contentHashHex = session.contentHashHex;
-    let sent = false;
-    try { sent = this.peer ? this.peer.requestDocument(session.documentId, session.seller, reqOpts) : false; } catch (_) { sent = false; }
-    if (!sent) this.emit('debug', `[MARKET] could not send credit DocumentRequest for ${session.settlementId}`);
-    this.emit('sessionConfirmed', session);
-    this.commit();
+  _abortExchange (session, reason) {
+    if (!session.exchangeId || !this.peer || typeof this.peer.listDocumentExchanges !== 'function') return;
+    const row = this.peer._documentExchanges && this.peer._documentExchanges.get(session.exchangeId);
+    // A channel purchase that never offered its HTLC will not pay: end the
+    // funding mark, or the buyer's exchange refuses the abort and never expires.
+    if (row && session.rail === 'channel' && !session.channelHtlcId && typeof row.exchange.cancelFunding === 'function') {
+      try { row.exchange.cancelFunding(); } catch (_) {}
+    }
+    if (row && typeof row.exchange.abort === 'function') {
+      try { row.exchange.abort(reason); } catch (_) {}
+    }
+  }
+
+  /**
+   * An exchange that never delivered within `prepayTimeoutMs` fails (nothing
+   * was paid).
+   * @private
+   */
+  _advanceExchange (session) {
+    if (session.status !== 'quote_pending') return session;
+    const timeout = Math.max(0, Number(this.settings.prepayTimeoutMs) || 0);
+    if (timeout && this._now() - (session.prepayAt || 0) >= timeout) {
+      this._abortExchange(session, 'timed out');
+      return this._fail(session, 'seller sent no terms or ciphertext before payment', { kind: 'prepay' });
+    }
     return session;
   }
 
@@ -1591,10 +1486,12 @@ class Market extends Service {
     }
     let body = null;
     try {
+      // The seller extended this credit under the exchange id.
+      const ref = session.exchangeId || session.settlementId;
       if (typeof this._channels.transfer === 'function') {
-        body = this._channels.transfer(channel.channelId, session.amountSats, session.settlementId);
+        body = this._channels.transfer(channel.channelId, session.amountSats, ref);
       } else {
-        body = channel.transfer({ amountSats: session.amountSats, ref: session.settlementId });
+        body = channel.transfer({ amountSats: session.amountSats, ref });
         if (typeof this._channels.publish === 'function') this._channels.publish(body, channel);
       }
     } catch (e) {
@@ -1608,265 +1505,11 @@ class Market extends Service {
     session.creditPaid = true;
     session.creditPaidAt = this._now();
     session.lastError = null;
+    if (session.exchangeId && this.peer && typeof this.peer.payDocumentExchange === 'function') {
+      try { this.peer.payDocumentExchange(session.exchangeId, { creditRef: session.exchangeId, channelId: String(session.channelId) }); } catch (_) {}
+    }
     this.emit('creditTransferred', { session, body });
     return true;
-  }
-
-  /**
-   * Open a held chunk into this tree (`Peer#adoptHeldChunk`): no payment and
-   * no seller. If the chunk is gone or does not fit, the session fails and
-   * the next plan buys the blob.
-   * @private
-   */
-  _openHeld (session) {
-    const peer = this.peer;
-    session.status = 'delivery_pending';
-    session.confirmedAt = this._now();
-    this._expect(session);
-    let res = null;
-    const outer = this._opening;
-    this._opening = session.settlementId;
-    try {
-      res = peer.adoptHeldChunk({
-        documentId: session.documentId,
-        merkleRootHex: session.merkleRootHex,
-        blobTotal: session.blobTotal,
-        blobIndex: session.blobIndex,
-        blobHashHex: session.blobHashHex,
-        paymentHashHex: session.contentHashHex,
-        iv: session.iv || undefined
-      });
-    } catch (e) {
-      res = { ok: false, error: errorMessage(e) };
-    } finally {
-      this._opening = outer;
-    }
-    if (res && res.ok) {
-      if (session.status === 'delivery_pending') this._complete(session, {});
-      this.commit();
-      return session;
-    }
-    return this._fail(session, `held chunk did not open: ${(res && res.error) || 'unknown'}`, { penalize: false });
-  }
-
-  /** @private */
-  _needsPrepay (session) {
-    return this.settings.verifyBeforePay !== false && session.amountSats > 0 && session.sealed === true &&
-      !!session.merkleRootHex && session.blobIndex != null && !!this.peer && typeof this.peer.requestDocument === 'function';
-  }
-
-  /**
-   * pin the blob we are buying so the Peer refuses anything else at that index
-   * @private
-   */
-  _expect (session) {
-    const peer = this.peer;
-    if (!peer || !peer.blobTransfers || !session.merkleRootHex) return;
-    const index = Math.max(0, Math.floor(Number(session.blobIndex) || 0));
-    let blobHashHexes = null;
-    let paymentHashHexes = null;
-    const origins = session.seller ? [] : null;
-    if (Array.isArray(session.batchOffers) && session.batchOffers.length) {
-      blobHashHexes = [];
-      paymentHashHexes = [];
-      for (const leaf of session.batchOffers) {
-        if (leaf.blobHashHex) blobHashHexes[leaf.index] = leaf.blobHashHex;
-        if (leaf.contentHashHex) paymentHashHexes[leaf.index] = leaf.contentHashHex;
-        if (origins) origins[leaf.index] = String(session.seller);
-      }
-    } else if (session.blobHashHex) {
-      // Indexed by blobIndex and merged: earlier purchases of this tree stay pinned.
-      blobHashHexes = [];
-      blobHashHexes[index] = session.blobHashHex;
-    }
-    if (!paymentHashHexes && session.contentHashHex) {
-      paymentHashHexes = [];
-      paymentHashHexes[index] = session.contentHashHex;
-    }
-    const ivs = session.iv ? [] : null;
-    if (ivs) ivs[index] = session.iv;
-    if (origins && !origins[index] && session.seller) origins[index] = String(session.seller);
-    const opts = {
-      documentId: session.documentId,
-      merkleRootHex: session.merkleRootHex,
-      total: session.blobTotal,
-      blobHashHexes,
-      paymentHashHexes,
-      ivs,
-      origins,
-      merge: true
-    };
-    try { peer.blobTransfers.expectTransfer(opts); } catch (_) { /* optional */ }
-  }
-
-  /**
-   * Verify-before-pay: ask the seller for the blob (free ciphertext) and a
-   * per-buyer quote. Payment waits until the ciphertext is held and committed
-   * by the root.
-   * @private
-   */
-  async _requestPrepay (session) {
-    this._expect(session);
-    const reqOpts = { maxSats: session.amountSats, blobIndex: session.blobIndex };
-    if (session.blobTotal != null) reqOpts.blobTotal = session.blobTotal;
-    if (session.contentHashHex) reqOpts.contentHashHex = session.contentHashHex;
-    if (this.settings.quotes === true) reqOpts.quote = true;
-    if (session.batchEnd != null) reqOpts.batchEnd = session.batchEnd;
-    session.status = 'quote_pending';
-    session.prepayAt = this._now();
-    let sent = false;
-    try { sent = this.peer.requestDocument(session.documentId, session.seller, reqOpts); } catch (_) { sent = false; }
-    if (!sent) this.emit('debug', `[MARKET] could not send pre-payment DocumentRequest for ${session.settlementId}`);
-    this.emit('sessionQuoteRequested', session);
-    return this._advancePrepay(session);
-  }
-
-  /**
-   * Pay once the ciphertext is verified (and, with `quotes`, the quote is
-   * accepted); fail the session when the seller sends neither within
-   * `prepayTimeoutMs`.
-   * @private
-   */
-  async _advancePrepay (session) {
-    if (session.status !== 'quote_pending') return session;
-    const verified = this._ciphertextVerified(session);
-    // A declined per-buyer quote must not stall payment: the content-hash HTLC is atomic.
-    const quoted = this.settings.quotes !== true || !!session.quote || session.quoteDeclined === true;
-    if (verified && quoted) {
-      session.ciphertextVerifiedAt = this._now();
-      this.emit('sessionVerified', session);
-      return this._fund(session);
-    }
-    const timeout = Math.max(0, Number(this.settings.prepayTimeoutMs) || 0);
-    if (timeout && this._now() - (session.prepayAt || 0) >= timeout) {
-      const missing = verified ? 'no quote' : 'no verifiable ciphertext';
-      return this._fail(session, `seller sent ${missing} before payment`, { kind: 'prepay' });
-    }
-    return session;
-  }
-
-  /**
-   * The blob's ciphertext is held by the Peer under this purchase's pins:
-   * the frame hashes to the committed blob hash and carries the committed
-   * (static) payment hash, proven by an inclusion proof against the root
-   * (`DocumentBlobTransferBook.verifySealedFrame` rules, applied at ingest).
-   * @private
-   * @returns {boolean}
-   */
-  _ciphertextVerified (session) {
-    const peer = this.peer;
-    if (!peer || typeof peer._sealedBlobRow !== 'function') return false;
-    let row = null;
-    try { row = peer._sealedBlobRow(session.documentId, session.merkleRootHex || null, session.batchEnd == null ? session.contentHashHex : null, session.blobIndex); } catch (_) { row = null; }
-    if (session.batchEnd != null) {
-      if (!row || !row.parts) return false;
-      for (let i = Number(session.blobIndex); i <= Number(session.batchEnd); i++) {
-        const part = row.parts.get(i);
-        if (!part || part.verified !== true) return false;
-      }
-      return true;
-    }
-    const part = row && row.parts ? row.parts.get(Number(session.blobIndex)) : null;
-    if (!part) return false;
-    if (session.blobHashHex && part.blobHashHex !== session.blobHashHex) return false;
-    const hash = session.contentHashHex;
-    const candidates = [part].concat(part.alternates || []);
-    if (hash && !candidates.some((c) => timingSafeEqualString(c.paymentHashHex, hash))) return false;
-    return part.verified === true || (session.rootVerified === true && !!session.blobHashHex);
-  }
-
-  /**
-   * Seller's per-buyer `DocumentBlobQuote`: noted for a pre-payment session
-   * from that seller when it is for the same tree / blob and does not ask
-   * more than the offer. It does not replace the HTLC hash. Paying
-   * `quote.paymentHashHex` (`SHA256(s)`) lets the seller claim with `s`
-   * while `wrappedKeyHex` unwraps to something other than the committed key,
-   * and that is only visible after the output is spent.
-   * @private
-   */
-  _onBlobQuote (ev) {
-    if (this.settings.quotes !== true) return;
-    const q = ev && ev.quote;
-    if (!q || !q.documentId) return;
-    const from = originName(ev.origin);
-    for (const s of Object.values(this._state.content.sessions)) {
-      if (!PREPAY_STATUSES.includes(s.status) || s.quote) continue;
-      if (s.documentId !== String(q.documentId)) continue;
-      if (q.type === 'DocumentBlobBatch') {
-        if (Number(s.blobIndex) !== Number(q.start) || Number(s.batchEnd) !== Number(q.end)) continue;
-      } else if (Number(s.blobIndex) !== Number(q.blobIndex)) continue;
-      if (from && String(from) !== String(s.seller) && String(from) !== String(s.sellerId)) continue;
-      const reason = this._quoteError(s, q);
-      if (reason) {
-        this.emit('sessionQuoteRejected', { session: s, quote: q, reason });
-        if (reason === 'per-buyer quote wrap is not checked before payment') s.quoteDeclined = true;
-        continue;
-      }
-      const amount = Math.floor(Number(q.amountSats));
-      if (amount < s.amountSats) {
-        // Pay what the seller asks; the difference goes back to the budget.
-        this._state.content.reservedSats = Math.max(0, this._state.content.reservedSats - (s.amountSats - amount));
-        s.amountSats = amount;
-      }
-      s.quote = {
-        type: q.type || 'DocumentBlobQuote',
-        blobIndex: q.blobIndex != null ? Number(q.blobIndex) : Number(s.blobIndex),
-        paymentHashHex: s.paymentHashHex || s.contentHashHex,
-        keyHashHex: q.keyHashHex ? String(q.keyHashHex).toLowerCase() : null,
-        amountSats: amount,
-        expiresAt: q.expiresAt != null ? Number(q.expiresAt) : null
-      };
-      if (q.type === 'DocumentBlobBatch') s.quote.blobs = q.blobs;
-      const sellerHex = s.htlc ? s.htlc.sellerPubkey : s.sellerPubkeyHex;
-      const buyerHex = s.htlc ? s.htlc.buyerRefundPubkey : this.buyerRefundPubkeyHex();
-      const lock = s.htlc ? s.htlc.refundLocktimeHeight : (this.peer && this.peer.settings && this.peer.settings.inventoryHtlcLocktimeHeight);
-      if (s.rail !== 'channel' && sellerHex && buyerHex && lock) {
-        const built = this._htlcFor({
-          sellerHex,
-          buyerHex,
-          paymentHashHex: s.paymentHashHex,
-          lock: Number(lock),
-          amountSats: s.amountSats,
-          documentId: s.documentId
-        });
-        if (built.error) {
-          this._fail(s, `quote HTLC: ${built.error}`, { penalize: false });
-          continue;
-        }
-        s.htlc = built.htlc;
-        s.paymentAddress = built.htlc.paymentAddress;
-        s.bitcoinUri = built.htlc.bitcoinUri;
-      }
-      this.emit('sessionQuoted', { session: s, quote: s.quote });
-    }
-    this.commit();
-  }
-
-  /** @private */
-  _quoteError (session, q) {
-    if (!HEX64.test(String(q.paymentHashHex || ''))) return 'malformed quote';
-    if (q.type !== 'DocumentBlobBatch' && !HEX64.test(String(q.keyHashHex || ''))) return 'malformed quote';
-    if (session.merkleRootHex && q.merkleRootHex && String(q.merkleRootHex).toLowerCase() !== session.merkleRootHex) return 'quote is for another root';
-    if (session.blobHashHex && q.blobHashHex && String(q.blobHashHex).toLowerCase() !== session.blobHashHex) return 'quote is for another blob';
-    if (q.type === 'DocumentBlobBatch') {
-      const leaves = Array.isArray(q.blobs) ? q.blobs : [];
-      const want = session.batchOffers || [];
-      if (leaves.length !== want.length) return 'batch quote does not cover the purchase';
-      for (const leaf of want) {
-        const got = leaves.find((b) => Number(b.blobIndex) === Number(leaf.index));
-        if (!got || String(got.keyHashHex).toLowerCase() !== String(leaf.contentHashHex)) return 'batch quote does not wrap the committed key';
-      }
-      return 'per-buyer quote wrap is not checked before payment';
-    } else if (!session.contentHashHex || String(q.keyHashHex).toLowerCase() !== session.contentHashHex) return 'quote does not wrap the committed key';
-    if (String(q.paymentHashHex).toLowerCase() !== String(session.contentHashHex).toLowerCase()) {
-      return 'per-buyer quote wrap is not checked before payment';
-    }
-    const amount = Math.floor(Number(q.amountSats));
-    const floor = this._l1MinimumSats();
-    if (!(amount >= floor)) return `quote of ${q.amountSats} sats is below the ${floor}-sat minimum at ${this.settings.claimFeerate} sat/vB`;
-    if (amount > session.amountSats) return `quote of ${amount} sats exceeds the offer (${session.amountSats})`;
-    if (q.expiresAt != null && Number(q.expiresAt) <= this._now()) return 'quote expired';
-    return null;
   }
 
   /**
@@ -1876,12 +1519,27 @@ class Market extends Service {
    * @private
    */
   async _fund (session) {
+    // Never commit sats to terms that have expired (or an exchange gone).
+    if (session.exchangeId && this.peer && typeof this.peer.canFundDocumentExchange === 'function' && !session.fundingStartedAt && !this._exchangeFundingBegun(session)) {
+      const can = this.peer.canFundDocumentExchange(session.exchangeId);
+      if (!can.ok) {
+        this._abortExchange(session, 'cannot fund');
+        return this._fail(session, `cannot fund: ${can.error}`, { penalize: false });
+      }
+    }
     if (session.rail === 'channel') {
+      const begun = this._beginExchangeFunding(session);
+      if (!begun.ok) {
+        this._abortExchange(session, 'cannot fund');
+        return this._fail(session, `cannot fund: ${begun.error}`, { penalize: false });
+      }
       const r = this._settleOverChannel(session);
       if (r.status === 'offered') return this.confirm(session.settlementId, null);
       if (r.status === 'busy') {
         // Defer: a channel round is in flight. The tick retries; nothing is
-        // confirmed and no DocumentRequest goes out until the HTLC is offered.
+        // confirmed until the HTLC is offered. No HTLC exists yet, so the
+        // funding mark goes too: the retry checks the terms deadline again.
+        this._cancelExchangeFunding(session);
         session.status = 'channel_pending';
         session.lastError = r.reason || null;
         this.emit('sessionDeferred', session);
@@ -1889,19 +1547,25 @@ class Market extends Service {
       }
       // Channel gone / underfunded after planning: that is our failure, not
       // the seller's — release the session without a reputation penalty.
+      this._abortExchange(session, 'channel unavailable');
       return this._fail(session, `channel unavailable: ${r.reason || 'unknown'}`, { penalize: false });
     }
     const needsFunding = session.amountSats > 0 && !!session.paymentAddress;
     if (!needsFunding) return this.confirm(session.settlementId, session.txid || null);
-    if (session.quote && session.quote.expiresAt != null && session.quote.expiresAt <= this._now() && !session.payAttempts) {
-      return this._fail(session, 'quote expired before funding', { penalize: false });
-    }
     const lockError = session.htlc ? this._lockError(session.htlc.refundLocktimeHeight) : null;
     if (lockError) return this._fail(session, lockError, { penalize: false });
     const owner = this._dedupeOwner(session.dedupeKey);
     if (owner && owner !== session.settlementId) return this._fail(session, 'another session already paid this seller for this blob', { penalize: false });
     this.paidSettlements.set(session.dedupeKey, session.settlementId);
     if (!this._pay) {
+      // The host pays: mark the exchange funding now, or its terms can
+      // expire while the host's payment confirms and the notice is refused.
+      const begun = this._beginExchangeFunding(session);
+      if (!begun.ok) {
+        this._dropDedupe(session);
+        this._abortExchange(session, 'cannot fund');
+        return this._fail(session, `cannot fund: ${begun.error}`, { penalize: false });
+      }
       session.status = 'awaiting_funding';
       session.fundingRequestedAt = this._now();
       this.emit('fundingRequired', session);
@@ -1911,7 +1575,50 @@ class Market extends Service {
     // attempt, or a crash between pay and confirm): never pay it twice.
     const before = await this._fundingState(session);
     if (before.state === 'funded') return this._onFunded(session, before);
+    // The lookup awaited: the want may have been forgotten (its reservation
+    // released) or the terms may have expired meanwhile. Start no new payment then.
+    // A second delivery's handler may have started this payment meanwhile
+    // (and it may have ended `funding_unknown`): reconciliation owns it then.
+    if (session.status === 'cancelled' || session.status === 'funding' || session.fundingStartedAt || session.forgotten || this._bucketOf(session) !== 'reserved' ||
+        this._dedupeOwner(session.dedupeKey) !== session.settlementId) {
+      return session;
+    }
+    const begun = this._beginExchangeFunding(session);
+    if (!begun.ok) {
+      this._dropDedupe(session);
+      this._abortExchange(session, 'cannot fund');
+      return this._fail(session, `cannot fund: ${begun.error}`, { penalize: false });
+    }
     return this._payOnce(session);
+  }
+
+  /**
+   * Tell the exchange a payment is starting, so its deadline no longer ends
+   * it before the payment settles. A retried payment was begun already.
+   * @private
+   */
+  _beginExchangeFunding (session) {
+    if (!session.exchangeId || !this.peer || typeof this.peer.beginDocumentExchangeFunding !== 'function') return { ok: true };
+    if (this._exchangeFundingBegun(session)) return { ok: true };
+    return this.peer.beginDocumentExchangeFunding(session.exchangeId);
+  }
+
+  /**
+   * Undo {@link Market#_beginExchangeFunding} for a payment that did not
+   * start (no channel HTLC was offered), so the terms deadline applies again.
+   * @private
+   */
+  _cancelExchangeFunding (session) {
+    const row = session.exchangeId && this.peer && this.peer._documentExchanges && this.peer._documentExchanges.get(session.exchangeId);
+    if (row && row.exchange && typeof row.exchange.cancelFunding === 'function') {
+      try { row.exchange.cancelFunding(); } catch (_) {}
+    }
+  }
+
+  /** @private */
+  _exchangeFundingBegun (session) {
+    const row = session.exchangeId && this.peer && this.peer._documentExchanges && this.peer._documentExchanges.get(session.exchangeId);
+    return !!(row && row.exchange && row.exchange.fundingStarted);
   }
 
   /**
@@ -2024,8 +1731,9 @@ class Market extends Service {
   }
 
   /**
-   * Mark a session funded (sats now locked in its HTLC) and send the paid
-   * `DocumentRequest`.
+   * Mark a session funded (sats now locked in its HTLC) and tell the seller
+   * (`DocumentExchangeFunded`); the secret comes back by reveal, claim, or
+   * channel fulfil.
    * @param {string} settlementId
    * @param {string|null} [txid]
    * @returns {Object} session
@@ -2041,15 +1749,14 @@ class Market extends Service {
     session.status = 'delivery_pending';
     session.confirmedAt = this._now();
     this._moveBudget(session, 'locked');
-    const peer = this.peer;
-    this._expect(session);
-    const reqOpts = { maxSats: session.amountSats };
-    if (session.contentHashHex) reqOpts.contentHashHex = session.contentHashHex;
-    if (session.blobIndex != null) reqOpts.blobIndex = session.blobIndex;
-    if (session.blobTotal != null) reqOpts.blobTotal = session.blobTotal;
-    let sent = false;
-    try { sent = peer ? peer.requestDocument(session.documentId, session.seller, reqOpts) : false; } catch (_) { sent = false; }
-    if (!sent) this.emit('debug', `[MARKET] could not send DocumentRequest for ${settlementId}`);
+    const details = session.rail === 'channel'
+      ? { channelId: String(session.channelId), htlcId: session.channelHtlcId != null ? String(session.channelHtlcId) : undefined }
+      : { txid: session.txid || undefined, vout: session.fundingVout != null ? Number(session.fundingVout) : undefined };
+    let sent = null;
+    try { sent = this.peer && session.exchangeId ? this.peer.fundDocumentExchange(session.exchangeId, details) : null; } catch (e) { sent = { ok: false, error: errorMessage(e) }; }
+    // Not sent (refused frame, no connection): resent on each tick until it goes out.
+    session.fundedNoticePending = !!(session.exchangeId && sent && sent.recorded && !sent.ok);
+    if (!sent || !sent.ok) this.emit('debug', `[MARKET] could not report funding for ${settlementId}: ${(sent && sent.error) || 'no exchange'}`);
     this.emit('sessionConfirmed', session);
     this.commit();
     return session;
@@ -2070,7 +1777,14 @@ class Market extends Service {
     session.status = 'failed';
     session.error = reason;
     if (this._bucketOf(session) === 'reserved') this._moveBudget(session, 'released');
-    if (opts.penalize !== false) this.book.recordDelivery(session.sellerId, { ok: false, kind: opts.kind || 'settlement' });
+    if (opts.penalize !== false) {
+      this.book.recordDelivery(session.sellerId, { ok: false, kind: opts.kind || 'settlement' });
+      const want = ownRecord(this._state.content.wants, session.documentId);
+      if (want) {
+        if (!Array.isArray(want.failedSellers)) want.failedSellers = [];
+        if (!want.failedSellers.includes(session.sellerId)) want.failedSellers.push(session.sellerId);
+      }
+    }
     this._wantBack(session, reason);
     this.emit('sessionFailed', session);
     return session;
@@ -2103,8 +1817,7 @@ class Market extends Service {
     session.status = status;
     session.completedAt = this._now();
     if (status === 'complete') {
-      // A held chunk opened locally: no seller delivered it.
-      if (!session.held) {
+      {
         const latencyMs = session.confirmedAt ? this._now() - session.confirmedAt : null;
         this.book.recordDelivery(session.sellerId, {
           ok: true,
@@ -2124,7 +1837,7 @@ class Market extends Service {
       if (!session.creditOpened) {
         this._moveBudget(session, 'released');
         session.status = 'cancelled';
-        session.error = 'blob opened without this seller';
+        session.error = 'blobs opened without this seller';
         this._wantBack(session, session.error);
         return;
       }
@@ -2224,126 +1937,221 @@ class Market extends Service {
   }
 
   /**
-   * sessions that may still receive the blob key
+   * Session for an exchange id.
    * @private
    */
-  _sessionsFor (documentId, blobIndex) {
-    return Object.values(this._state.content.sessions).filter((s) => {
-      if (s.documentId !== documentId) return false;
-      if (!KEY_STATUSES.includes(s.status)) return false;
-      if (blobIndex == null || s.blobIndex == null) return true;
-      return Number(s.blobIndex) === Number(blobIndex);
-    });
+  _sessionForExchange (exchangeId) {
+    const id = String(exchangeId || '').toLowerCase();
+    return Object.values(this._state.content.sessions).find((s) => s.exchangeId === id) || null;
   }
 
-  /** @private */
-  _onBlobOpened (ev) {
-    if (!ev || !ev.documentId) return;
-    const from = originName(ev.origin);
-    for (const s of this._sessionsFor(ev.documentId, ev.blobIndex)) {
-      if (s.fraud) continue;
-      const mine = this._opening != null
-        ? this._opening === s.settlementId
-        : (from != null && (String(from) === String(s.seller) || String(from) === String(s.sellerId)));
-      if (mine || (from == null && this._opening == null)) {
-        if (s.rail === 'credit' && mine) s.creditOpened = true;
-        this._complete(s, ev);
-        continue;
-      }
-      // Another seller's key opened this blob: this seller was not paid by
-      // it. Its HTLC still resolves by refund, claim, or channel settlement.
-      if (s.status === 'delivery_pending' && s.rail !== 'channel' && this._bucketOf(s) === 'locked') {
-        s.status = 'refund_pending';
-        s.error = 'blob delivered by another seller';
-      }
+  /**
+   * Every committed ciphertext is held: price, payment hash, and seller key
+   * are known. Pay now (L1 HTLC or channel); credit and free sessions wait
+   * for the secret instead.
+   * @private
+   */
+  async _onExchangeDelivered (ev) {
+    const session = ev && this._sessionForExchange(ev.exchangeId);
+    if (!session || session.status !== 'quote_pending') return;
+    if (!this._acceptTerms(session, ev)) return;
+    if (session.rail === 'credit' || session.rail === 'free') {
+      // The seller reveals first; nothing to fund now.
+      this.commit();
+      return;
     }
-    // The seller opened the blob before we paid (free key): nothing to pay.
-    for (const s of Object.values(this._state.content.sessions)) {
-      if (s.documentId !== ev.documentId || !PREPAY_STATUSES.includes(s.status)) continue;
-      if (ev.blobIndex != null && s.blobIndex != null && Number(s.blobIndex) !== Number(ev.blobIndex)) continue;
-      this._moveBudget(s, 'released');
-      this._finish(s, 'complete', ev);
+    if (session.rail === 'htlc') {
+      const lock = ev.refundLocktime != null ? Number(ev.refundLocktime) : (this.peer && this.peer.settings && this.peer.settings.inventoryHtlcLocktimeHeight);
+      const buyerHex = this.buyerRefundPubkeyHex();
+      if (!buyerHex || !session.sellerPubkeyHex || !lock) {
+        this._abortExchange(session, 'cannot build the HTLC');
+        this._fail(session, 'need a buyer refund key, the seller key, and a refund locktime to build the HTLC', { penalize: false });
+        return;
+      }
+      const lockError = this._lockError(lock);
+      if (lockError) {
+        this._abortExchange(session, 'refund locktime refused');
+        this._fail(session, lockError, { penalize: false });
+        return;
+      }
+      const built = this._htlcFor({ sellerHex: session.sellerPubkeyHex, buyerHex, paymentHashHex: session.paymentHashHex, lock: Number(lock), amountSats: session.amountSats, documentId: session.documentId });
+      if (built.error) {
+        this._abortExchange(session, 'HTLC refused');
+        this._fail(session, built.error, { penalize: false });
+        return;
+      }
+      session.htlc = built.htlc;
+      session.paymentAddress = built.htlc.paymentAddress;
+      session.bitcoinUri = built.htlc.bitcoinUri;
+    }
+    try {
+      await this._fund(session);
+    } catch (e) {
+      this.emit('warning', `[MARKET] funding ${session.settlementId} failed: ${errorMessage(e)}`);
     }
     this.commit();
   }
 
   /**
-   * A key reveal from the seller we are buying from that did not open the
-   * committed blob (`documentBlobRejected`): fraud, not a delivery. Events
-   * without an origin (our own opens) or from other peers are ignored.
+   * Check signed terms against the session (price within the reservation,
+   * signed by the listing's key) and adopt them: the session pays what the
+   * terms ask, and the difference goes back to the budget. Runs once, on
+   * whichever of delivered / complete arrives first.
    * @private
+   * @param {Object} session
+   * @param {Object} ev `{ priceSats, sellerPubkey, paymentHashHex }`
+   * @returns {boolean} false when the terms were refused (session failed)
    */
-  _onBlobRejected (ev) {
-    if (!ev || !ev.documentId || ev.blobIndex == null) return;
-    const from = originName(ev.origin);
-    if (!from) return;
-    const error = String(ev.error || 'key did not open the blob');
-    // A key that is not the committed preimage is a bad key; a committed key
-    // that fails to decrypt means the committed bytes are wrong.
-    const kind = /key does not match|invalid keyHex/i.test(error) ? 'bad-key' : 'wrong-bytes';
-    for (const s of this._sessionsFor(ev.documentId, ev.blobIndex)) {
-      if (s.status === 'claimed' || (String(from) !== String(s.seller) && String(from) !== String(s.sellerId))) continue;
-      this._onFraud(s, kind, error);
+  _acceptTerms (session, ev) {
+    if (session.deliveredAt) return true;
+    const price = Math.max(0, Math.floor(Number(ev.priceSats) || 0));
+    if (price > session.amountSats) {
+      this._abortExchange(session, 'price above the offer');
+      this._fail(session, `terms ask ${price} sats, above the ${session.amountSats} reserved`);
+      return false;
     }
+    if (session.channelSignerHex && ev.sellerPubkey && xOnlyHex(ev.sellerPubkey) !== session.channelSignerHex) {
+      this._abortExchange(session, 'terms from another key');
+      this._fail(session, 'terms are signed by another key than the listing');
+      return false;
+    }
+    if (price < session.amountSats) {
+      // Pay what the seller asks; the difference goes back to the budget.
+      this._state.content.reservedSats = Math.max(0, this._state.content.reservedSats - (session.amountSats - price));
+      session.amountSats = price;
+    }
+    session.paymentHashHex = String(ev.paymentHashHex || '').toLowerCase();
+    session.contentHashHex = session.paymentHashHex;
+    session.sellerPubkeyHex = xOnlyHex(ev.sellerPubkey) ? `02${xOnlyHex(ev.sellerPubkey)}` : null;
+    session.deliveredAt = this._now();
+    this.emit('sessionVerified', session);
+    return true;
   }
 
-  /** @private */
-  _onDocumentReceived (ev) {
-    if (!ev || !ev.documentId) return;
-    const from = originName(ev.origin);
-    // Who delivered: the origin, or the session whose key we are opening.
-    const attributed = from != null || this._opening != null;
-    for (const s of this._sessionsFor(ev.documentId, null)) {
-      if (s.fraud) continue;
-      if (this._bucketOf(s) !== 'locked') {
-        this._complete(s, ev);
-        continue;
-      }
-      // A purchase still holding an HTLC completes only on its own seller's
-      // delivery, and only before it timed out: a timed-out one settles by
-      // refund or the seller's on-chain claim. Per-blob purchases complete on
-      // their own blob's open. A delivery we cannot attribute pays no one.
-      // The session whose key we are opening wins over the event's origin, so
-      // one delivery never pays two sellers.
-      const mine = this._opening != null
-        ? this._opening === s.settlementId
-        : (from != null && (String(from) === String(s.seller) || String(from) === String(s.sellerId)));
-      if (mine) {
-        if (s.blobIndex == null && s.status !== 'refund_pending') this._complete(s, ev);
-        continue;
-      }
-      // Another seller's delivery did not pay this one.
-      if (attributed && s.status === 'delivery_pending' && s.rail !== 'channel') {
-        s.status = 'refund_pending';
-        s.error = 'document delivered by another seller';
-      }
+  /**
+   * The secret arrived and every blob opened. Keep the plaintext until the
+   * document is whole, then complete the session's budget and emit the
+   * document. A seller that revealed before the last ciphertext arrived
+   * completes the exchange without a delivered event: its terms are checked
+   * here first, so credit pays the signed price, never the reservation.
+   * @private
+   */
+  _onExchangeComplete (ev) {
+    const session = ev && this._sessionForExchange(ev.exchangeId);
+    if (!session) return;
+    if (session.status === 'quote_pending' && !this._acceptTerms(session, ev)) return;
+    let parts = this._parts.get(session.documentId);
+    if (!parts) {
+      parts = new Map();
+      this._parts.set(session.documentId, parts);
     }
-    for (const s of Object.values(this._state.content.sessions)) {
-      if (s.documentId !== ev.documentId || !PREPAY_STATUSES.includes(s.status)) continue;
-      s.status = 'cancelled';
-      s.error = 'document already received';
-      this._moveBudget(s, 'released');
+    for (const b of ev.blobs || []) parts.set(Number(b.index), Buffer.from(b.plaintext));
+    if (ev.secretHex) session.revealedKeyHex = String(ev.secretHex).toLowerCase();
+    if (session.rail === 'credit') session.creditOpened = true;
+    if (session.status === 'quote_pending' && (session.rail === 'free' || session.rail === 'credit')) {
+      // Opened before payment: the reservation becomes locked until paid (credit) or released (free).
+      if (session.rail === 'free') {
+        this._moveBudget(session, 'released');
+        this._finish(session, 'complete', { bytes: (ev.blobs || []).reduce((n, b) => n + b.plaintext.length, 0) });
+      } else {
+        session.status = 'delivery_pending';
+        session.confirmedAt = this._now();
+        this._complete(session, { keyHex: session.revealedKeyHex });
+      }
+    } else if (!['complete', 'fraud', 'refunded', 'failed', 'cancelled'].includes(session.status)) {
+      if (session.status === 'claimed') this._finish(session, 'complete', {});
+      else this._complete(session, { keyHex: session.revealedKeyHex });
     }
-    const want = ownRecord(this._state.content.wants, ev.documentId);
-    if (want) {
-      want.status = 'complete';
-      setRecord(this._state.content.completed, ev.documentId, { at: this._now(), merkleRootHex: ev.merkleRootHex || want.merkleRootHex || null });
-    }
-    this._seed(ev);
+    this._maybeAssemble(session.documentId);
     this.commit();
   }
 
   /**
-   * Seed after download (`settings.seed`): sell a received convergent tree
-   * again as the same tree, so later buyers of the same chunks may buy them here.
+   * Every blob of a wanted document is open: emit it whole
+   * (`documentAssembled`) and store it on the Peer when it can.
    * @private
    */
-  _seed (ev) {
-    const terms = this.settings.seed;
-    if (!terms || !ev.seedable || !this.peer || typeof this.peer.seedDocument !== 'function') return;
-    const out = this.peer.seedDocument(ev.documentId, terms === true ? {} : terms);
-    if (out.ok) this.emit('seeded', { documentId: out.documentId });
-    else this.emit('warning', `[MARKET] seeding ${ev.documentId} failed: ${out.error}`);
+  _maybeAssemble (documentId) {
+    const want = ownRecord(this._state.content.wants, documentId);
+    const parts = this._parts.get(documentId);
+    if (!want || !parts || !want.blobTotal) {
+      if (want && !want.blobTotal) {
+        const session = Object.values(this._state.content.sessions).find((s) => s.documentId === documentId && s.blobTotal);
+        if (session) want.blobTotal = session.blobTotal;
+      }
+      if (!want || !parts || !want.blobTotal) return;
+    }
+    for (let i = 0; i < want.blobTotal; i++) if (!parts.has(i)) return;
+    const buffer = Buffer.concat([...Array(want.blobTotal).keys()].map((i) => parts.get(i)));
+    this._parts.delete(documentId);
+    if (want.sha256Hex) {
+      const got = crypto.createHash('sha256').update(buffer).digest('hex');
+      if (got !== want.sha256Hex) {
+        // The exchanges were honest about their own ciphertext, not about
+        // the document: drop the bytes, penalize every seller that sold a
+        // part, and plan again without them.
+        const sellers = new Set();
+        for (const sid of want.sessions || []) {
+          const sess = this._state.content.sessions[sid];
+          if (!sess || sess.status !== 'complete' || !sess.sellerId) continue;
+          sellers.add(String(sess.sellerId));
+          sess.contentMismatch = true;
+        }
+        for (const seller of sellers) {
+          this.book.recordPenalty(seller, { kind: 'wrong-document' });
+          this.book.recordDelivery(seller, { ok: false, kind: 'wrong-document' });
+        }
+        want.failedSellers = Array.from(new Set([...(want.failedSellers || []), ...sellers]));
+        want.status = 'wanted';
+        want.lastError = `assembled document does not match the pinned sha256 (${got})`;
+        this.emit('documentRejected', { documentId, expected: want.sha256Hex, got, sellers: Array.from(sellers) });
+        this.commit();
+        return;
+      }
+    }
+    want.status = 'complete';
+    setRecord(this._state.content.completed, documentId, { at: this._now(), size: buffer.length });
+    if (this.peer && typeof this.peer._storeReceivedDocument === 'function') {
+      try { this.peer._storeReceivedDocument(documentId, buffer); } catch (_) {}
+    }
+    this.emit('documentAssembled', { documentId, buffer });
+  }
+
+  /**
+   * A blob did not open under the revealed secret: the Peer holds the
+   * proof (signed terms, secret, ciphertext). Fraud, never a delivery.
+   * @private
+   */
+  _onExchangeFraud (ev) {
+    const session = ev && this._sessionForExchange(ev.exchangeId);
+    if (!session) return;
+    session.fraudProof = ev.proof || null;
+    this._onFraud(session, 'wrong-bytes', 'a committed blob does not open under the revealed secret');
+  }
+
+  /**
+   * The seller aborted, or its terms were refused. Nothing was paid when the
+   * session is still waiting for delivery.
+   * @private
+   */
+  _onExchangeEnded (ev, how) {
+    const session = ev && this._sessionForExchange(ev.exchangeId);
+    if (!session || session.status !== 'quote_pending') return;
+    const reason = String(ev.reason || ev.error || 'no reason');
+    if (session.rail === 'credit' && /credit refused|no credit on this document/i.test(reason)) {
+      // Refusing credit is not failing to deliver: the seller's other rails
+      // stay open for this want.
+      const want = ownRecord(this._state.content.wants, session.documentId);
+      if (want) {
+        if (!Array.isArray(want.creditRefused)) want.creditRefused = [];
+        if (!want.creditRefused.includes(session.sellerId)) want.creditRefused.push(session.sellerId);
+      }
+      this._fail(session, `exchange ${how}: ${reason}`, { penalize: false });
+      this.commit();
+      return;
+    }
+    this._fail(session, `exchange ${how}: ${reason}`);
+    this.commit();
   }
 
   /**
@@ -2355,6 +2163,7 @@ class Market extends Service {
    * @private
    */
   _sweepTimeouts () {
+    this._resendFundedNotices();
     const timeout = Math.max(0, Number(this.settings.deliveryTimeoutMs) || 0);
     if (!timeout) return;
     const now = this._now();
@@ -2374,6 +2183,21 @@ class Market extends Service {
       } else {
         this._fail(s, 'delivery timed out', { penalize: false });
       }
+    }
+  }
+
+  /**
+   * Resend funded notices that did not go out, so a lost notice does not
+   * stall a paid delivery until its timeout.
+   * @private
+   */
+  _resendFundedNotices () {
+    if (!this.peer || typeof this.peer.resendDocumentExchangeFunded !== 'function') return;
+    for (const s of Object.values(this._state.content.sessions)) {
+      if (s.status !== 'delivery_pending' || !s.fundedNoticePending || !s.exchangeId) continue;
+      let r = null;
+      try { r = this.peer.resendDocumentExchangeFunded(s.exchangeId); } catch (_) {}
+      if (r && r.ok) s.fundedNoticePending = false;
     }
   }
 
@@ -2424,9 +2248,12 @@ class Market extends Service {
    * it is the HTLC's buyer refund key; otherwise returns the PSBT only.
    * Emits `refundReady` `{ session, psbtBase64, txHex, txid }`.
    * @param {string} settlementId
+   * @param {Object} [opts] this refund's own parameters (default: settings)
+   * @param {string} [opts.destinationAddress] instead of `settings.refundAddress`
+   * @param {number} [opts.feeSats] instead of `settings.refundFeeSats`
    * @returns {Promise<{ ok: boolean, error: (string|undefined), psbtBase64: (string|undefined), txHex: (string|null|undefined), txid: (string|null|undefined) }>}
    */
-  async buildRefund (settlementId) {
+  async buildRefund (settlementId, opts = {}) {
     const session = this._state.content.sessions[settlementId];
     if (!session || !session.htlc) return { ok: false, error: 'no L1 HTLC for that session' };
     let fundedTxHex = session.fundedTxHex || null;
@@ -2435,7 +2262,14 @@ class Market extends Service {
       if (fundedTxHex) session.fundedTxHex = String(fundedTxHex);
     }
     if (!fundedTxHex) return { ok: false, error: 'funding transaction unknown (pay → { txHex } or attach({ getTransaction }))' };
-    const dest = typeof this.settings.refundAddress === 'function' ? this.settings.refundAddress(session) : this.settings.refundAddress;
+    // A call's own destination and fee come in its arguments, so a
+    // concurrent refund cannot change them while the lookup above awaits.
+    const dest = opts.destinationAddress
+      ? String(opts.destinationAddress)
+      : (typeof this.settings.refundAddress === 'function' ? this.settings.refundAddress(session) : this.settings.refundAddress);
+    const feeSats = opts.feeSats != null && Number.isFinite(Number(opts.feeSats))
+      ? Math.max(1, Math.floor(Number(opts.feeSats)))
+      : this.settings.refundFeeSats;
     if (!dest) return { ok: false, error: 'settings.refundAddress required' };
     let bundle;
     try {
@@ -2447,7 +2281,7 @@ class Market extends Service {
         refundScript: session.htlc.refundScriptHex,
         refundLocktimeHeight: session.htlc.refundLocktimeHeight,
         destinationAddress: String(dest),
-        feeSats: this.settings.refundFeeSats
+        feeSats
       });
     } catch (e) {
       return { ok: false, error: errorMessage(e) };
@@ -2505,6 +2339,9 @@ class Market extends Service {
     this._moveBudget(session, 'released');
     session.status = 'refunded';
     session.completedAt = this._now();
+    if (session.exchangeId && this.peer && typeof this.peer.refundDocumentExchange === 'function') {
+      try { this.peer.refundDocumentExchange(session.exchangeId); } catch (_) {}
+    }
     this.book.recordRefund(session.sellerId);
     this._wantBack(session, session.error || 'refunded');
     this.emit('sessionRefunded', session);
@@ -2625,6 +2462,12 @@ class Market extends Service {
       sessions: c.sessions,
       completed: c.completed,
       paidSettlements: Array.from(this.paidSettlements.entries()),
+      // Opened blobs of documents not yet whole (plaintext the buyer paid
+      // for): store the snapshot as private.
+      parts: Array.from(this._parts.entries()).map(([documentId, parts]) => ({
+        documentId,
+        blobs: Array.from(parts.entries()).map(([index, plaintext]) => ({ index, plaintext: Buffer.from(plaintext).toString('base64') }))
+      })),
       telemetry: this.book.exportTelemetry()
     };
   }
@@ -2642,9 +2485,26 @@ class Market extends Service {
     if (snapshot.budgetSats != null) c.budgetSats = budgetOf(snapshot.budgetSats);
     if (snapshot.wants && typeof snapshot.wants === 'object') c.wants = snapshot.wants;
     if (snapshot.sessions && typeof snapshot.sessions === 'object') c.sessions = snapshot.sessions;
+    // Opened blobs belong to the state being replaced: never assemble a
+    // restored want from bytes the snapshot does not carry.
+    if ((snapshot.wants && typeof snapshot.wants === 'object') || Array.isArray(snapshot.parts)) this._parts = new Map();
     if (snapshot.completed && typeof snapshot.completed === 'object') c.completed = snapshot.completed;
     if (Array.isArray(snapshot.paidSettlements)) {
       this.paidSettlements = new Map(snapshot.paidSettlements.map((e) => (Array.isArray(e) ? [String(e[0]), e[1] || null] : [String(e), null])));
+    }
+    if (Array.isArray(snapshot.parts)) {
+      // Blobs opened before the restart: the next batch assembles with them
+      // instead of planning (and paying for) them again.
+      for (const entry of snapshot.parts) {
+        if (!entry || !ownRecord(c.wants, String(entry.documentId))) continue;
+        const parts = new Map();
+        for (const b of Array.isArray(entry.blobs) ? entry.blobs : []) {
+          const index = Number(b && b.index);
+          if (!Number.isSafeInteger(index) || index < 0 || typeof b.plaintext !== 'string') continue;
+          parts.set(index, Buffer.from(b.plaintext, 'base64'));
+        }
+        if (parts.size) this._parts.set(String(entry.documentId), parts);
+      }
     }
     c.reservedSats = 0;
     c.lockedSats = 0;
@@ -2667,6 +2527,7 @@ class Market extends Service {
     if (snapshot.telemetry) this.book.importTelemetry(snapshot.telemetry);
     this._reconcileChannels();
     this._checkBudget();
+    for (const documentId of Array.from(this._parts.keys())) this._maybeAssemble(documentId);
     return this;
   }
 }
@@ -2675,5 +2536,7 @@ Market.weightsForProximity = weightsForProximity;
 Market.sellerDedupeKey = sellerDedupeKey;
 Market.randomId = () => crypto.randomBytes(8).toString('hex');
 Market.STATUSES = Object.freeze({ reserved: RESERVED_STATUSES, locked: LOCKED_STATUSES });
+
+Market.sellerMatches = sellerMatches;
 
 module.exports = Market;

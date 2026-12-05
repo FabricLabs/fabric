@@ -370,13 +370,51 @@ describe('@fabric/core/types/channel (Phase 4 sessions)', function () {
   });
 });
 
+describe('@fabric/core/types/channel (third-pass review: P1–P3)', function () {
+  it('P1: refuses a revocation for the current or a future state; the watermark only covers contiguous revocations', function () {
+    const { A, B } = opened();
+    const stale = A.finalize(); // state 0, A owns everything
+    const reply = B.receive(A.transfer({ amountSats: 40000 }));
+    const revoke0 = A.receive(reply);
+    assert.throws(() => B.receive(A._revokeBody(2)), /not replaced yet/);
+    assert.throws(() => B.receive(A._revokeBody(1)), /not replaced yet/);
+    assert.strictEqual(B.state.remoteRevokedThrough, -1);
+    assert.strictEqual(B.busy, true);
+    assert.throws(() => B.receive(A.transfer({ amountSats: 1000 })), /has not revoked state 0/);
+    // A gap in revealed secrets does not advance the watermark.
+    B.state.revokedSecrets[5] = 'ab'.repeat(32);
+    assert.strictEqual(B.receive(revoke0), null);
+    assert.strictEqual(B.state.remoteRevokedThrough, 0);
+    assert.strictEqual(B.observe(stale.txHex, { destinationAddress: B.localAddress, feeSats: 400 }).kind, 'stale', 'state 0 is punishable');
+  });
+
+  it('P3: after a tie-break, nothing in the contested state is final until the alternate is revoked', function () {
+    const { A, B } = opened();
+    sync(A, B, A.transfer({ amountSats: 20000 }));
+    const fromB = B.transfer({ amountSats: 5000 });
+    const fromA = A.transfer({ amountSats: 30000 });
+    const replyB = B.receive(fromA);
+    assert.strictEqual(A.receive(fromB), null, 'the funder wins');
+    B.receive(A.receive(replyB));
+    assert.strictEqual(B.number, 2);
+    assert.strictEqual(B.hasUnrevokedAlternate(), true);
+    assert.strictEqual(B.isFinal(2), false, 'A still holds a signed state 2 without its transfer');
+    assert.strictEqual(B.isFinal(1), true);
+    // B re-proposes its abandoned transfer; once A revokes state 2 it is final.
+    sync(B, A, B.repropose());
+    assert.strictEqual(B.hasUnrevokedAlternate(), false);
+    assert.strictEqual(B.isFinal(2), true);
+  });
+
+});
+
 describe('@fabric/core/types/channelBook (host registry)', function () {
   function books (n = 2, extra = {}) {
     const wires = new Map();
     const out = [];
     for (let i = 0; i < n; i++) {
       const p = party();
-      const book = new ChannelBook(Object.assign({ localPrivateKey: p.priv, network: 'regtest', confirmations: () => 6, publish: (body) => wires.get(book).push(body) }, extra));
+      const book = new ChannelBook(Object.assign({ localPrivateKey: p.priv, network: 'regtest', confirmations: () => 6, payoutAddress: p.address, publish: (body) => wires.get(book).push(body) }, extra));
       wires.set(book, []);
       out.push({ p, book });
     }
@@ -424,6 +462,65 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
     assert.strictEqual(bookA2.sessionFor('peer-b').number, 1);
   });
 
+  it('P2: an inbound channel pays the acceptor at its own payout address, never one the opener names', function () {
+    const { out, pump } = books(2, { tipHeight: () => 10 });
+    const [A, B] = out;
+    const funding = Channel.buildFunding({ network: 'regtest', localPubkey: A.p.pub, remotePubkey: B.p.pub, expireAfter: 5000 });
+    const { session } = A.book.open({ remotePubkey: B.p.pub, fundedTxHex: fundingTx(funding.address, 50000), capacitySats: 50000, expireAfter: 5000, feeSats: 500, localAddress: A.p.address, remoteAddress: A.p.address });
+    pump();
+    const sB = B.book.sessionFor('peer-0');
+    assert.ok(sB && sB.status === 'open' && session.status === 'open');
+    assert.strictEqual(sB.localAddress, B.p.address);
+    assert.strictEqual(session.remoteAddress, B.p.address, 'the funder adopts the payout named in the reply');
+    A.book.transfer(session.channelId, 30000);
+    pump();
+    const tx = bitcoin.Transaction.fromHex(session.finalize().txHex);
+    const paid = (addr) => tx.outs.filter((o) => { try { return bitcoin.address.fromOutputScript(o.script, NET) === addr; } catch (_) { return false; } }).reduce((n, o) => n + Number(o.value), 0);
+    assert.strictEqual(paid(B.p.address), 30000);
+    assert.strictEqual(paid(A.p.address), 0);
+
+    // Without a payout address the book refuses inbound opens.
+    const C = party();
+    const bare = new ChannelBook({ localPrivateKey: C.priv, network: 'regtest', confirmations: () => 6, tipHeight: () => 10 });
+    const warnings = [];
+    bare.on('warning', (w) => warnings.push(w));
+    const fC = Channel.buildFunding({ network: 'regtest', localPubkey: A.p.pub, remotePubkey: C.pub, expireAfter: 5000 });
+    const sA = new Channel.Session({ funding: fC, fundedTxHex: fundingTx(fC.address, 20000), localPrivateKey: A.p.priv, localSats: 20000 - 500 - ANCHORS, remoteSats: 0, localAddress: A.p.address, remoteAddress: A.p.address, feeSats: 500, tipHeight: () => 10, fundingConfirmed: true });
+    assert.strictEqual(bare.ingest(sA.open()), null);
+    assert.strictEqual(bare.size, 0);
+    assert.match(warnings[0], /payoutAddress/);
+
+    // A reply naming an invalid payout address is refused by the funder.
+    const fD = Channel.buildFunding({ network: 'regtest', localPubkey: A.p.pub, remotePubkey: C.pub, expireAfter: 5000 });
+    const fDB = Channel.buildFunding({ network: 'regtest', localPubkey: C.pub, remotePubkey: A.p.pub, expireAfter: 5000, funder: 'remote' });
+    const hex = fundingTx(fD.address, 20000);
+    const opener = new Channel.Session({ funding: fD, fundedTxHex: hex, localPrivateKey: A.p.priv, localSats: 20000 - 500 - ANCHORS, remoteSats: 0, localAddress: A.p.address, remoteAddress: '', feeSats: 500, tipHeight: () => 10, fundingConfirmed: true });
+    const acceptor = new Channel.Session({ funding: fDB, fundedTxHex: hex, localPrivateKey: C.priv, localSats: 0, remoteSats: 20000 - 500 - ANCHORS, localAddress: C.address, remoteAddress: A.p.address, feeSats: 500, tipHeight: () => 10, fundingConfirmed: true, policy: { minToSelfDelay: 1, minChannelLifetimeBlocks: 1 } });
+    const r = acceptor.receive(opener.open());
+    const forged = Witness.signArtifact(Object.assign({}, r, { pubkey: undefined, signature: undefined, payoutAddress: 'not-an-address' }), C.priv);
+    assert.throws(() => opener.receive(forged), /payoutAddress is not a valid address/);
+  });
+
+  it('P3: the book holds transfer announcements while an alternate is unrevoked', function () {
+    const { out, pump } = books(2, { tipHeight: () => 10 });
+    const [A, B] = out;
+    const funding = Channel.buildFunding({ network: 'regtest', localPubkey: A.p.pub, remotePubkey: B.p.pub, expireAfter: 5000 });
+    const { session } = A.book.open({ remotePubkey: B.p.pub, fundedTxHex: fundingTx(funding.address, 100000), capacitySats: 100000, expireAfter: 5000, feeSats: 500, localAddress: A.p.address, remoteAddress: B.p.address });
+    pump();
+    A.book.transfer(session.channelId, 20000);
+    pump();
+    const sB = B.book.sessionFor('peer-0');
+    const received = [];
+    B.book.on('transferReceived', (ev) => received.push(ev.number));
+    // Fake a live alternate on B: the transfer at the next state must wait for it.
+    sB.state.remoteAlternates[2] = [{ txid: 'ff'.repeat(32) }];
+    A.book.transfer(session.channelId, 1000);
+    pump();
+    assert.deepStrictEqual(received, [], 'held while A may hold another state 2');
+    delete sB.state.remoteAlternates[2];
+    B.book._announceTransfers(sB);
+    assert.deepStrictEqual(received, [2]);
+  });
   it('forwards an HTLC across two channels and propagates fulfil / fail upstream', function () {
     const { out, pump } = books(3, { tipHeight: () => 10, forwardPolicy: { feeSats: 10, cltvDelta: 200 } });
     const [A, B, C] = out;
@@ -513,6 +610,17 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
     assert.match(B.book.extendCredit({ counterparty: 'peer-0', ref: 'blob-1', amountSats: 1 }).error, /already used/);
     assert.match(B.book.extendCredit({ counterparty: 'peer-0', ref: 'blob-2', amountSats: 701 }).error, /credit limit 1000/);
 
+    // A credit extended for an exchange that failed before delivery is released.
+    const released = [];
+    B.book.on('creditReleased', (e) => released.push(e.ref));
+    assert.ok(B.book.extendCredit({ counterparty: 'peer-0', ref: 'unserved', amountSats: 100 }).ok);
+    assert.match(B.book.releaseCredit({ counterparty: 'nobody', ref: 'unserved' }).error, /no channel/);
+    assert.match(B.book.releaseCredit({ counterparty: 'peer-0' }).error, /ref required/);
+    assert.match(B.book.releaseCredit({ counterparty: 'peer-0', ref: 'never' }).error, /no such credit/);
+    assert.ok(B.book.releaseCredit({ buyer: 'peer-0', ref: 'unserved' }).ok);
+    assert.deepStrictEqual(released, ['unserved']);
+    assert.strictEqual(B.book.outstanding('peer-0'), 300);
+
     // Below the HTLC minimum: a balance transfer has no on-chain claim to fund.
     const body = A.book.transfer('x', 300, 'blob-1', B.p.pub);
     assert.deepStrictEqual(body.transfer, { amountSats: 300, ref: 'blob-1' });
@@ -524,6 +632,7 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
     assert.strictEqual(B.book.outstanding('peer-0'), 0);
     assert.strictEqual(B.book.get(session.channelId).balances.localSats, 300);
     assert.throws(() => A.book.transfer('x', 300, 'blob-1', B.p.pub), /already paid/);
+    assert.match(B.book.releaseCredit({ counterparty: 'peer-0', ref: 'blob-1' }).error, /already paid on/);
 
     // Credits survive a restart; a transfer is never announced twice.
     B.book.extendCredit({ counterparty: 'peer-0', ref: 'blob-3', amountSats: 200 });
@@ -1258,7 +1367,7 @@ function books (n, extra = {}) {
   for (let i = 0; i < n; i++) {
     const p = party();
     const queue = [];
-    const book = new ChannelBook(Object.assign({ localPrivateKey: p.priv, network: 'regtest', confirmations: () => 6, publish: (body) => queue.push(body) }, extra));
+    const book = new ChannelBook(Object.assign({ localPrivateKey: p.priv, network: 'regtest', confirmations: () => 6, payoutAddress: p.address, publish: (body) => queue.push(body) }, extra));
     out.push({ p, book, queue });
   }
   const deliver = (from, opts = {}) => {

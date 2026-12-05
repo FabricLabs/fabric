@@ -113,12 +113,12 @@ describe('@fabric/core/types/identity', function () {
       });
       const message = 'Hello, Fabric!';
       const actualSignature = identity.sign(message);
-      const actualVerified = identity.fabricKey.verify(message, actualSignature);
+      const actualVerified = identity.verify(message, actualSignature);
 
       const seed = bip39.mnemonicToSeedSync(SAMPLE.seed);
       const root = new BIP32(ecc).fromSeed(seed);
       const fabricNode = root.derivePath(FABRIC_KEY_DERIVATION_PATH);
-      const msgHash = require('../types/hash256').tagged('Fabric/Sign', Buffer.from(message));
+      const msgHash = require('../types/hash256').tagged('Fabric/Identity', Buffer.from(message));
       const expectedSig = nobleSchnorr.sign(msgHash, fabricNode.privateKey, Buffer.alloc(32));
       const xOnlyPubkey = Buffer.from(
         secp256k1.getPublicKey(fabricNode.privateKey, true)
@@ -132,7 +132,9 @@ describe('@fabric/core/types/identity', function () {
       assert.equal(actualVerified, true);
       assert.equal(actualVerified, expectedVerified);
       assert.ok(actualBytes.equals(Buffer.from(expectedSig)),
-        'Identity.sign must match noble BIP340 over taggedHash("Fabric/Sign") with zero auxRand');
+        'Identity.sign must match noble BIP340 over taggedHash("Fabric/Identity") with zero auxRand');
+      // Never a generic Fabric/Sign signature.
+      assert.strictEqual(identity.fabricKey.verify(message, actualSignature), false);
     });
   });
 });

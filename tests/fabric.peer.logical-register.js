@@ -167,7 +167,7 @@ describe('@fabric/core Peer logical first-writer-wins registration', function ()
 
   it('P2P_PEER_ANNOUNCE duplicate does not grow candidates', function () {
     const peer = offlinePeer();
-    const obj = { host: '10.9.8.7', port: 7777, pubkey: 'ab'.repeat(32) };
+    const obj = { host: '198.51.100.87', port: 7777, pubkey: 'ab'.repeat(32) };
     peer._handleGenericMessage({ type: 'P2P_PEER_ANNOUNCE', object: obj }, { name: 'o1' });
     peer._handleGenericMessage({ type: 'P2P_PEER_ANNOUNCE', object: obj }, { name: 'o2' });
     assert.strictEqual(peer.candidates.length, 1);
@@ -240,51 +240,5 @@ describe('@fabric/core Peer logical first-writer-wins registration', function ()
     const a3 = Message.fromVector(['P2P_PEER_ALIAS', 'Neorion']).signWithKey(k2);
     peer._handleFabricMessage(a3.toBuffer(), { name: 'c2' }, null);
     assert.strictEqual(emits, 3);
-  });
-
-  it('DocumentContentKeyReveal duplicate is no-op', function () {
-    const { paymentHashHexFromKey } = require('../types/document');
-    const peer = offlinePeer();
-    const keyHex = '11'.repeat(32);
-    const reveal = {
-      documentId: 'doc-reveal-1',
-      keyHex,
-      paymentHashHex: paymentHashHexFromKey(keyHex)
-    };
-    assert.strictEqual(
-      peer._claimLogicalRegistration('DocumentContentKeyReveal', reveal, 'aa'.repeat(32)).duplicate,
-      false
-    );
-    assert.strictEqual(
-      peer._claimLogicalRegistration('DocumentContentKeyReveal', reveal, 'bb'.repeat(32)).duplicate,
-      true
-    );
-  });
-
-  it('DocumentContentKeyReveal junk paymentHash does not claim logical slot', function () {
-    const { paymentHashHexFromKey } = require('../types/document');
-    const peer = offlinePeer();
-    const realKey = '33'.repeat(32);
-    const realPay = paymentHashHexFromKey(realKey);
-    const junk = {
-      documentId: 'doc-reveal-junk',
-      keyHex: '44'.repeat(32),
-      paymentHashHex: realPay
-    };
-    assert.strictEqual(
-      peer._logicalRegistrationKey('DocumentContentKeyReveal', junk),
-      null,
-      'mismatched key/paymentHash must not produce a claim key'
-    );
-    assert.strictEqual(
-      peer._claimLogicalRegistration('DocumentContentKeyReveal', junk, 'aa'.repeat(32)).key,
-      null
-    );
-    // Real preimage still claims its derived slot.
-    const good = { documentId: 'doc-reveal-junk', keyHex: realKey, paymentHashHex: realPay };
-    assert.strictEqual(
-      peer._claimLogicalRegistration('DocumentContentKeyReveal', good, 'aa'.repeat(32)).duplicate,
-      false
-    );
   });
 });

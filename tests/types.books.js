@@ -548,7 +548,7 @@ function channelBooks (extra = {}) {
   const out = [];
   for (let i = 0; i < 2; i++) {
     const p = party();
-    const book = new ChannelBook(Object.assign({ localPrivateKey: p.priv, network: 'regtest', confirmations: () => 6, tipHeight: () => 10, publish: (body) => wires.get(book).push(body) }, extra));
+    const book = new ChannelBook(Object.assign({ localPrivateKey: p.priv, network: 'regtest', confirmations: () => 6, tipHeight: () => 10, payoutAddress: p.address, publish: (body) => wires.get(book).push(body) }, extra));
     wires.set(book, []);
     out.push({ p, book });
   }
@@ -908,12 +908,12 @@ describe('adversarial: Book family and Market', function () {
 
     it('an Infinity-priced offer cannot block a plan that a free offer covers', function () {
       const book = new DocumentBook();
-      book.ingestInventoryResponse({ origin: 'evil', items: [JSON.parse('{"id":"doc","rateSats":1e999,"sealed":true}')] });
-      book.ingestInventoryResponse({ origin: 'honest', items: [{ id: 'doc', rateSats: 0 }] });
+      book.ingestInventoryResponse({ origin: 'evil', items: [JSON.parse('{"id":"doc","rateSats":1e999,"sealed":true,"exchange":1}')] });
+      book.ingestInventoryResponse({ origin: 'honest', items: [{ id: 'doc', rateSats: 0, sealed: true, exchange: 1 }] });
       const market = new Market({ budgetSats: 10000, tickMs: 0, book });
       const planned = market.planFor({ documentId: 'doc', blobTotal: 1 });
       assert.ok(planned.ok, planned.error);
-      assert.strictEqual(planned.plan.get(0).sellerAddress, 'honest');
+      assert.strictEqual(planned.offer.sellerAddress, 'honest');
       assert.strictEqual(planned.costSats, 0);
     });
 

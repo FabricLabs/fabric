@@ -62,7 +62,7 @@ describe('L1 document exchange complete flow', function () {
     peers.length = 0;
   });
 
-  it('publisher and subscriber agree on purchaseContentHashHex over the network', async function () {
+  it('publisher and subscriber agree on purchaseContentHashHex for a free document over the network', async function () {
     const port = await getFreePort();
     const hub = new Peer(Object.assign(
       { verbosity: 1 },
@@ -116,12 +116,9 @@ describe('L1 document exchange complete flow', function () {
     await client.start();
     await peerReady;
 
-    const askSats = 21_000;
-    hub._publishDocument(docId, body, askSats);
-    // Priced publish seals: pricing gossip / HTLC bind to SHA256(K), not envelope hash.
-    const sealedMeta = hub._getDocumentSealedMeta(docId);
-    assert.ok(sealedMeta && sealedMeta.paymentHashHex, 'priced publish should seal');
-    const buyHash = sealedMeta.paymentHashHex;
+    // A free document is gossiped in the clear; a priced one is sold only by
+    // exchange and announces nothing hashed (see fabric.l1.document.network).
+    hub._publishDocument(docId, body, 0);
 
     await new Promise((r) => setTimeout(r, 500));
 
@@ -129,11 +126,8 @@ describe('L1 document exchange complete flow', function () {
     const pricing = events.filter((e) => e.source === 'pricing');
 
     assert.strictEqual(canonical.length, 1, 'one canonical DOCUMENT_PUBLISH');
-    assert.strictEqual(pricing.length, 1, 'one pricing gossip when rateSats > 0');
+    assert.strictEqual(pricing.length, 0, 'no pricing gossip for a free document');
     assert.strictEqual(canonical[0].purchaseContentHashHex, envelopeHash);
-    assert.strictEqual(pricing[0].rateSats, askSats);
-    assert.strictEqual(pricing[0].contentHash, buyHash);
-    assert.notStrictEqual(buyHash, envelopeHash);
 
     assert.strictEqual(docPub.length, 1);
     assert.strictEqual(docPub[0].purchaseContentHashHex, envelopeHash);

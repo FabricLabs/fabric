@@ -22,9 +22,30 @@ Operator document exchange is standardized on the Fabric CLI packs
 
 | Module | Role |
 |--------|------|
-| [`functions/cliDocumentExchange.js`](../functions/cliDocumentExchange.js) | `CliDocumentExchange` — import/publish/inventory/offers/buy/confirm/claimwatch/refund + pack catalog |
+| [`functions/cliDocumentExchange.js`](../functions/cliDocumentExchange.js) | `CliDocumentExchange` — import/publish/inventory/offers/buy/confirm/refund + pack catalog |
 | [`functions/cliContracts.js`](../functions/cliContracts.js) | Shell pack command maps |
 | `types/cli.js` | Blessed TUI adapters only (delegates to `CliDocumentExchange`) |
+
+### One protocol for free and paid documents
+
+Every published document is listed for a negotiated **document exchange**
+(`types/documentExchange`): a priced one sealed and sold on the HTLC, channel,
+or credit rail, a free one sealed too (`Peer#_publishDocument` with rate 0)
+and given on the **free** rail. The plaintext of a free document stays in the
+catalog for consent requests (`/request` … `/approve`) and direct `/send`.
+After a restart a free listing is sealed again from that plaintext.
+
+The CLI buys any exchange listing the same way: `/buy <id> [seller|auto]
+[maxSats]` (and `/request <id>` when a peer lists it) registers a want with the
+CLI's market agent (`CliDocumentExchange#market`, `services/market`). It opens
+each exchange, checks every chunk as it arrives, and stores the assembled
+document in the CLI library. A paid exchange asks to be funded
+(`Pay … sats to <HTLC address>`); pay, then `/confirm <settlementId> <txid>`,
+which checks the payment on L1 before reporting it to the seller. After the
+refund locktime, `/refund <settlementId> <address> [feeSats]` builds and
+broadcasts the HTLC refund. `maxSats` caps a paid buy (default: the listed
+price for every blob); a free buy costs nothing. Listings from peers that
+predate exchanges still fall back to a legacy purchase session.
 
 ## Naming (do not conflate)
 
@@ -97,10 +118,10 @@ alone. Pure parts: `DocumentBook.createBid` / `readBid` / `createAsk` /
 | Area | Status | Notes |
 |------|--------|--------|
 | Inventory + offer book | Implemented | `/inventory [peer] [btc]` ingests into `DocumentBook`; `/offers` ranks by price/latency/score/completeness |
-| Multi-blob | Implemented | Indexed wire-sized `P2P_FILE_SEND`; Tree verify; priced docs **sealed-until-claim** (AES-GCM; HTLC = SHA256(K); key reveal only on matching payment hash) |
+| Multi-blob | Implemented | Indexed wire-sized `P2P_FILE_SEND` for free documents; Tree verify. Priced documents are sealed and sold only through document exchanges (`Peer#openDocumentExchange`) |
 | Consent file path | Implemented | `/request` → `/pending` → `/approve` / `/deny`; `autoFulfillDocumentRequests` off in CLI |
 | L1 buy/confirm | Implemented | `/buy` session + `/confirm <id> <txid>` (local L1 verify and/or Hub `ConfirmInventoryHtlcPayment`) via `CliDocumentExchange` |
-| Claim-watch open | Implemented | `/claimwatch` **or** wallet block/mempool watch extracts `K` from seller claim witness and opens sealed delivery |
+| Claim-watch open | Retired | A claim witness no longer opens anything: sealed documents are delivered inside an exchange. `/claimwatch` reports that it is retired (naming any legacy session still awaiting delivery); the wallet watch only records the seller's claim. **Before upgrading**, drain legacy purchases: `/refunds pending` lists funded sessions; open each with `/claimwatch` on the current release, or `/refund` it after its locktime if the seller never claimed. A session whose seller claimed after the upgrade can still be opened by running `/claimwatch` from the previous release against the same store |
 | Refund after locktime | Implemented | `/refund` + `/refunds` list (mature/failed/pending) + tip maturity notice |
 | Wallet tx watch | Implemented | Multi-seed key collection; ZMQ `BitcoinBlock*` / `BitcoinTransaction*` → `Wallet.ingest*`; monitors all known Bitcoin message types against watched addresses |
 | CLI contracts | Implemented | `/contracts` lists sessions + shell packs; interfaces model in `CONTRACTS.md`; `debug` off by default |
@@ -125,8 +146,6 @@ alone. Pure parts: `DocumentBook.createBid` / `readBid` / `createAsk` /
 /buy <documentId> auto [amountSats]
 # pay BIP21 / address from session
 /confirm <settlementId> <txid>
-# ciphertext may arrive sealed; open via Fabric key reveal, or:
-/claimwatch <settlementId> <claimTxid>
 # if seller never claims / never reveals after locktime:
 /refunds                   # list mature / failed / pending
 /refund <settlementId> [destinationAddress] [feeSats]
@@ -143,64 +162,95 @@ Terminal notes (contracts as interfaces, Hub registry, shell packs, verbosity): 
 ## Security rules
 1. Never accept blob bytes without `SHA256(bytes) === blobHashHex` (Peer `DocumentBlobTransferBook`).
 2. Deduplicate settlements per `(documentId, blobIndex, contentHash)` (`DocumentBook.settlementDedupeKey`).
-3. Priced documents: HTLC / buy `contentHash` is **`SHA256(content key K)`**; ciphertext may ship anytime; **K is revealed only** after **verified settlement** (`Peer.authorizeDocumentKeyReveal` requires `settlementId` or `txid`) **or** when the seller claim witness exposes `K` on-chain (`/claimwatch`). Echoing the public inventory `paymentHashHex` alone must never unlock `K`.
+3. Priced sealed documents are sold only through negotiated exchanges: the HTLC hash is `SHA256(S)` for a per-exchange secret `S`, committed in signed terms after the buyer holds the ciphertext; `S` reaches the buyer by reveal, claim witness, or channel fulfil. Public listings never carry a payment hash.
 4. Unsealed / free docs may still use `Document.blobPaymentHash` for per-blob settles.
 5. Priced `DOCUMENT_REQUEST` must not bit-identical-relay buyer frames when `relayPrivateDocumentRequests` is on; rewritten requests are **directed** (onion `relayPath`, `nextPeer`, or fan-out excluding origin) — never mesh-broadcast.
 6. `maxSats` monotone decreasing across hops; fee skim cannot inflate budget.
 7. Preimage / content key must not ride inside unpaid file chunks.
 7a. Paid `/buy` always builds a **buyer-bound** local P2TR HTLC; seller-supplied `htlc.paymentAddress` is accepted only when it matches that script.
 7b. Paid `/confirm` **fails closed** without Hub `ConfirmInventoryHtlcPayment` success or local L1 amount verify — never skip a failed RPC.
-8. Ranking mixes peer score so slightly cheaper sybils do not always win; **legacy document-level sealed** plans (one `K` for the whole ciphertext — every blob carries the same payment hash) stay on one seller. **Per-blob sealed** trees (`types/document.js`, distinct `SHA256(K_i)` per index) are planned per blob across sellers.
+8. Ranking mixes peer score so slightly cheaper sybils do not always win; a seller that refuses or fails an exchange is skipped for that want.
 9. After refund locktime, buyer recovers funds with `/refund`; completed opens refuse refund.
 10. `forceReveal` on approve is ignored unless `allowForceDocumentKeyReveal` is explicitly enabled.
 
-## Per-blob sealing (`types/document.js`) — chunk-level is the only sealing
-A `Document` is a Tree over wire-sized blobs. When sealed, **every blob has its own key**:
+## Sealed documents: random keys, negotiated exchanges
+A `Document` is a Tree over wire-sized blobs. Sealing gives every blob a
+**random** key `K_i` and IV (`aes-256-gcm-content`). Content-derived
+("convergent") keys were removed: they let anyone test a guess of a blob
+against its public hashes, and so read a priced document without paying.
+Cross-seller de-duplication and seed-after-download, which relied on them,
+are gone with them.
 
-| Quantity | Value |
-|----------|-------|
-| `K_i` | **convergent** (default, `aes-256-gcm-convergent`): `taggedHash('Fabric/DocumentConvergentKey', mode ‖ secret? ‖ plaintext_i)`; **private** (`Document.seal(…, { private: true })`, `aes-256-gcm-content`): random |
-| `iv_i` | convergent: `taggedHash('Fabric/DocumentConvergentIv', K_i)[0..12]`; private: random |
-| `blobHashHex_i` | `SHA256(ciphertext_i)` (AES-256-GCM, `K_i`, `iv_i`, tag appended) |
-| `paymentHashHex_i` | `SHA256(K_i)` — the HTLC hash for blob `i` |
-| `merkleRootHex` | document tree root over the leaves `(blobHashHex_i, paymentHashHex_i, iv_i)`, bound to the blob count (`Document.rootHex`; see the BIP) |
-| plaintext chunk | `chunkBytes - 16` so the ciphertext blob still fits one `P2P_FILE_SEND` |
+### Public listing
+`Document#inventoryItem` / `Peer#_sealedBlobInventoryItems` list a sealed
+document as `{ id, size, blobTotal, rateSats, sealed: true, exchange: 1 }`,
+plus `creditRateSats` / `paymentModes` when the seller offers credit. No blob
+hash, payment hash, IV, or root is ever listed. A seller refuses to send a
+sealed document's stored ciphertext, keys, quotes, or batches
+(`_sendP2pFileSendToPeer` emits `documentRequestRefused`): it is sold only
+through an exchange. Priced documents published with `_publishDocument` are
+sealed and listed the same way and are no longer announced with content
+hashes.
 
-### Convergent sealing and de-duplication
-Segmentation is fixed-size and automatic (no content detection). With convergent keys the same plaintext chunk seals to the same ciphertext, `blobHashHex`, and `paymentHashHex` for **every** seller and every document, so overlaps de-duplicate by construction:
+### Negotiated exchange (`types/documentExchange.js`)
+One exchange is one private sale of up to `MAX_EXCHANGE_BLOBS` (128) blobs
+between two directly connected peers, carried by the directed frames
+`DOCUMENT_EXCHANGE` (signed bodies) and `DOCUMENT_EXCHANGE_BLOB` (raw
+ciphertext). Relayed or onion-peeled copies are dropped, and a body's signer
+must be the AMP author.
 
-- **One tree per file.** A convergent document is published under its `merkleRootHex`; a custom `documentId` is kept only as a local label. Two sellers of the same file list the same root, and `DocumentBook` plans one multi-seller purchase across them.
-- **One purchase per chunk.** A chunk is identified by `(blobHashHex, paymentHashHex)`. An opened convergent chunk is kept in the Peer's held store (`maxHeldChunkBytes`, `PEER_MAX_HELD_CHUNK_BYTES`, oldest evicted first). `Peer#heldChunk` / `adoptHeldChunk` open a matching chunk of any other document from there, and `services/market.js` skips buying it (`_openHeld`) and counts a chunk as covered across document ids.
-- **A blob that repeats inside one document** (`_usesSingleKey`) is bought and revealed once.
-- **Scoped convergence.** `convergenceSecret` (32-byte `SHA256` of what is given) makes the keys a function of the secret too: only holders of the secret (a community) de-duplicate with each other, which blunts confirmation-of-file guesses by outsiders. Public convergence lets anyone who has a file test whether a given tree is that file; use `private: true` when that matters.
+| Step | Body | What it carries |
+|------|------|-----------------|
+| 1 buyer | `DocumentExchangeOpen` | exchange id, document id, blob indices, `maxSats`, rail (`htlc` / `channel` / `credit` / `free`), buyer key, expiry |
+| 2 seller | `DocumentExchangeTerms` + blobs | fresh secret `S`; `K'_i = HKDF(S, exchangeId, i)`; per blob: size, `SHA256(C'_i)`, IV; price; `paymentHash = SHA256(S)` |
+| 3 buyer | (holds every committed `C'_i`) | `documentExchangeDelivered`: pay now |
+| 4 buyer | `DocumentExchangeFunded` | txid / vout, or channel + HTLC id, or credit ref |
+| 5 seller | `DocumentExchangeReveal` (or claim witness / channel fulfil) | `S`; the buyer opens every blob (`documentExchangeComplete`) |
 
-### Seed after download
-A buyer that opened a whole convergent tree keeps its leaf record (hashes, IVs, sizes; at most 256 trees) and can sell the **same** tree from the held chunks: `Peer#seedableDocument(id)` / `Peer#seedDocument(id, { rateSats, creditRateSats, creditLimitSats })` rebuild the `Document` with `Document.fromRecord` + `acceptBytes` + `setKey` and call `publishSealedDocument` — nothing is resealed and the root, chunks, and payment hashes are unchanged. `documentReceived` carries `seedable: true`; `Market({ seed: { rateSats, … } })` seeds every such download automatically (`seeded` event). A chunk evicted from the held store makes `seedDocument` fail (`no longer held`); resealing the plaintext gives the same tree under public convergence. The Hub's document-market republish (`republishWithMarkup`) seeds a received convergent tree this way instead of resealing it.
+Bodies are BIP-340 signed under `Fabric/DocumentExchange`. A blob that does
+not open under the revealed `S` is a fraud proof
+(`DocumentExchange.verifyFraud`: signed terms + `S` + ciphertext). Peer API:
+`openDocumentExchange`, `fundDocumentExchange`, `payDocumentExchange`,
+`openDocumentExchangeWithSecret`, `revealDocumentExchange`,
+`canFundDocumentExchange` (all ciphertext held and terms unexpired: check
+before committing funds), `confirmDocumentExchangeCredit` (or the
+`sealedBlobCreditSettled(ref)` setting: a credit exchange completes only when
+the seller's ledger shows the transfer),
+`documentExchangePreimage(paymentHash, { amountSats })` (for a channel host's
+`preimageFor` or an L1 claim), `listDocumentExchanges`. Open exchanges are
+capped (`documentExchanges.maxOpen` 256, `maxPerPeer` 16).
 
-### Pay after verify (credit rail)
-Convergent chunks let a seeder earn per chunk with **no HTLC and no 716-sat floor**: the seller reveals `K_i` first, the buyer checks it opens the committed blob, then pays with a channel balance transfer.
+### Buyer agent (`services/market.js`)
+A want is planned against hash-free listings: the best-ranked seller, and the
+blobs still needed. Each run of up to 128 blobs is one session = one
+exchange. Nothing is paid before `documentExchangeDelivered`; then the
+session builds the L1 HTLC from the terms (claim key = the terms' signer,
+which must be the listing's signer) and funds it through `pay`, or offers a
+channel HTLC, or (credit) waits for the secret and pays by channel transfer
+naming the exchange. Budget buckets, funding-unknown handling, refunds,
+claim observation, and channel settlement work as before. Opened blobs are
+kept in memory and emitted as `documentAssembled` once the document is whole.
+A seller that refuses or fails is skipped for that want.
 
-1. Seller `publishSealedDocument(doc, { rateSats, creditRateSats, creditLimitSats })` (convergent documents only — a private document's key is paid for before it is revealed). Inventory items add `creditRateSats` and `paymentModes: ['htlc', 'credit']`.
-2. Buyer `DocumentRequest { document, blobIndex, contentHashHex, credit: true, creditRef }` (`Peer#requestDocument(id, peer, { credit: true, creditRef })`). The seller decides in `settings.sealedBlobCredit(request)` — typically `(r) => channelBook.extendCredit(r)`, which needs an open channel with the buyer whose balance covers the amount above its reserve, a fresh `ref`, and the outstanding total within `creditLimitSats`. On yes it sends the frame and the key at once (`documentBlobCredit` event either way).
-3. Buyer `services/market.js` picks the credit rail when it is cheaper (or equal) and an open channel to that seller can pay it on top of credit already outstanding (`settings.credit`, default on). The budget stays **reserved** until the blob opens from that seller's key; then `ChannelBook#transfer(channelId, amountSats, creditRef)` pays it (`creditTransferred`) and the budget moves to spent. A key that does not open the blob is **never paid** (fraud; that seller is not asked for it again); a busy channel round retries on `tick` (`settling`).
-4. Seller `ChannelBook` applies a transfer naming the ref once it is final (`transferReceived`, `creditSettled`); `outstanding(channelId)` is what a buyer still owes. The seller's exposure is at most `creditLimitSats` per channel, and cutting credit off is its remedy.
+What an exchange proves is that the committed ciphertext opens under the
+paid-for secret, not that the plaintext is the requested document (listings
+carry no content hash). Pin one from a source you trust,
+`market.want(id, { sha256Hex })`: an assembled document that does not match
+is dropped (never stored), its sellers penalized (`wrong-document`), and the
+want is planned again without them (`documentRejected`).
 
-A one-blob document is indistinguishable from any other blob. The wire carries **hashes, public keys, and signatures only**:
+A credit-only listing (credit rate, no base rate) is priced, not free: the
+free rail is refused, HTLC and channel opens are refused, and a credit open
+priced above the buyer's `maxSats` is refused before the seller's credit
+policy runs (nothing is reserved).
 
-- `Document#record()` / `Document#inventoryItem()` have no `name`, `mime`, `url`, or `title`; each inventory blob's `contentHashHex` is `paymentHashHex_i`, so the existing `DocumentBook` builds one HTLC per blob and a **multi-seller** plan.
-- `DocumentPublish` envelope is unchanged (`whitelistedDocumentFields` still has `name` / `mime` / `size`); publishers fill `name` with the blob hash and `mime` with `application/octet-stream` (already the defaults). Applications must not copy titles back into the envelope.
-- Human-readable metadata lives in a **manifest blob**: `Document.encodeManifest({ title, url, mime, merkleRootHex, … })` → canonical JSON → sealed as its own one-blob `Document` and bought like any other chunk (`Document.decodeManifest` on the buyer). The content tree's root inside the manifest is what links the two.
-
-Wire path (no new opcodes):
-
-1. Seller `peer.publishSealedDocument(doc, { rateSats })` — registry `documentSealedBlobs[documentId]`; inventory (`P2P_INVENTORY_RESPONSE`) lists `perBlob: true` items, honoring `maxSats` / `blobHashHex` / `merkleRootHex` selectors.
-2. Buyer `DocumentRequest { document, blobIndex: i, contentHashHex: paymentHashHex_i }` after settling that blob (`authorizeDocumentKeyReveal` keyed `documentId|paymentHashHex_i` on the seller — same gate as whole-document reveals; hash echo alone never unlocks).
-3. Seller `P2P_FILE_SEND` frame for blob `i` (`sealed: true, perBlob: true, paymentHashHex, iv`) then **one existing `DocumentContentKeyReveal` per blob** (`object.blobIndex`, `object.blobHashHex` added to the same body).
-4. Buyer `Peer` keeps `pendingSealedBlobs[documentId|merkleRootHex]`, opens each blob on its reveal (`documentBlobOpened`) — or with a key learned on a payment channel (`openSealedBlobWithKey`, `sealedBlobKeyForPaymentHash`) — and emits `documentReceived` / `documentOpened` once all blobs open and the Tree root matches. `Document.fromRecord(record)` + `acceptBytes` / `openBlob` do the same outside a Peer (Hub, GoonCitizen, Passport).
-
-Reassembly rules (the first frame never dictates the shape): every per-blob frame must carry a 64-hex `merkleRootHex` and a sane `blobTotal` (≤ `PEER_MAX_SEALED_BLOB_PARTS`); frames whose root / total differ from the row already being assembled, or from what `blobTransfers.expectTransfer` registered for the purchase, are rejected; a row may collect parts from several sellers (swarm plans), so origin is recorded per part rather than locked per row; an index already held with a different `blobHashHex` is never overwritten; rows are capped by count (`PEER_MAX_PENDING_SEALED_DELIVERIES`), by total held frame bytes (`PEER_MAX_PENDING_SEALED_BYTES`), and expire after `PEER_PENDING_SEALED_TTL_MS`. Each held part keeps the raw signed `P2P_FILE_SEND` frame (exposed as `frameHex`) so a `wrong-bytes` fraud proof can cite the seller's own signature. On the buying side, `Book#pickBest` / `pickBlobPlan` filter listed offers by the wanted `merkleRootHex` (or lock to the first pick's root) so a plan never mixes blobs from two trees.
-
-Presentation: `Document#compile([env, ui])` still emits the Jade fragment `extends <env> / block body / <ui>(state="<id>") {{state}}`; `@fabric/http` `components/document.js` (`fabric-document`) renders the hash-only record plus ranked offers, and only shows manifest / content client-side after the keys are held.
+Persistence: exchanges live in Peer memory. Hosts persist
+`Peer#exportDocumentExchanges()` (sensitive: seller secrets, buyer
+ciphertexts) beside `Market#export()` and restore it with
+`importDocumentExchanges`; otherwise a buyer that restarts after funding keeps
+its HTLC but loses the ciphertext the revealed secret would open. Opened blobs
+waiting for the rest of a document are memory-only too and are bought again
+after a restart. Multi-seller splitting of one document is not done yet.
 
 ## Simulator
 The simulator is a local tree, `tests/simulator`, and is not part of this
@@ -215,7 +265,8 @@ node tests/simulator/run.js --scenario document-swarm
 
 ## Shared modules (`@fabric/core/functions`)
 - `types/htlc.js` — P2TR HTLC + claim-preimage extract + refund maturity + offer validation
-- `types/document.js` — AES-GCM content key (convergent `convergentKey` / `convergentIv`, or random) + sealed sale + `openWithClaimPreimage`
+- `types/document.js` — random AES-GCM blob keys, sealed blob tree, public listing (`inventoryItem`)
+- `types/documentExchange.js` — negotiated per-buyer exchange: re-keying, signed bodies, fraud proof, buyer / seller state machines
 - `types/document.js` — split / tree / reassemble statics; `types/documentBlobTransferBook.js` — buyer `DocumentBlobTransferBook`
 - `types/documentBook.js` — ranked offer book, purchase sessions, private request relay, inventory paging
 - `documentPaymentHash.js` — single `contentHashHex` resolver (sealed / envelope / blob)
@@ -246,7 +297,7 @@ Per-chunk settlement moves off-chain while L1 stays the funding/exit rail. The d
 - **Revocation** — per-commitment secrets `Channel.commitmentSecret(seed, n)` (SHA-256 chain over a per-channel seed derived from the channel key; shachain compaction is out of scope), points `secret·G`, and the BOLT 3 revocation key `Channel.revocationPubkey(basepoint = counterparty key, point)` / `Channel.revocationPrivkey`. The update round is **proposal → reply (+ inline `revoke` of the replier's state n−1) → `ChannelRevoke` n−1**; `receive()` refuses state n+1 until state n−1 is revoked by the counterparty, so revocation cannot be withheld, and refuses any proposal whose balances do not follow from the previous state (HTLCs added only by the proposer from its own balance, removed only through a settlement it can prove, fee deltas paid by the funder within negotiated bounds). Open is three messages (`ChannelOpen` → `ChannelCommitment` #0 → ack) because the funder cannot sign the counterparty's commitment before learning its first point.
 - **Justice** — `Session.observe(txHex, { inclusion })` classifies a funding spend as our latest, their latest, or a **stale** (revoked) commitment; stale yields `Channel.prepareJusticeSpend` (one transaction sweeping their `toLocal` and every HTLC output through the `revocation` leaves, signed with the derived revocation key; output indexes come from the built PSBT, and each swept script is checked against the broadcast transaction) plus a `FraudProof` of kind **`stale-commitment`** (the offender's own signed `ChannelRevoke` naming the commitment txid, the broadcast transaction, and a `BitcoinTxInclusion` SPV artifact when the host supplied the block). HTLC spends are scanned for preimages (`Channel.harvestPreimages`). `ChannelBook#onBlock({ height, txHexes, blockHeaderHex, txids })` is the host hook (Hub `services/market.js#onBitcoinBlock` fetches `getblock(tip, 2)` + the raw header from the ZMQ block handler; GoonCitizen `MarketManager#onBitcoinBlock` accepts the same fields from its host). The broadcast of those penalties is the node's watchtower (`services/watchtower.js`): on each revoke, `ChannelSession#penaltyFilings` signs one justice transaction per output and the node files them, encrypted under the commitment txid. `Bitcoin` scans the block and the mempool and broadcasts a filing that decrypts. The same store accepts a `WatchtowerAppointment` from a client already registered with the node (its own key, a current Passport session, or a registered Fabric peer). Live `observe` still publishes the fraud proof and learns preimages. The host also broadcasts the book's own `forceClose`, `claimHtlc`, and `timeoutHtlc` actions.
 - **Chain time** — sessions are `pending` until the funding tx has `minFundingConfirmations` (1 regtest/signet, else 3; Book `confirmations` cache fed by the host); every HTLC must satisfy `tip + minCltvDelta ≤ expireAfter ≤ funding.expireAfter − toSelfDelay − closeMarginBlocks`; `Session.tick(tip)` auto-fails expired received HTLCs and flags expired offered ones for on-chain timeout; when the host's tip is unknown or older than `staleTipMs` (60 min) no new HTLC is accepted (time-dilation guard). `ChannelBook` **always** wires `tipHeight` into its sessions, and a sender-side `ChannelHtlcFail` (or our own `failHtlc`) is refused while the tip is unknown — "no chain view" is never read as "already expired".
-- **Seller-fulfills** — the party that *sells* a blob holds `K_i`, so it settles the HTLC: `ChannelBook({ preimageFor })` (`types/channelBook`) (hosts pass `Peer#sealedBlobPreimageForPaymentHash`) fulfills a received HTLC the moment it is committed and the round is quiet; the buyer learns `K_i` from the `ChannelHtlcFulfill` (`Book` events `htlcCommitted` / `htlcFulfilled` / `htlcSettled`, payload includes `preimageHex`) and opens the held ciphertext with `Peer#openSealedBlobWithKey`. No `DocumentContentKeyReveal` is needed on the channel rail and the key is never handed over before the HTLC is settled. A per-buyer quote that a fully paying HTLC was checked against is pinned until the host calls `Peer#settleSealedBlobQuote(paymentHashHex)` on `htlcSettled` (or `sealedBlobFundedRetentionMs`, default 7 days, passes), so expiry or eviction never drops a secret an open HTLC still needs; when funded quotes fill `maxSealedBlobQuotes`, new quotes are refused.
+- **Seller-fulfills** — the party that holds the preimage settles the HTLC: `ChannelBook({ preimageFor })` (`types/channelBook`) fulfills a received HTLC the moment it is committed and the round is quiet; the buyer learns the preimage from the `ChannelHtlcFulfill` (`Book` events `htlcCommitted` / `htlcFulfilled` / `htlcSettled`, payload includes `preimageHex`). Sealed document keys are never released this way: on the channel rail they travel inside a document exchange (`Peer#openDocumentExchange`), wrapped for that buyer.
 - **Balance transfers** — `Session#transfer({ amountSats, ref })` proposes a commitment that moves `amountSats` from the proposer's balance to the counterparty with no HTLC (`ChannelCommitment` body `transfer: { amountSats, ref }`). The receiver refuses one whose balances do not follow, that changes HTLCs or fees, or that leaves the proposer under `channelReserveSats`; a ref already paid is refused by the sender. A received transfer is final once the proposer revoked the state before it; `ChannelBook` then emits `transferReceived` and settles the matching credit. `ChannelBook#transfer(counterparty, amountSats, ref)` proposes and publishes; `extendCredit` / `outstanding` / `listCredits` are the seller's credit ledger (exported with the book). Outputs under `BITCOIN_DUST_SATS` are trimmed from commitments, so small balances live in the counterparty's output until they grow.
 - **Limits** — policy negotiated at `ChannelOpen`, stricter value wins (`Channel.negotiatePolicy`): `maxAcceptedHtlcs` (30), `maxHtlcValueInFlightSats`, `htlcMinimumSats` (716 floor, `HTLC_MINIMUM_SATS`), `channelReserveSats` (1 % of capacity, min dust), commitment fee bounds (`updateFee` within `[minCommitFeeSats, maxCommitFeeSats]`, funder pays). Duplicate payment hashes in flight are rejected (wormhole / replay).
 - **Forwarding** — `Channel.planRoute` + `Channel.checkForward` (fee, CLTV delta, same payment hash) and `ChannelBook#forward(upstream, htlcId, downstream, policy)`: offers the downstream HTLC with `forwardOf` and links the legs so a downstream fulfil/fail propagates upstream automatically.

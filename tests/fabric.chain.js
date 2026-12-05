@@ -409,6 +409,102 @@ describe('@fabric/core/types/chain', function () {
       });
       await assert.rejects(() => easy.append(loose), /proof of work not met|does not commit/);
       assert.strictEqual(chain.chainwork, proof.toString(10));
+      const squat = {
+        id: parsed.blockHash,
+        data: { patches: [{ op: 'add', path: '/paid', value: 1 }] }
+      };
+      await assert.rejects(() => chain.append(squat), /does not commit to this block|header already counted/);
+      assert.strictEqual(chain.document().content.paid, undefined);
+      const early = new Chain({ network: 'mainnet' });
+      await assert.rejects(() => early.append(squat), /does not commit to this block/);
+      await early.append({ tip: parsed.blockHash, hash: parsed.blockHash, height: 1, tx: [] });
+      await early.append(block);
+      assert.strictEqual(early.tip, parsed.blockHash);
+      assert.strictEqual(early.chainwork, proof.toString(10));
+      assert.strictEqual(early.document().content.paid, undefined);
+      // Constructor coerces non-objects to {}, so plant them after build to
+      // cover `_boundProofOfWork`'s non-object branch.
+      for (const data of ['payload', 7, true]) {
+        const typed = new Block({
+          id: parsed.blockHash,
+          parent: null,
+          merkleRoot: parsed.merkleRootHex,
+          bits: parsed.bits,
+          nonce: parsed.nonce,
+          timestamp: parsed.time,
+          version: parsed.version,
+          headerHex: hex,
+          data: {}
+        });
+        typed._state.data = data;
+        assert.strictEqual(typed.validate({
+          consensus: 'pow',
+          bits: parsed.bits,
+          headerHex: hex
+        }).ok, false);
+        const fresh = new Chain({ network: 'mainnet' });
+        await assert.rejects(() => fresh.append(typed), /does not commit to this block/);
+        assert.strictEqual(fresh.chainwork, '0');
+      }
+    });
+
+    it('replays recorded playnet and apply() blocks whose id is their own content id', async function () {
+      const source = new Chain({});
+      const played = await source.generateBlock();
+      const applied = source.apply([{ op: 'add', path: '/replayed', value: 1 }]).block;
+      const replay = new Chain({});
+      await replay.append(Block.fromRecord(played.toRecord()));
+      await replay.append(JSON.parse(JSON.stringify(applied.toRecord())));
+      assert.strictEqual(replay.blocks.length, 2);
+      assert.strictEqual(replay.tip, applied.id);
+      const forged = Object.assign(applied.toRecord(), { id: 'ab'.repeat(32) });
+      await assert.rejects(() => new Chain({}).append(forged), /does not commit to this block/);
+    });
+
+    it('refuses a recorded block whose payload changed under its original id', async function () {
+      const source = new Chain({});
+      const played = await source.generateBlock();
+      const applied = source.apply([{ op: 'add', path: '/paid', value: false }]).block;
+      // A playnet id covers only { parent, transactions }: added patches are not vouched for.
+      const padded = played.toRecord();
+      padded.data = { patches: [{ op: 'add', path: '/paid', value: true }] };
+      await assert.rejects(() => new Chain({}).append(padded), /does not commit to this block/);
+      // An apply() record whose patches changed no longer matches its digest.
+      const edited = JSON.parse(JSON.stringify(applied.toRecord()));
+      edited.data.patches[0].value = true;
+      await assert.rejects(() => new Chain({}).append(edited), /does not commit to this block/);
+      // Unchanged records still replay, and the folded state is the original.
+      const replay = new Chain({});
+      await replay.append(played.toRecord());
+      await replay.append(applied.toRecord());
+      assert.strictEqual(replay.document().content.paid, false);
+    });
+
+    it('mines after apply() or a playnet block on a fresh chain', async function () {
+      const afterApply = new Chain({ bits: 0x207fffff });
+      afterApply.apply([{ op: 'add', path: '/x', value: 1 }]);
+      const first = await afterApply.generateBlock();
+      const second = await afterApply.generateBlock();
+      assert.strictEqual(first.parent, null);
+      assert.strictEqual(second.parent, first.id);
+      assert.strictEqual(afterApply.tip, second.id);
+
+      const afterPlaynet = new Chain({});
+      const played = await afterPlaynet.generateBlock();
+      afterPlaynet.settings.bits = 0x207fffff;
+      const mined = await afterPlaynet.generateBlock();
+      assert.strictEqual(mined.parent, played.id);
+      assert.strictEqual(afterPlaynet.tip, mined.id);
+    });
+
+    it('builds non-header blocks on the ledger tip after a proven header', async function () {
+      const chain = new Chain({ bits: 0x207fffff });
+      const header = await chain.generateBlock();
+      chain.settings.bits = null;
+      const [a, b] = await chain.generateBlocks(2);
+      assert.strictEqual(a.parent, header.id);
+      assert.strictEqual(b.parent, a.id);
+      assert.strictEqual(chain.tip, header.id);
     });
 
     it('mines a compact target with the bitcoin header check', async function () {

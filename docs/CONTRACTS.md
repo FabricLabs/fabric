@@ -18,7 +18,7 @@ Interfaces are named capability surfaces — not mutually exclusive types:
 
 | Interface (examples) | What peers expect | Typical tools |
 |----------------------|-------------------|---------------|
-| Payment / escrow | Hashlock / timelock / invoice settlement | HTLC builders, `/buy`, `/confirm`, `/claimwatch`, `/refund` |
+| Payment / escrow | Hashlock / timelock / invoice settlement | HTLC builders, `/buy`, `/confirm`, `/refund` |
 | Document exchange | Offers, sealed delivery, purchase sessions | `/offers`, `/inventory`, blob plans |
 | Crowdfund / federation | Threshold funding, validator rounds | Hub crowdfunds, Beacon federation |
 | Federated settlement | Explicit reserve, tip-bound vault spend | [FEDERATED_SETTLEMENT.md](FEDERATED_SETTLEMENT.md) |

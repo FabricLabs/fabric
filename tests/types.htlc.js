@@ -199,6 +199,15 @@ describe('types/htlc', function () {
     assert.strictEqual(Htlc.fundingHints({ paymentAddress: htlc.address, amountSats: 0 }).bitcoinUri, '');
   });
 
+  it('requires a 32-byte preimage before hashing (OP_SIZE 32 OP_EQUALVERIFY)', function () {
+    const htlc = new Htlc(settings);
+    const chunks = bitcoin.script.decompile(htlc.claimScript);
+    assert.strictEqual(chunks[0], bitcoin.opcodes.OP_SIZE);
+    assert.strictEqual(bitcoin.script.number.decode(Buffer.from(chunks[1])), 32);
+    assert.strictEqual(chunks[2], bitcoin.opcodes.OP_EQUALVERIFY);
+    assert.strictEqual(chunks[3], bitcoin.opcodes.OP_SHA256);
+  });
+
   it('maps bare "test" to mainnet, never regtest', function () {
     assert.strictEqual(networkForFabricName('test'), bitcoin.networks.bitcoin);
     assert.strictEqual(new Htlc(Object.assign({}, settings, { network: 'test' })).address, vectors.networks.mainnet.address);
