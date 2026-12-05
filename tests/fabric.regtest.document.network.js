@@ -232,7 +232,16 @@ describe('local Fabric network document exchange on its own regtest', function (
     const archivePub = seller.publishSealedDocument(archiveDoc, { rateSats: 0, documentId: 'files/archive' });
     assert.strictEqual(postcardPub.ok, true, postcardPub.error);
     assert.strictEqual(archivePub.ok, true, archivePub.error);
-    assert.strictEqual(seller.settings.sealedBlobPaymentMode, 'private');
+    // Sealed listings always use random per-blob keys (the old
+    // `sealedBlobPaymentMode` setting is gone). Keys stay in
+    // `_sealedBlobSecrets`, not in the catalog record.
+    assert.ok(postcardDoc.sealed && archiveDoc.sealed);
+    assert.ok(seller._sealedBlobSecrets.has('cards/postcard'));
+    assert.ok(seller._sealedBlobSecrets.has('files/archive'));
+    assert.strictEqual(
+      seller._state.content.documentSealedBlobs['cards/postcard'].record.blobs[0].key,
+      undefined
+    );
 
     await waitFor(() => published.some((row) => row[0] === 'relay' && row[1] === 'notes/readme' && row[2] === 'canonical'), 10000, 'relay missed the note');
     await waitFor(() => published.some((row) => row[0] === 'buyer' && row[1] === 'notes/readme' && row[2] === 'canonical'), 10000, 'buyer missed the note');

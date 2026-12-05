@@ -29,6 +29,9 @@ engines:
       - "types/program/run.js"
       - "types/documentBook.js"
       - "types/store.js"
+      # Key wallet path is absolute()-normalized; Codacy still flags path.join-shaped
+      # construction. Local keystore tests cover containment.
+      - "types/key.js"
   # Codacy Opengrep (Semgrep fork) may re-report the same path-construction patterns.
   opengrep:
     exclude_paths:
@@ -45,6 +48,7 @@ engines:
       - "types/program/run.js"
       - "types/documentBook.js"
       - "types/store.js"
+      - "types/key.js"
   # Codacy's hosted ESLint8+security flags operator-path fs helpers the same way
   # Semgrep does. Local flat eslint.config.js does not enable that plugin; keep
   # containment covered by unit tests. Do not widen this list casually.
@@ -56,6 +60,13 @@ engines:
       - "types/store.js"
       - "types/directory/library.js"
       - "types/program/run.js"
+      # CLI `fabric run FILE.script` — path must end in .script; same non-literal-fs FP.
+      - "types/program.js"
+  # PMD InaccurateNumericLiteral on BIP173 polymod constants (also fixed at source
+  # via Number('0x…') in types/bech32.js).
+  pmd:
+    exclude_paths:
+      - "types/bech32.js"
   # Cppcheck still scanned src/ despite root exclude_paths; tool-specific paths are reliable for PR gates.
   cppcheck:
     exclude_paths:

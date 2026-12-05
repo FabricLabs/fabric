@@ -5,6 +5,7 @@ const { tryParsePersistedJson } = require('../functions/wireJson');
 const { randomUnit } = require('../functions/bytes');
 
 // Dependencies
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
@@ -136,12 +137,15 @@ function decodePersisted (raw) {
 
 /**
  * Whether two stored secret values are the same bytes (hex text or Buffer).
+ * Length is compared first; equal-length buffers use timingSafeEqual.
  * @private
  */
 function sameStoredValue (a, b) {
-  if (a == null || b == null) return false;
-  const bytes = (v) => (Buffer.isBuffer(v) ? v : Buffer.from(String(v), 'utf8'));
-  return bytes(a).equals(bytes(b));
+  if (a === undefined || a === null || b === undefined || b === null) return false;
+  const left = Buffer.isBuffer(a) ? a : Buffer.from(String(a), 'utf8');
+  const right = Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8');
+  if (left.length !== right.length) return false;
+  return crypto.timingSafeEqual(left, right);
 }
 
 /**
@@ -791,7 +795,7 @@ class Store extends Actor {
       if (!Object.prototype.hasOwnProperty.call(node, tokens[i])) {
         return this._persistedParentError(tokens, i, path);
       }
-      node = node[tokens[i]];
+      node = ownProperty(node, tokens[i]);
     }
     if (node === null || typeof node !== 'object') return beneath;
     if (Array.isArray(node) && tokens.length && !isArrayIndex(tokens[tokens.length - 1])) return `${path} names a non-index key under an array`;
@@ -821,7 +825,7 @@ class Store extends Actor {
       if (!Object.prototype.hasOwnProperty.call(node, tokens[i])) {
         return this._persistedParentError(tokens, i, path, { scalar: false });
       }
-      node = node[tokens[i]];
+      node = ownProperty(node, tokens[i]);
     }
     return null;
   }

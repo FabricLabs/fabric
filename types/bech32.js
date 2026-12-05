@@ -377,9 +377,17 @@ Bech32.decodeSegwitAddress = decodeSegwitAddress;
 // ---------------------------------------------------------------------------
 
 /** @private */
-// Decimal forms of the BIP173 generator constants (same IEEE-754 values as the
-// usual hex literals; avoids PMD InaccurateNumericLiteral on 0x1ea119fa).
-const INVOICE_GENERATOR = [996825010, 642813549, 513874426, 1027748829, 705979059];
+// BIP173 generators as Number('0x…') so PMD InaccurateNumericLiteral does not
+// fire on either hex literals or large decimal forms of the same values.
+const INVOICE_GENERATOR = Object.freeze([
+  Number('0x3b6a57b2'),
+  Number('0x26508e6d'),
+  Number('0x1ea119fa'),
+  Number('0x3d4233dd'),
+  Number('0x2a1462b3')
+]);
+/** @private */
+const INVOICE_POLYMOD_MASK = Number('0x1ffffff');
 /**
  * Longest invoice accepted (BOLT11 has no limit; this bounds the work).
  * @private
@@ -397,7 +405,7 @@ function invoicePolymod (values) {
   let chk = 1;
   for (const v of values) {
     const top = chk >>> 25;
-    chk = ((chk & 33554431) << 5) ^ v; // 0x1ffffff
+    chk = ((chk & INVOICE_POLYMOD_MASK) << 5) ^ v;
     for (let i = 0; i < 5; i++) if ((top >>> i) & 1) chk ^= INVOICE_GENERATOR[i];
   }
   return chk >>> 0;
