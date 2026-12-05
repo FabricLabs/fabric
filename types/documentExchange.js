@@ -1020,12 +1020,15 @@ class DocumentExchange extends EventEmitter {
 
   /**
    * Seller: resend ciphertexts a connection refused. On the free rail the
-   * secret follows once every blob has gone out.
+   * secret follows once every blob has gone out. A credit exchange that
+   * revealed (or completed) with a blob still unsent resends only the blob:
+   * no second reveal, and its settlement state does not change.
    * @returns {{ ok: boolean, undelivered: (number[]|undefined), error: (string|undefined) }}
    */
   redeliver () {
     if (this.role !== 'seller') return fail('only a seller delivers');
-    if (!['quoted', 'funded'].includes(this._state.status) && !(this._state.status === 'complete' && this._undelivered && this._undelivered.length)) {
+    const pendingAfterReveal = ['revealed', 'complete'].includes(this._state.status) && this._undelivered && this._undelivered.length;
+    if (!['quoted', 'funded'].includes(this._state.status) && !pendingAfterReveal) {
       return fail(`cannot deliver while ${this._state.status}`);
     }
     const pending = (this._undelivered || []).map((d) => ({ exchangeId: d.exchangeId, index: d.index, ciphertext: d.ciphertext }));
@@ -1204,7 +1207,10 @@ class DocumentExchange extends EventEmitter {
       ciphertexts: [...this._state.ciphertexts.entries()].map(([index, ct]) => ({ index, ciphertext: ct.toString('hex') })),
       fraud: this._state.fraud,
       reason: this._state.reason,
-      history: this._state.history.slice()
+      history: this._state.history.slice(),
+      // Seller: ciphertexts a connection refused, as sent (resealing would
+      // change the hashes the signed terms commit to).
+      undelivered: (this._undelivered || []).map((d) => ({ index: d.index, ciphertext: Buffer.from(d.ciphertext).toString('hex') }))
     };
   }
 
@@ -1232,6 +1238,13 @@ class DocumentExchange extends EventEmitter {
       reason: data.reason || null,
       history: Array.isArray(data.history) ? data.history.slice() : []
     });
+    if (data.role === 'seller' && Array.isArray(data.undelivered) && data.undelivered.length) {
+      const exchangeId = ex.exchangeId;
+      const blobs = ex._state.open && Array.isArray(ex._state.open.blobs) ? ex._state.open.blobs : [];
+      ex._undelivered = data.undelivered
+        .filter((d) => d && blobs.includes(Number(d.index)) && typeof d.ciphertext === 'string' && d.ciphertext.length > 0 && d.ciphertext.length % 2 === 0 && /^[0-9a-f]+$/i.test(d.ciphertext))
+        .map((d) => ({ exchangeId, index: Number(d.index), ciphertext: Buffer.from(d.ciphertext, 'hex') }));
+    }
     return ex;
   }
 

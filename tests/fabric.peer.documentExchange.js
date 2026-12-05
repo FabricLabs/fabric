@@ -108,6 +108,10 @@ describe('@fabric/core/types/peer negotiated blob exchange', function () {
     const opened = buyer.openDocumentExchange('seller', { documentId: 'doc', blobs, maxSats: 50 * blobs.length, rail: 'credit' });
     const done = await complete;
     assert.ok(Buffer.concat(done.blobs.map((b) => b.plaintext)).equals(plain));
+    // Completion names the terms' signer, so a listener can check the terms
+    // even when no delivered event came first.
+    assert.strictEqual(String(done.sellerPubkey).slice(-64), seller.key.pubkey.slice(2));
+    assert.strictEqual(done.priceSats, 50 * blobs.length);
     assert.strictEqual(decisions.length, 1);
     assert.strictEqual(decisions[0].ref, opened.exchangeId);
     assert.strictEqual(decisions[0].priceSats, 50 * blobs.length);

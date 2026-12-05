@@ -2890,7 +2890,7 @@ function keyedValueFits (kind, value) {
     case 'hex32':
       return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
     case 'hex':
-      return typeof value === 'string' && /^(?:[0-9a-f]{2})*$/.test(value);
+      return typeof value === 'string' && value.length % 2 === 0 && /^[0-9a-f]*$/.test(value);
     case 'base64':
       return typeof value === 'string' && Buffer.from(value, 'base64').toString('base64') === value;
     case 'json':

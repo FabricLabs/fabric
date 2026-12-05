@@ -169,7 +169,7 @@ function itemHex (item, scriptBytes) {
   return encodeStackValue(item).toString('hex');
 }
 
-const STACK_TAG = { null: 0, false: 1, true: 2, number: 3, string: 4, bytes: 5, array: 6, object: 7 };
+const STACK_TAG = { null: 0, false: 1, true: 2, number: 3, string: 4, bytes: 5, array: 6, object: 7, bigint: 8, utf16: 9 };
 const STACK_MAX_DEPTH = 64;
 
 /**
@@ -177,7 +177,11 @@ const STACK_MAX_DEPTH = 64;
  * fields: `u8` tag, then for numbers a `f64`, for strings (UTF-8) and bytes a
  * `u32` length and the payload, for arrays a `u32` count and each item, for
  * objects a `u32` count and each key (as a string, in sorted order) and value.
- * `undefined` and non-finite numbers encode as null.
+ * `undefined` and non-finite numbers encode as null. Two forms keep values
+ * apart that the others would merge: a bigint is its own tag with its
+ * decimal digits (never rounded to a double, never equal to a number), and a
+ * string with an unpaired surrogate, which UTF-8 cannot carry, is its own
+ * tag with its UTF-16 code units (big-endian).
  * @param {*} value
  * @param {number} [depth]
  * @returns {Buffer}
@@ -189,14 +193,23 @@ function encodeStackValue (value, depth = 0) {
   if (value == null) return tag(STACK_TAG.null);
   if (value === false) return tag(STACK_TAG.false);
   if (value === true) return tag(STACK_TAG.true);
-  if (typeof value === 'number' || typeof value === 'bigint') {
-    const n = Number(value);
+  if (typeof value === 'bigint') {
+    const b = Buffer.from(value.toString(10), 'ascii');
+    return Buffer.concat([tag(STACK_TAG.bigint), u32(b.length), b]);
+  }
+  if (typeof value === 'number') {
+    const n = value;
     if (!Number.isFinite(n)) return tag(STACK_TAG.null);
     const b = Buffer.alloc(8);
     b.writeDoubleBE(Object.is(n, -0) ? 0 : n);
     return Buffer.concat([tag(STACK_TAG.number), b]);
   }
   if (typeof value === 'string') {
+    if (!wellFormed(value)) {
+      const b = Buffer.alloc(value.length * 2);
+      for (let i = 0; i < value.length; i++) b.writeUInt16BE(value.charCodeAt(i), i * 2);
+      return Buffer.concat([tag(STACK_TAG.utf16), u32(b.length), b]);
+    }
     const b = Buffer.from(value, 'utf8');
     return Buffer.concat([tag(STACK_TAG.string), u32(b.length), b]);
   }
@@ -217,6 +230,27 @@ function encodeStackValue (value, depth = 0) {
     return Buffer.concat(parts);
   }
   return tag(STACK_TAG.null);
+}
+
+/**
+ * Whether a string has no unpaired surrogate (so UTF-8 encodes it losslessly).
+ * @param {string} s
+ * @returns {boolean}
+ * @private
+ */
+function wellFormed (s) {
+  if (typeof s.isWellFormed === 'function') return s.isWellFormed();
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const d = s.charCodeAt(i + 1);
+      if (!(d >= 0xdc00 && d <= 0xdfff)) return false;
+      i++;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**

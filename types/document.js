@@ -231,6 +231,28 @@ function normalizeChunkBytes (chunkBytes) {
   return DEFAULT_BLOB_CHUNK_BYTES;
 }
 
+/**
+ * Replace each run of ASCII control characters (U+0000–U+001F, U+007F) with one space.
+ * @param {string} raw
+ * @returns {string}
+ * @private
+ */
+function spaceAsciiControls (raw) {
+  let out = '';
+  let inControl = false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) {
+      if (!inControl) out += ' ';
+      inControl = true;
+    } else {
+      out += raw[i];
+      inControl = false;
+    }
+  }
+  return out;
+}
+
 class Document extends State {
   /**
    * Create a Document from a hash-only record (as received from the network)
@@ -1276,8 +1298,7 @@ const MIME_MAX = 128;
  * @private
  */
 function cleanText (value) {
-  return String(value || '')
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+  return spaceAsciiControls(String(value || ''))
     .trim()
     .replace(/\s+/g, ' ');
 }
@@ -1671,8 +1692,7 @@ const NOTE_MAX = 1024;
  * @private
  */
 function cleanText (value, max) {
-  return String(value == null ? '' : value)
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+  return spaceAsciiControls(String(value == null ? '' : value))
     .trim()
     .replace(/\s+/g, ' ')
     .slice(0, max);

@@ -227,24 +227,99 @@ describe('@fabric/core/types/peer document exchange: lightning rail', function (
     const opened = buyer.openDocumentExchange('seller', { documentId: 'doc', blobs, maxSats: 1e6, rail: 'lightning' });
     await delivered;
     const row = seller._exchangeRowById(opened.exchangeId);
-    // The buyer's payment settles at the seller's node, but the reveal frame is refused.
+    // The buyer's payment settles at the seller's node, but the buyer never
+    // sees the preimage (a lost payment result): only the reveal can open it.
+    const invoice = ln.invoices.get(row.exchange.paymentHashHex);
+    assert.strictEqual(invoice.status, 'unpaid');
+    invoice.status = 'paid';
+    invoice.amount_received_msat = invoice.amountMsat;
+    const buyerRow = buyer._documentExchanges.get(opened.exchangeId);
+    assert.strictEqual(buyerRow.exchange.status, 'delivered', 'the buyer holds no preimage');
+    // The reveal frame is refused.
     const write = seller.connections.buyer._writeFabric;
     seller.connections.buyer._writeFabric = () => false;
     const settledEvents = [];
     seller.on('documentExchangeLightningSettled', (ev) => settledEvents.push(ev));
-    const first = seller.settleDocumentExchangeLightning(opened.exchangeId);
-    assert.strictEqual(first.ok, true);
-    assert.strictEqual(first.settled, true);
-    assert.strictEqual(first.sent, false);
+    // The seller learns of the payment from its own node, not from a host call.
+    seller._checkDocumentExchangeLightning(row);
+    for (let i = 0; i < 10 && row.exchange.status !== 'complete'; i++) await tick();
     assert.strictEqual(row.exchange.status, 'complete');
+    assert.strictEqual(settledEvents.length, 1);
     assert.strictEqual(row.keep, true, 'kept for a resend');
+    assert.strictEqual(buyerRow.exchange.status, 'delivered', 'nothing reached the buyer');
     seller.connections.buyer._writeFabric = write;
     const complete = once(buyer, 'documentExchangeComplete');
     const again = seller.settleDocumentExchangeLightning(opened.exchangeId);
     assert.deepStrictEqual([again.ok, again.sent], [true, true]);
     await complete;
+    assert.strictEqual(buyerRow.exchange.status, 'complete', 'opened by the resent reveal');
     assert.strictEqual(settledEvents.length, 1, 'settled once');
     assert.strictEqual(row.keep, false);
+  });
+
+  it('keeps a refused reveal before settlement listeners run, and across a snapshot', async function () {
+    const ln = network();
+    const { buyer, seller } = lightningPair(ln);
+    const { blobs } = publish(seller);
+    const delivered = once(buyer, 'documentExchangeDelivered');
+    const opened = buyer.openDocumentExchange('seller', { documentId: 'doc', blobs, maxSats: 1e6, rail: 'lightning' });
+    await delivered;
+    const row = seller._exchangeRowById(opened.exchangeId);
+    seller.connections.buyer._writeFabric = () => false;
+    let keptAtEvent = null;
+    seller.on('documentExchangeLightningSettled', () => {
+      keptAtEvent = row.keep;
+      // A listener that starts other work runs the admission sweep.
+      seller._exchangeRoom('buyer');
+    });
+    seller.settleDocumentExchangeLightning(opened.exchangeId);
+    assert.strictEqual(keptAtEvent, true);
+    assert.strictEqual(seller._exchangeRowById(opened.exchangeId), row, 'the sweep left the row');
+    // A restart keeps the owed reveal and its retry flag.
+    const snapshot = seller.exportDocumentExchanges();
+    const saved = snapshot.exchanges.find((e) => e.state.status === 'complete');
+    assert.ok(saved, 'a settled row with an unsent reveal is saved');
+    assert.strictEqual(saved.keep, true);
+    const restarted = offline(documentExchangeLightning(ln.node()));
+    assert.strictEqual(restarted.importDocumentExchanges(JSON.parse(JSON.stringify(snapshot))), 1);
+    const restored = restarted._exchangeRowById(opened.exchangeId);
+    assert.strictEqual(restored.keep, true);
+    assert.strictEqual(restored.exchange.status, 'complete');
+    // Once resent, a finished row is no longer saved.
+    row.keep = false;
+    assert.strictEqual(seller.exportDocumentExchanges().exchanges.some((e) => e.state.status === 'complete'), false);
+  });
+
+  it('a reveal that opens the blobs while the node pays is the result, not an error', async function () {
+    for (const outcome of ['preimage', 'throws']) {
+      const ln = network();
+      const { buyer, seller } = lightningPair(ln);
+      const { blobs } = publish(seller);
+      const delivered = once(buyer, 'documentExchangeDelivered');
+      const opened = buyer.openDocumentExchange('seller', { documentId: 'doc', blobs, maxSats: 1e6, rail: 'lightning' });
+      await delivered;
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      const pay = buyer.settings.lightningPay;
+      buyer.settings.lightningPay = async (request) => {
+        const paid = await pay(request);
+        await gate;
+        if (outcome === 'throws') throw new Error('rpc timed out');
+        return paid;
+      };
+      const completions = [];
+      buyer.on('documentExchangeComplete', (ev) => completions.push(ev));
+      const paying = buyer.payDocumentExchangeLightning(opened.exchangeId);
+      // The seller's node sees the payment and reveals while the hook is pending.
+      for (let i = 0; i < 10 && !ln.invoices.get(seller._exchangeRowById(opened.exchangeId).exchange.paymentHashHex).status.includes('paid'); i++) await tick();
+      seller.settleDocumentExchangeLightning(opened.exchangeId);
+      for (let i = 0; i < 10 && !completions.length; i++) await tick();
+      assert.strictEqual(completions.length, 1, `${outcome}: opened by the reveal`);
+      release();
+      assert.deepStrictEqual(await paying, { ok: true, complete: true }, outcome);
+      await tick();
+      assert.strictEqual(completions.length, 1, `${outcome}: announced once`);
+    }
   });
 
   it('the buyer does not ask its node to pay a finished exchange', async function () {

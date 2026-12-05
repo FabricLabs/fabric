@@ -445,10 +445,16 @@ describe('functions/cliDocumentExchange exchange seller selection', function () 
 describe('functions/cliDocumentExchange exchange refund and confirm', function () {
   function withMarket (opts = {}) {
     const sessions = { 'ex-1': { settlementId: 'ex-1', documentId: 'doc', status: 'refund_pending' } };
+    const builds = [];
     const market = {
       settings: {},
+      builds,
       _state: { content: { sessions } },
-      buildRefund: async (id) => (opts.refused ? { ok: false, error: 'not mature' } : { ok: true, txid: 'aa'.repeat(32), txHex: '0200' }),
+      buildRefund: async (id, refundOpts) => {
+        builds.push({ id, opts: refundOpts });
+        if (opts.beforeBuild) await opts.beforeBuild(refundOpts);
+        return opts.refused ? { ok: false, error: 'not mature' } : { ok: true, txid: 'aa'.repeat(32), txHex: '0200' };
+      },
       confirm: (id, txid) => ({ settlementId: id, txid })
     };
     const exchange = new CliDocumentExchange({ getBitcoin: () => opts.bitcoin || null });
@@ -467,14 +473,35 @@ describe('functions/cliDocumentExchange exchange refund and confirm', function (
     const signed = await offline.exchange.refund('ex-1', 'bcrt1qdest', '250');
     assert.ok(signed.ok);
     assert.match(signed.message, /broadcast it yourself/);
-    assert.strictEqual(offline.market.settings.refundAddress, 'bcrt1qdest');
-    assert.strictEqual(offline.market.settings.refundFeeSats, 250);
+    // Each refund's destination and fee go to buildRefund, never into the shared settings.
+    assert.deepStrictEqual(offline.market.builds, [{ id: 'ex-1', opts: { destinationAddress: 'bcrt1qdest', feeSats: 250 } }]);
+    assert.strictEqual(offline.market.settings.refundAddress, undefined);
+    assert.strictEqual(offline.market.settings.refundFeeSats, undefined);
 
     const sent = [];
     const online = withMarket({ bitcoin: { _makeRPCRequest: async (m, p) => { sent.push([m, p]); return 'bb'.repeat(32); } } });
+    online.market._state.content.sessions['ex-1'].refund = { txid: 'aa'.repeat(32), broadcastAt: null };
     const broadcast = await online.exchange.refund('ex-1', 'bcrt1qdest');
     assert.match(broadcast.message, /Refund broadcast for ex-1/);
     assert.deepStrictEqual(sent, [['sendrawtransaction', ['0200']]]);
+    // Recorded on the session, where the market tick checks its confirmations.
+    const refund = online.market._state.content.sessions['ex-1'].refund;
+    assert.strictEqual(refund.txid, 'bb'.repeat(32));
+    assert.ok(Number.isFinite(refund.broadcastAt));
+
+    // Overlapping refunds each keep their own destination.
+    let releaseFirst;
+    const firstWaits = new Promise((resolve) => { releaseFirst = resolve; });
+    const overlap = withMarket({ beforeBuild: (o) => (o.destinationAddress === 'bcrt1qfirst' ? firstWaits : null) });
+    const first = overlap.exchange.refund('ex-1', 'bcrt1qfirst', '300');
+    const second = overlap.exchange.refund('ex-1', 'bcrt1qsecond', '400');
+    await second;
+    releaseFirst();
+    await first;
+    assert.deepStrictEqual(overlap.market.builds.map((b) => b.opts), [
+      { destinationAddress: 'bcrt1qfirst', feeSats: 300 },
+      { destinationAddress: 'bcrt1qsecond', feeSats: 400 }
+    ]);
 
     const failing = withMarket({ bitcoin: { _makeRPCRequest: async () => { throw new Error('rejected'); } } });
     assert.match((await failing.exchange.refund('ex-1', 'bcrt1qdest')).error, /refund broadcast failed: rejected/);

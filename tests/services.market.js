@@ -1100,5 +1100,127 @@ describe('services/market (delivered-terms and funding refusals)', function () {
     assert.strictEqual(plan.ok, false);
     assert.match(plan.error, /another blob count/);
   });
+
+  it('a deferred channel payment drops its funding mark and checks the terms deadline again', async function () {
+    let expired = false;
+    const row = { exchange: { fundingStarted: false, abort: () => {}, cancelFunding () { this.fundingStarted = false; return { ok: true }; } } };
+    const { market, session } = unit({
+      session: { rail: 'channel' },
+      peer: {
+        canFundDocumentExchange: () => (expired ? { ok: false, error: 'terms expired' } : { ok: true }),
+        beginDocumentExchangeFunding: () => { row.exchange.fundingStarted = true; return { ok: true }; }
+      }
+    });
+    market.peer._documentExchanges.set(session.exchangeId, row);
+    const offered = [];
+    market._settleOverChannel = () => ({ status: 'busy', reason: 'round in flight' });
+    await market._fund(session);
+    assert.strictEqual(session.status, 'channel_pending');
+    assert.strictEqual(row.exchange.fundingStarted, false, 'no HTLC: no funding mark');
+    // The terms expire while the channel is busy: the retry must not offer.
+    expired = true;
+    market._settleOverChannel = () => { offered.push(session.settlementId); return { status: 'offered' }; };
+    await market._fund(session);
+    assert.deepStrictEqual(offered, []);
+    assert.match(session.error, /cannot fund: terms expired/);
+  });
+
+  it('a stale delivery does not pay again after a payment timed out', async function () {
+    const gates = [];
+    const opens = [];
+    for (let i = 0; i < 2; i++) gates.push(new Promise((resolve) => opens.push(resolve)));
+    let calls = 0;
+    const m = exchangeMarket({ reveal: false, attach: { pay: async () => { calls++; throw new Error('timed out'); } } });
+    const fundingState = m.market._fundingState.bind(m.market);
+    m.market._fundingState = async (session) => {
+      const gate = gates.shift();
+      if (gate) await gate;
+      return fundingState(session);
+    };
+    m.market.want('doc');
+    await m.market.tick();
+    await flush();
+    const [session] = m.market.listSessions();
+    // A second handler starts its lookup before the first handler pays.
+    const stale = m.market._fund(session);
+    opens[0]();
+    await flush();
+    assert.strictEqual(session.status, 'funding_unknown');
+    opens[1]();
+    await stale;
+    await flush();
+    assert.strictEqual(calls, 1, 'paid once; reconciliation owns the rest');
+    assert.strictEqual(session.status, 'funding_unknown');
+  });
+
+  it('a reveal before the last ciphertext applies the signed price before credit settles', function () {
+    const { market, session } = unit({ session: { rail: 'credit' } });
+    market._state.content.reservedSats = 3 * P;
+    // No delivered event: the exchange completed on its last blob.
+    market._onExchangeComplete({ exchangeId: session.exchangeId, priceSats: 2 * P, sellerPubkey: SELLER, paymentHashHex: 'ab'.repeat(32), secretHex: 'cd'.repeat(32), blobs: [] });
+    assert.strictEqual(session.amountSats, 2 * P, 'pays the signed price, not the reservation');
+    assert.strictEqual(market._state.content.reservedSats, 2 * P);
+    assert.ok(session.deliveredAt);
+
+    const over = unit({ session: { rail: 'credit' } });
+    over.market._onExchangeComplete({ exchangeId: over.session.exchangeId, priceSats: 4 * P, sellerPubkey: SELLER, paymentHashHex: 'ab'.repeat(32), blobs: [{ index: 0, plaintext: Buffer.from('x') }] });
+    assert.strictEqual(over.session.status, 'failed');
+    assert.match(over.session.error, /above the/);
+    assert.deepStrictEqual(over.aborted, ['price above the offer']);
+    assert.strictEqual(over.session.creditPaid, undefined, 'nothing paid');
+    assert.strictEqual(over.market._parts.has('doc'), false, 'refused terms keep no bytes');
+  });
+
+  it('a channel HTLC that fails for good ends the buyer\'s waiting exchange', function () {
+    const refunded = [];
+    const { market, session } = unit({
+      session: { rail: 'channel', status: 'delivery_pending', channelId: 'c1', channelHtlcId: 'h1', budget: 'locked' },
+      peer: { refundDocumentExchange: (id) => { refunded.push(id); return { ok: true }; } }
+    });
+    market.onChannelHtlcSettled({ channelId: 'c1', htlcId: 'h1', outcome: 'failed', reason: 'no route' });
+    assert.deepStrictEqual(refunded, [session.exchangeId]);
+    assert.strictEqual(session.status, 'failed');
+
+    // Bytes already open: the exchange finished on its own path.
+    const opened = unit({
+      session: { rail: 'channel', status: 'settling', channelId: 'c2', channelHtlcId: 'h2', budget: 'locked' },
+      peer: { refundDocumentExchange: (id) => { refunded.push(id); return { ok: true }; } }
+    });
+    opened.market.onChannelHtlcSettled({ channelId: 'c2', htlcId: 'h2', outcome: 'failed' });
+    assert.strictEqual(refunded.length, 1);
+  });
+
+  it('builds each refund to its own destination, whatever the shared settings say meanwhile', async function () {
+    let t = 1000;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const funded = new Map();
+    const m = exchangeMarket({
+      reveal: false,
+      market: { now: () => t, deliveryTimeoutMs: 5000 },
+      attach: {
+        pay: async (s) => { const hex = fundingFor(s.paymentAddress, BigInt(s.amountSats + 10000)); const txid = bitcoin.Transaction.fromHex(hex).getId(); funded.set(txid, hex); return { txid }; },
+        getTransaction: async (txid) => { await gate; return funded.get(txid); }
+      }
+    });
+    m.market.want('doc');
+    await m.market.tick();
+    await flush();
+    const [s] = m.market.listSessions();
+    t += 6000;
+    await m.market.tick();
+    assert.strictEqual(s.status, 'refund_pending');
+    const mine = p2wpkh(keypair().pub);
+    const theirs = p2wpkh(keypair().pub);
+    const pending = m.market.buildRefund(s.settlementId, { destinationAddress: mine, feeSats: 500 });
+    // An overlapping caller changes the shared default while this one waits.
+    m.market.settings.refundAddress = theirs;
+    release();
+    const built = await pending;
+    assert.ok(built.ok, built.error);
+    const outputs = bitcoin.Psbt.fromBase64(built.psbtBase64, { network: bitcoin.networks.regtest }).txOutputs;
+    assert.deepStrictEqual(outputs.map((o) => o.address), [mine]);
+    assert.strictEqual(Number(s.amountSats + 10000) - Number(outputs[0].value), 500, 'its own fee');
+  });
 });
 

@@ -598,6 +598,11 @@ class Market extends Service {
         // Bytes already open; the HTLC simply never paid out.
         this._finish(session, 'complete', { buffer: null });
       } else if (!['complete', 'failed', 'fraud'].includes(session.status)) {
+        // The HTLC resolved without paying: the buyer's exchange (still
+        // waiting for the secret, and exempt from its deadline) ends too.
+        if (session.exchangeId && this.peer && typeof this.peer.refundDocumentExchange === 'function') {
+          try { this.peer.refundDocumentExchange(session.exchangeId); } catch (_) {}
+        }
         this._fail(session, `channel HTLC failed: ${ev.reason || 'unknown'}`, { penalize: false });
       }
     }
@@ -1532,7 +1537,9 @@ class Market extends Service {
       if (r.status === 'offered') return this.confirm(session.settlementId, null);
       if (r.status === 'busy') {
         // Defer: a channel round is in flight. The tick retries; nothing is
-        // confirmed until the HTLC is offered.
+        // confirmed until the HTLC is offered. No HTLC exists yet, so the
+        // funding mark goes too: the retry checks the terms deadline again.
+        this._cancelExchangeFunding(session);
         session.status = 'channel_pending';
         session.lastError = r.reason || null;
         this.emit('sessionDeferred', session);
@@ -1570,8 +1577,9 @@ class Market extends Service {
     if (before.state === 'funded') return this._onFunded(session, before);
     // The lookup awaited: the want may have been forgotten (its reservation
     // released) or the terms may have expired meanwhile. Start no new payment then.
-    // A second delivery's handler may have started this payment meanwhile.
-    if (session.status === 'cancelled' || session.status === 'funding' || session.forgotten || this._bucketOf(session) !== 'reserved' ||
+    // A second delivery's handler may have started this payment meanwhile
+    // (and it may have ended `funding_unknown`): reconciliation owns it then.
+    if (session.status === 'cancelled' || session.status === 'funding' || session.fundingStartedAt || session.forgotten || this._bucketOf(session) !== 'reserved' ||
         this._dedupeOwner(session.dedupeKey) !== session.settlementId) {
       return session;
     }
@@ -1593,6 +1601,18 @@ class Market extends Service {
     if (!session.exchangeId || !this.peer || typeof this.peer.beginDocumentExchangeFunding !== 'function') return { ok: true };
     if (this._exchangeFundingBegun(session)) return { ok: true };
     return this.peer.beginDocumentExchangeFunding(session.exchangeId);
+  }
+
+  /**
+   * Undo {@link Market#_beginExchangeFunding} for a payment that did not
+   * start (no channel HTLC was offered), so the terms deadline applies again.
+   * @private
+   */
+  _cancelExchangeFunding (session) {
+    const row = session.exchangeId && this.peer && this.peer._documentExchanges && this.peer._documentExchanges.get(session.exchangeId);
+    if (row && row.exchange && typeof row.exchange.cancelFunding === 'function') {
+      try { row.exchange.cancelFunding(); } catch (_) {}
+    }
   }
 
   /** @private */
@@ -1934,27 +1954,7 @@ class Market extends Service {
   async _onExchangeDelivered (ev) {
     const session = ev && this._sessionForExchange(ev.exchangeId);
     if (!session || session.status !== 'quote_pending') return;
-    const price = Math.max(0, Math.floor(Number(ev.priceSats) || 0));
-    if (price > session.amountSats) {
-      this._abortExchange(session, 'price above the offer');
-      this._fail(session, `terms ask ${price} sats, above the ${session.amountSats} reserved`);
-      return;
-    }
-    if (session.channelSignerHex && ev.sellerPubkey && xOnlyHex(ev.sellerPubkey) !== session.channelSignerHex) {
-      this._abortExchange(session, 'terms from another key');
-      this._fail(session, 'terms are signed by another key than the listing');
-      return;
-    }
-    if (price < session.amountSats) {
-      // Pay what the seller asks; the difference goes back to the budget.
-      this._state.content.reservedSats = Math.max(0, this._state.content.reservedSats - (session.amountSats - price));
-      session.amountSats = price;
-    }
-    session.paymentHashHex = String(ev.paymentHashHex || '').toLowerCase();
-    session.contentHashHex = session.paymentHashHex;
-    session.sellerPubkeyHex = xOnlyHex(ev.sellerPubkey) ? `02${xOnlyHex(ev.sellerPubkey)}` : null;
-    session.deliveredAt = this._now();
-    this.emit('sessionVerified', session);
+    if (!this._acceptTerms(session, ev)) return;
     if (session.rail === 'credit' || session.rail === 'free') {
       // The seller reveals first; nothing to fund now.
       this.commit();
@@ -1993,14 +1993,53 @@ class Market extends Service {
   }
 
   /**
+   * Check signed terms against the session (price within the reservation,
+   * signed by the listing's key) and adopt them: the session pays what the
+   * terms ask, and the difference goes back to the budget. Runs once, on
+   * whichever of delivered / complete arrives first.
+   * @private
+   * @param {Object} session
+   * @param {Object} ev `{ priceSats, sellerPubkey, paymentHashHex }`
+   * @returns {boolean} false when the terms were refused (session failed)
+   */
+  _acceptTerms (session, ev) {
+    if (session.deliveredAt) return true;
+    const price = Math.max(0, Math.floor(Number(ev.priceSats) || 0));
+    if (price > session.amountSats) {
+      this._abortExchange(session, 'price above the offer');
+      this._fail(session, `terms ask ${price} sats, above the ${session.amountSats} reserved`);
+      return false;
+    }
+    if (session.channelSignerHex && ev.sellerPubkey && xOnlyHex(ev.sellerPubkey) !== session.channelSignerHex) {
+      this._abortExchange(session, 'terms from another key');
+      this._fail(session, 'terms are signed by another key than the listing');
+      return false;
+    }
+    if (price < session.amountSats) {
+      // Pay what the seller asks; the difference goes back to the budget.
+      this._state.content.reservedSats = Math.max(0, this._state.content.reservedSats - (session.amountSats - price));
+      session.amountSats = price;
+    }
+    session.paymentHashHex = String(ev.paymentHashHex || '').toLowerCase();
+    session.contentHashHex = session.paymentHashHex;
+    session.sellerPubkeyHex = xOnlyHex(ev.sellerPubkey) ? `02${xOnlyHex(ev.sellerPubkey)}` : null;
+    session.deliveredAt = this._now();
+    this.emit('sessionVerified', session);
+    return true;
+  }
+
+  /**
    * The secret arrived and every blob opened. Keep the plaintext until the
    * document is whole, then complete the session's budget and emit the
-   * document.
+   * document. A seller that revealed before the last ciphertext arrived
+   * completes the exchange without a delivered event: its terms are checked
+   * here first, so credit pays the signed price, never the reservation.
    * @private
    */
   _onExchangeComplete (ev) {
     const session = ev && this._sessionForExchange(ev.exchangeId);
     if (!session) return;
+    if (session.status === 'quote_pending' && !this._acceptTerms(session, ev)) return;
     let parts = this._parts.get(session.documentId);
     if (!parts) {
       parts = new Map();
@@ -2209,9 +2248,12 @@ class Market extends Service {
    * it is the HTLC's buyer refund key; otherwise returns the PSBT only.
    * Emits `refundReady` `{ session, psbtBase64, txHex, txid }`.
    * @param {string} settlementId
+   * @param {Object} [opts] this refund's own parameters (default: settings)
+   * @param {string} [opts.destinationAddress] instead of `settings.refundAddress`
+   * @param {number} [opts.feeSats] instead of `settings.refundFeeSats`
    * @returns {Promise<{ ok: boolean, error: (string|undefined), psbtBase64: (string|undefined), txHex: (string|null|undefined), txid: (string|null|undefined) }>}
    */
-  async buildRefund (settlementId) {
+  async buildRefund (settlementId, opts = {}) {
     const session = this._state.content.sessions[settlementId];
     if (!session || !session.htlc) return { ok: false, error: 'no L1 HTLC for that session' };
     let fundedTxHex = session.fundedTxHex || null;
@@ -2220,7 +2262,14 @@ class Market extends Service {
       if (fundedTxHex) session.fundedTxHex = String(fundedTxHex);
     }
     if (!fundedTxHex) return { ok: false, error: 'funding transaction unknown (pay → { txHex } or attach({ getTransaction }))' };
-    const dest = typeof this.settings.refundAddress === 'function' ? this.settings.refundAddress(session) : this.settings.refundAddress;
+    // A call's own destination and fee come in its arguments, so a
+    // concurrent refund cannot change them while the lookup above awaits.
+    const dest = opts.destinationAddress
+      ? String(opts.destinationAddress)
+      : (typeof this.settings.refundAddress === 'function' ? this.settings.refundAddress(session) : this.settings.refundAddress);
+    const feeSats = opts.feeSats != null && Number.isFinite(Number(opts.feeSats))
+      ? Math.max(1, Math.floor(Number(opts.feeSats)))
+      : this.settings.refundFeeSats;
     if (!dest) return { ok: false, error: 'settings.refundAddress required' };
     let bundle;
     try {
@@ -2232,7 +2281,7 @@ class Market extends Service {
         refundScript: session.htlc.refundScriptHex,
         refundLocktimeHeight: session.htlc.refundLocktimeHeight,
         destinationAddress: String(dest),
-        feeSats: this.settings.refundFeeSats
+        feeSats
       });
     } catch (e) {
       return { ok: false, error: errorMessage(e) };

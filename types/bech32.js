@@ -457,11 +457,13 @@ function invoiceAmountMsatOf (text) {
 }
 
 /**
- * Decode a BOLT11 invoice and recover its payee.
+ * Decode a BOLT11 invoice and recover its payee. Throws unless the invoice
+ * carries exactly one valid payment secret (`s`), which BOLT11 requires of
+ * an invoice a payer may pay.
  * @param {string} invoice
  * @returns {Object} `{ network, amountMsat (null when open), timestamp,
- *   expiry, expiresAt (seconds), paymentHashHex, descriptionHashHex,
- *   payee (compressed hex) }`
+ *   expiry, expiresAt (seconds), paymentHashHex, paymentSecretHex,
+ *   descriptionHashHex, payee (compressed hex) }`
  * @private
  */
 function decodeInvoice (invoice) {
@@ -497,6 +499,7 @@ function decodeInvoice (invoice) {
     payee: null
   };
   let declaredPayee = null;
+  let secrets = 0;
   let i = 7;
   while (i < body.length) {
     if (i + 3 > body.length) throw new Error('truncated invoice field');
@@ -509,10 +512,15 @@ function decodeInvoice (invoice) {
     if (type === 1 && len === 52 && out.paymentHashHex == null) out.paymentHashHex = invoiceWordsToBytes(chunk, false).toString('hex');
     else if (type === 23 && len === 52) out.descriptionHashHex = invoiceWordsToBytes(chunk, false).toString('hex');
     else if (type === 6) out.expiry = invoiceWordsToInt(chunk);
-    else if (type === 16 && len === 52 && out.paymentSecretHex == null) out.paymentSecretHex = invoiceWordsToBytes(chunk, false).toString('hex');
+    else if (type === 16 && len === 52) {
+      secrets++;
+      if (out.paymentSecretHex == null) out.paymentSecretHex = invoiceWordsToBytes(chunk, false).toString('hex');
+    }
     else if (type === 19 && len === 53) declaredPayee = invoiceWordsToBytes(chunk, false).toString('hex');
   }
   if (!out.paymentHashHex) throw new Error('invoice has no payment hash');
+  // BOLT11: a payer must not pay without exactly one valid payment secret.
+  if (secrets !== 1) throw new Error(secrets ? 'invoice has more than one payment secret' : 'invoice has no payment secret');
 
   const sig = invoiceWordsToBytes(sigWords, false);
   const recovery = sig[64];
@@ -591,7 +599,8 @@ function encodeInvoice (opts = {}, privateKey) {
   if (opts.amountMsat != null) {
     const msat = Number(opts.amountMsat);
     if (!Number.isSafeInteger(msat) || msat <= 0) throw new Error('amountMsat must be a positive integer');
-    amount = `${msat * 10}p`;
+    // In BigInt: `msat * 10` as a double rounds near MAX_SAFE_INTEGER.
+    amount = `${BigInt(msat) * 10n}p`;
   }
   const hrp = `ln${prefix}${amount}`;
   const hash = Buffer.from(String(opts.paymentHashHex || ''), 'hex');

@@ -513,7 +513,8 @@ class CLI extends FabricShell {
       getSettings: () => this.settings,
       getNetworkName: () => (this.settings && this.settings.network) || 'regtest',
       onNotice: (msg) => this._appendMessage(msg),
-      onWarning: (msg) => this._appendWarning(msg)
+      onWarning: (msg) => this._appendWarning(msg),
+      onDocumentStored: (documentId, buffer) => this._storeDocument(documentId, buffer)
     });
     this.documents = this.documentExchange.documents;
     /** Last remote inventory catalogs keyed by peer address. */
@@ -1441,6 +1442,40 @@ class CLI extends FabricShell {
     this.fs.publish('STATE', JSON.stringify(state, null, '  '));
   }
 
+  /**
+   * Write the Peer's state to `STATE` now, not at the next `state` event
+   * (which only the P2P pong path emits): a document just bought or
+   * received must survive a restart.
+   * @private
+   */
+  _persistPeerState () {
+    if (!this.node || !this.fs || typeof this.fs.publish !== 'function') return;
+    try {
+      this.fs.publish('STATE', JSON.stringify(this.node.state, null, '  '));
+    } catch (err) {
+      this._appendWarning(`[FABRIC:CLI] could not write STATE: ${err && err.message ? err.message : err}`);
+    }
+  }
+
+  /**
+   * Keep a document that arrived whole (verified transfer or document
+   * exchange) in the library and on disk.
+   * @private
+   * @param {string} documentId
+   * @param {Buffer} buffer
+   */
+  _storeDocument (documentId, buffer) {
+    const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || '');
+    this.documents[documentId] = buf;
+    this._state.content.documents[documentId] = buf.toString('hex');
+    if (this.node && typeof this.node._storeReceivedDocument === 'function') {
+      this.node._storeReceivedDocument(documentId, buf);
+    } else {
+      this._syncDocumentToPeer(documentId, buf.toString('utf8'));
+    }
+    this._persistPeerState();
+  }
+
   async _handleSourceLog (msg) {
     this._appendMessage(msg);
   }
@@ -2253,9 +2288,7 @@ class CLI extends FabricShell {
     }
     const name = ev.documentId;
     const buf = ev.buffer;
-    this.documents[name] = buf;
-    this._state.content.documents[name] = buf.toString('hex');
-    this._syncDocumentToPeer(name, buf.toString('utf8'));
+    this._storeDocument(name, buf);
     const from = (ev.origin && ev.origin.name) || 'peer';
     this._appendMessage(
       `Verified document ${name} (${buf.length} bytes) from ${from}` +

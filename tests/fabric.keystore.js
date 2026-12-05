@@ -120,6 +120,41 @@ describe('@fabric/core/types/store (key change)', function () {
     }
   });
 
+  it('a legacy re-encryption never overwrites a write that landed after the read', async function () {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabric-legacy-store-'));
+    const master = { seed: 'aa'.repeat(32) };
+    const child = new Key({ seed: 'bb'.repeat(32) });
+    try {
+      const before = Store.openEncrypted({ path: dir, key: master });
+      await before.open();
+      await before._setEncrypted('/secret', 'kept');
+      await before.close();
+
+      const after = Store.openEncrypted({ path: dir, key: child, legacyKey: master });
+      await after.open();
+      // Hold the secrets lane so the read sees the legacy value while a newer
+      // write waits, queued ahead of the read's migration.
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      after._enqueueWrite('/secrets/hold', () => gate);
+      const read = after._getEncrypted('/secret');
+      const write = after._setEncrypted('/secret', 'newer');
+      for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+      release();
+      assert.strictEqual(String(await read), 'kept', 'the read returns what it read');
+      await write;
+      assert.strictEqual(String(await after._getEncrypted('/secret')), 'newer', 'the newer write stands');
+      await after.close();
+
+      const current = Store.openEncrypted({ path: dir, key: child });
+      await current.open();
+      assert.strictEqual(String(await current._getEncrypted('/secret')), 'newer');
+      await current.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('returns null when neither key opens a value', async function () {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabric-legacy-store-'));
     try {

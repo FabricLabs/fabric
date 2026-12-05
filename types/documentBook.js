@@ -3394,7 +3394,14 @@ class CliDocumentExchange {
     const settings = this._settings();
     const tickMs = settings.documentMarketTickMs != null ? Number(settings.documentMarketTickMs) : 5000;
     const market = new Market({ book: this.offerBook, network: this._networkName(), budgetSats: 0, tickMs });
-    market.attach({ peer, book: this.offerBook, getTransaction: (txid) => this.fetchRawTxHex(txid) });
+    market.attach({
+      peer,
+      book: this.offerBook,
+      getTransaction: (txid) => this.fetchRawTxHex(txid),
+      // A broadcast refund releases its budget once bitcoind reports it
+      // confirmed (the market tick asks; see Market#refundConfirmed).
+      confirmations: (txid) => this.transactionConfirmations(txid)
+    });
     this._market = market;
     // L1 HTLC terms are checked against the chain tip; without one the agent
     // refuses to fund (free and credit purchases do not need it).
@@ -3406,6 +3413,10 @@ class CliDocumentExchange {
     ));
     market.on('documentAssembled', ({ documentId, buffer }) => {
       this.documents[documentId] = buffer;
+      // Paid for: the host persists it now, not at some later state event.
+      if (typeof this.host.onDocumentStored === 'function') {
+        try { this.host.onDocumentStored(documentId, buffer); } catch (e) { this._warn(`could not store ${documentId}: ${e && e.message ? e.message : e}`); }
+      }
       this._notice(`{bold}Received{/bold} ${documentId} (${buffer.length} bytes) through a document exchange`);
     });
     market.on('documentRejected', (ev) => this._warn(`Document ${ev.documentId} did not match its pinned sha256: rejected`));
@@ -3416,6 +3427,26 @@ class CliDocumentExchange {
     market.on('error', (msg) => this._warn(msg));
     market.start().catch((e) => this._warn(`market agent did not start: ${e && e.message ? e.message : e}`));
     return market;
+  }
+
+  /**
+   * Confirmations of a transaction, from this CLI's bitcoind (0 when unknown
+   * or unconfirmed). Tries the node's index, then the wallet.
+   * @param {string} txid
+   * @returns {Promise<number>}
+   */
+  async transactionConfirmations (txid) {
+    const bitcoin = this._bitcoin();
+    const id = String(txid || '').trim();
+    if (!id || !bitcoin || typeof bitcoin._makeRPCRequest !== 'function') return 0;
+    for (const [method, params] of [['getrawtransaction', [id, true]], ['gettransaction', [id]]]) {
+      try {
+        const tx = await bitcoin._makeRPCRequest(method, params);
+        const n = Number(tx && tx.confirmations);
+        if (Number.isFinite(n)) return Math.max(0, n);
+      } catch (_) { /* try the next source */ }
+    }
+    return 0;
   }
 
   /**
@@ -3509,10 +3540,13 @@ class CliDocumentExchange {
    */
   async _refundExchange (session, destinationAddress, feeSats) {
     const market = this._market;
-    if (destinationAddress) market.settings.refundAddress = String(destinationAddress);
-    if (feeSats != null && Number.isFinite(Number(feeSats))) market.settings.refundFeeSats = Math.max(1, Math.floor(Number(feeSats)));
-    if (!market.settings.refundAddress) return { ok: false, error: `Usage: /refund ${session.settlementId} <destinationAddress> [feeSats]` };
-    const built = await market.buildRefund(session.settlementId);
+    // This refund's own destination and fee: never written to the shared
+    // market settings, where an overlapping /refund could replace them.
+    const opts = {};
+    if (destinationAddress) opts.destinationAddress = String(destinationAddress);
+    if (feeSats != null && Number.isFinite(Number(feeSats))) opts.feeSats = Math.max(1, Math.floor(Number(feeSats)));
+    if (!opts.destinationAddress && !market.settings.refundAddress) return { ok: false, error: `Usage: /refund ${session.settlementId} <destinationAddress> [feeSats]` };
+    const built = await market.buildRefund(session.settlementId, opts);
     if (!built.ok) return { ok: false, error: built.error };
     const bitcoin = this._bitcoin();
     if (!bitcoin || typeof bitcoin._makeRPCRequest !== 'function') {
@@ -3520,10 +3554,46 @@ class CliDocumentExchange {
     }
     try {
       const txid = await bitcoin._makeRPCRequest('sendrawtransaction', [built.txHex]);
+      // The market tick checks this txid's confirmations and then releases
+      // the session's sats (refundConfirmed).
+      if (session.refund) {
+        session.refund.broadcastAt = Date.now();
+        if (txid) session.refund.txid = String(txid);
+        if (typeof market.commit === 'function') {
+          try { market.commit(); } catch (_) { /* the broadcast stands */ }
+        }
+      }
       return { ok: true, message: `Refund broadcast for ${session.settlementId}: ${txid}` };
     } catch (e) {
       return { ok: false, error: `refund broadcast failed: ${e && e.message ? e.message : e} (tx ${built.txHex})` };
     }
+  }
+
+  /**
+   * The market agent's L1 HTLC sessions, shaped as `listRefundCandidates`
+   * rows. Only sessions whose sats reached (or may have reached) the HTLC.
+   * @private
+   * @returns {Object[]}
+   */
+  _marketRefundRows () {
+    const market = this._market;
+    const sessions = market && market._state && market._state.content && market._state.content.sessions;
+    if (!sessions) return [];
+    const shown = ['refund_pending', 'refunded', 'fraud', 'complete'];
+    return Object.values(sessions)
+      .filter((s) => s && s.htlc && s.rail === 'htlc' && (shown.includes(s.status) || market._bucketOf(s) === 'locked'))
+      .map((s) => ({
+        settlementId: s.settlementId,
+        documentId: s.documentId,
+        status: s.status,
+        htlc: s.htlc,
+        paymentAddress: s.paymentAddress || s.htlc.paymentAddress || null,
+        amountSats: s.amountSats,
+        txid: s.txid || null,
+        refundTxid: (s.refund && s.refund.txid) || null,
+        error: s.error || s.lastError || null,
+        seller: s.sellerId || null
+      }));
   }
 
   /**
@@ -3695,7 +3765,10 @@ class CliDocumentExchange {
       return { ok: false, error: 'Usage: /refunds [outstanding|mature|failed|pending|refunded|all]' };
     }
     const tip = await this.bitcoinTipHeight();
-    const rows = listRefundCandidates(this.purchaseSessions, tip, { filter: f });
+    // Legacy purchases and the market agent's L1 HTLCs; each row's
+    // settlement id routes /refund to its owner.
+    const legacy = this.purchaseSessions instanceof Map ? [...this.purchaseSessions.values()] : Object.values(this.purchaseSessions || {});
+    const rows = listRefundCandidates(legacy.concat(this._marketRefundRows()), tip, { filter: f });
     if (!rows.length) {
       return {
         ok: true,

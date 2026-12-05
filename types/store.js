@@ -135,6 +135,16 @@ function decodePersisted (raw) {
 }
 
 /**
+ * Whether two stored secret values are the same bytes (hex text or Buffer).
+ * @private
+ */
+function sameStoredValue (a, b) {
+  if (a == null || b == null) return false;
+  const bytes = (v) => (Buffer.isBuffer(v) ? v : Buffer.from(String(v), 'utf8'));
+  return bytes(a).equals(bytes(b));
+}
+
+/**
  * @classdesc Durable bag extending {@link Actor}. <code>type: 'leveldb'</code> (default) is Level;
  * <code>type: 'disk'</code> is a directory, implemented by {@link Filesystem}.
  * <code>settings.ledger</code> keeps a {@link Ledger} ({@link Datastore}).
@@ -294,30 +304,60 @@ class Store extends Actor {
     if (!this.codec || typeof this.codec.encode !== 'function') {
       throw new Error('Encrypted store writes need a codec (see Store.openEncrypted).');
     }
+    const secret = this._encodeSecret(value);
+    const name = this._getPathForKey(path);
+    return this.set(`/secrets/${name}`, secret);
+  }
+
+  /**
+   * Encrypt a secret's value under the current codec, as stored (hex).
+   * @private
+   * @param {*} value
+   * @returns {string}
+   */
+  _encodeSecret (value) {
     const plaintext = (typeof value === 'string') ? value : JSON.stringify(value);
     const encoded = this.codec.encode(plaintext);
     const encodedBuffer = Buffer.isBuffer(encoded)
       ? encoded
       : Buffer.from(String(encoded), 'utf8');
-    const secret = encodedBuffer.toString('hex');
+    return encodedBuffer.toString('hex');
+  }
 
-    const name = this._getPathForKey(path);
-    return this.set(`/secrets/${name}`, secret);
+  /**
+   * Re-encrypt a secret read under the legacy codec, in its key's write lane,
+   * only while the stored value is still the one that was read: a write
+   * queued after the read is never overwritten with the old plaintext.
+   * @private
+   * @param {string} name hashed secret name
+   * @param {*} legacyStored the stored value as read
+   * @param {*} plaintext what it decrypted to
+   * @returns {Promise<boolean>} true when rewritten
+   */
+  async _migrateLegacySecret (name, legacyStored, plaintext) {
+    const key = `/secrets/${name}`;
+    const encoded = this._encodeSecret(Buffer.isBuffer(plaintext) ? plaintext.toString('utf8') : plaintext);
+    return this._enqueueWrite(key, async () => {
+      const current = await this._read(key);
+      if (!sameStoredValue(current, legacyStored)) return false;
+      await this._set(key, encoded, await this.getRouteInfo(key));
+      return true;
+    });
   }
 
   async _getEncrypted (path, _passphrase = '') {
     if (typeof path !== 'string' || !path.length) return null;
 
     const name = this._getPathForKey(path);
-    const secret = await this.get(`/secrets/${name}`);
-    if (secret == null) return null;
+    const stored = await this.get(`/secrets/${name}`);
+    if (stored === undefined || stored === null) return null;
 
-    let decrypted = secret;
+    let decrypted = stored;
 
     if (this.codec && typeof this.codec.decode === 'function') {
-      let payload = secret;
+      let payload = stored;
       if (!Buffer.isBuffer(payload)) {
-        const serialized = String(secret);
+        const serialized = String(stored);
         const isHex = /^[0-9a-fA-F]+$/.test(serialized) && serialized.length % 2 === 0;
         payload = Buffer.from(serialized, isHex ? 'hex' : 'utf8');
       }
@@ -333,8 +373,8 @@ class Store extends Actor {
         if (opened != null) {
           decrypted = opened;
           try {
-            await this._setEncrypted(path, Buffer.isBuffer(opened) ? opened.toString('utf8') : opened);
-            this.emit('debug', `[FABRIC:STORE] Re-encrypted ${name} under the current key.`);
+            const rewritten = await this._migrateLegacySecret(name, stored, opened);
+            if (rewritten) this.emit('debug', `[FABRIC:STORE] Re-encrypted ${name} under the current key.`);
           } catch (err) {
             this.emit('warning', `[FABRIC:STORE] Could not re-encrypt ${name}: ${err && err.message}`);
           }

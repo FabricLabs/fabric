@@ -710,4 +710,69 @@ describe('@fabric/core/functions/contractSidechainLocal path hardening', functio
     assert.ok(mine.every((o) => o.opts.documentId === 'paid' && o.opts.rail !== 'free' && o.opts.maxSats <= 1000));
     await exchange.market().stop();
   });
+
+  it('stores a bought document at once, tracks refund confirmations, and lists the market\'s refunds', async function () {
+    const EventEmitter = require('events');
+    const peer = Object.assign(new EventEmitter(), {
+      _state: { content: { documents: {}, documentRates: {} } },
+      settings: {},
+      connections: {},
+      _documentExchanges: new Map(),
+      openDocumentExchange () { return { ok: false, error: 'unused' }; }
+    });
+    let rawFails = false;
+    const bitcoin = {
+      async _makeRPCRequest (method, params) {
+        if (method === 'getblockchaininfo') return { blocks: 50 };
+        if (method === 'getrawtransaction') {
+          if (rawFails) throw new Error('No such mempool or blockchain transaction');
+          return { confirmations: params[0] === 'deep' ? 6 : 0 };
+        }
+        if (method === 'gettransaction') return { confirmations: 2 };
+        return null;
+      }
+    };
+    const stored = [];
+    const exchange = new CliDocumentExchange({
+      getPeer: () => peer,
+      getBitcoin: () => bitcoin,
+      getFilesystem: () => null,
+      getSettings: () => ({ network: 'regtest', documentMarketTickMs: 0 }),
+      getNetworkName: () => 'regtest',
+      onDocumentStored: (id, buffer) => stored.push({ id, buffer })
+    });
+    const market = exchange.market();
+    try {
+      // A completed exchange reaches the host's store, not only memory.
+      market.emit('documentAssembled', { documentId: 'doc', buffer: Buffer.from('bytes') });
+      assert.deepStrictEqual(stored.map((s) => [s.id, s.buffer.toString()]), [['doc', 'bytes']]);
+      assert.strictEqual(exchange.documents.doc.toString(), 'bytes');
+
+      // The market agent can ask bitcoind how deep a refund is.
+      assert.strictEqual(await market._confirmations('deep'), 6);
+      rawFails = true;
+      assert.strictEqual(await exchange.transactionConfirmations('wallet-tx'), 2, 'falls back to the wallet');
+      assert.strictEqual(await exchange.transactionConfirmations(''), 0);
+
+      // /refunds lists the market's L1 HTLCs beside legacy purchases.
+      market._state.content.sessions['ex-9'] = {
+        settlementId: 'ex-9',
+        documentId: 'doc',
+        status: 'refund_pending',
+        rail: 'htlc',
+        budget: 'locked',
+        amountSats: 1000,
+        paymentAddress: 'bcrt1qmarket',
+        htlc: { paymentAddress: 'bcrt1qmarket', refundLocktimeHeight: 10 },
+        refund: { txid: 'ab'.repeat(32) }
+      };
+      market._state.content.sessions['ex-free'] = { settlementId: 'ex-free', documentId: 'doc', status: 'complete', rail: 'free' };
+      const listed = await exchange.listRefunds('outstanding');
+      assert.ok(listed.ok, listed.error);
+      assert.deepStrictEqual(listed.rows.map((r) => [r.settlementId, r.bucket, r.refundTxid]), [['ex-9', 'mature', 'ab'.repeat(32)]]);
+      assert.match(listed.message, /ex-9/);
+    } finally {
+      await market.stop();
+    }
+  });
 });

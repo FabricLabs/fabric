@@ -6190,6 +6190,9 @@ class Peer extends Service {
       documentId: ex.terms.documentId,
       rail: ex.terms.rail,
       priceSats: ex.terms.priceSats,
+      // A reveal that came before the last ciphertext completes without a
+      // delivered event: listeners check the signed terms from here.
+      sellerPubkey: ex.terms.seller,
       blobs,
       paid: opened.paid,
       // The buyer's own secret: lets its channel host fulfil the HTLC it offered.
@@ -6322,8 +6325,13 @@ class Peer extends Service {
     try {
       result = await this.settings.lightningPay({ invoice: ex.terms.invoice, paymentHashHex: ex.terms.paymentHashHex, amountMsat: ex.terms.priceSats * 1000, exchangeId: ex.exchangeId });
     } catch (err) {
+      // The seller's reveal may have opened the blobs while the node paid.
+      if (ex.status === 'complete') return { ok: true, complete: true };
       return { ok: false, pending: true, error: `lightning payment did not complete: ${err && err.message ? err.message : err}` };
     }
+    // Opened by the seller's reveal meanwhile: already complete (and
+    // announced); the preimage adds nothing.
+    if (ex.status === 'complete') return { ok: true, complete: true };
     const preimage = result && (result.paymentPreimage || result.payment_preimage || result.preimageHex);
     if (!preimage) return { ok: false, pending: true, error: 'lightning payment returned no preimage' };
     if (ex.status === 'delivered') {
@@ -6350,10 +6358,12 @@ class Peer extends Service {
     } catch (err) {
       return { ok: false, error: err.message };
     }
-    if (!settledBefore) this.emit('documentExchangeLightningSettled', { exchangeId: row.exchange.exchangeId, priceSats: row.exchange.priceSats, origin: row.peer });
     // Settled either way; a refused write is reported, and the row (with its
     // signed reveal) is kept so the host can call this again to resend it.
+    // Marked before listeners run: one that opens another exchange triggers
+    // the admission sweep, which must not drop this row.
     row.keep = row.lastSendOk === false;
+    if (!settledBefore) this.emit('documentExchangeLightningSettled', { exchangeId: row.exchange.exchangeId, priceSats: row.exchange.priceSats, origin: row.peer });
     if (row.lastSendOk === false) return { ok: true, settled: true, sent: false, error: 'reveal not sent (connection refused the frame)' };
     return { ok: true, settled: true, sent: true };
   }
@@ -6506,8 +6516,13 @@ class Peer extends Service {
     const finished = ['complete', 'fraud', 'aborted', 'expired'];
     const exchanges = [];
     for (const row of [...this._documentExchanges.values(), ...this._creditReceivables.values()]) {
-      if (finished.includes(row.exchange.status)) continue;
-      exchanges.push({ peer: row.peer, peerKey: row.peerKey || null, created: row.created, state: row.exchange.export() });
+      // A settled seller whose reveal or ciphertext was refused still owes a
+      // send: keep it, with its retry flag, so a restart can resend.
+      const owes = row.exchange.status === 'complete' && (row.keep === true || (row.exchange.undelivered && row.exchange.undelivered.length > 0));
+      if (finished.includes(row.exchange.status) && !owes) continue;
+      const item = { peer: row.peer, peerKey: row.peerKey || null, created: row.created, state: row.exchange.export() };
+      if (row.keep === true) item.keep = true;
+      exchanges.push(item);
     }
     return { type: 'DocumentExchanges', version: 1, exchanges };
   }
@@ -6528,6 +6543,7 @@ class Peer extends Service {
         const id = exchange.exchangeId;
         if (!id || this._documentExchanges.has(id)) continue;
         const row = { exchange, role: exchange.role, peer: String(item.peer), peerKey: item.peerKey ? String(item.peerKey) : null, created: Number(item.created) || Date.now() };
+        if (item.keep === true) row.keep = true;
         this._documentExchanges.set(id, row);
         this._bindExchange(exchange, row.peer, row);
         n++;

@@ -314,5 +314,52 @@ describe('@fabric/core/types/documentExchange', function () {
       assert.ok(view.includes(m.seller.exchangeId));
       assert.strictEqual(bodyId(m.buyer.open), bodyId(buyer.open));
     });
+
+    it('keeps refused ciphertexts across export and resends the same bytes', function () {
+      const m = setup();
+      let refuse = true;
+      m.seller.on('deliver', (d) => { if (refuse) d.sent = false; });
+      const quoted = run(m, 'free', 0);
+      assert.strictEqual(m.seller.status, 'quoted', 'no reveal while blobs are unsent');
+      assert.deepStrictEqual(quoted.undelivered, m.doc.blobs.map((b) => b.index));
+      const restored = DocumentExchange.import(m.seller.export(), { key: m.sellerKey, now: m.now });
+      assert.deepStrictEqual(restored.undelivered, quoted.undelivered);
+      refuse = false;
+      const resent = [];
+      restored.on('deliver', (d) => resent.push(d));
+      const toBuyer = [];
+      restored.on('send', (b) => toBuyer.push(b));
+      const out = restored.redeliver();
+      assert.deepStrictEqual([out.ok, out.undelivered], [true, []]);
+      // The original ciphertexts, which the signed terms commit to.
+      assert.deepStrictEqual(resent.map((d) => Buffer.from(d.ciphertext).toString('hex')), quoted.deliveries.map((d) => Buffer.from(d.ciphertext).toString('hex')));
+      for (const d of resent) assert.ok(m.buyer.receiveBlob(d).ok);
+      const reveal = toBuyer.find((b) => b.type === DocumentExchange.TYPES.REVEAL);
+      assert.ok(reveal, 'the free rail reveals once every blob went out');
+      assert.ok(m.buyer.receiveSecret({ reveal }).ok);
+      assert.strictEqual(m.buyer.status, 'complete');
+      // A snapshot with nothing pending restores nothing pending.
+      assert.deepStrictEqual(DocumentExchange.import(restored.export(), { key: m.sellerKey, now: m.now }).undelivered, []);
+    });
+
+    it('a revealed credit exchange resends a refused ciphertext without a second reveal', function () {
+      const m = setup();
+      let refuse = true;
+      m.seller.on('deliver', (d) => { if (refuse && d.index === 1) d.sent = false; });
+      run(m, 'credit', 150);
+      m.seller.reveal();
+      assert.strictEqual(m.seller.status, 'revealed');
+      assert.deepStrictEqual(m.seller.undelivered, [1]);
+      refuse = false;
+      const reveals = () => m.toBuyer.filter((b) => b.type === DocumentExchange.TYPES.REVEAL).length;
+      const before = reveals();
+      const out = m.seller.redeliver();
+      assert.deepStrictEqual([out.ok, out.undelivered], [true, []]);
+      assert.strictEqual(m.seller.status, 'revealed', 'settlement state unchanged');
+      assert.strictEqual(reveals(), before, 'no second reveal');
+      for (const d of m.deliveries) m.buyer.receiveBlob(d);
+      assert.ok(m.buyer.receiveSecret({ reveal: m.toBuyer.find((b) => b.type === DocumentExchange.TYPES.REVEAL) }).ok);
+      assert.strictEqual(m.buyer.status, 'complete');
+    });
   });
 });

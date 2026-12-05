@@ -677,7 +677,7 @@ class Key extends EventEmitter {
         this.status = 'seeded';
         break;
       }
-      case 'FROM_WIF':
+      case 'FROM_WIF': {
         const decoded = decodeCheck(this.settings.wif);
         const privateKey = decoded.slice(1, 33);
         const isCompressed = decoded.length === 34 && decoded[33] === 0x01;
@@ -685,6 +685,7 @@ class Key extends EventEmitter {
         this.private = Buffer.isBuffer(privateKey) ? privateKey : Buffer.from(privateKey);
         if (!isCompressed) this._pubUncompressed = true;
         break;
+      }
       case 'FROM_XPRV':
         this.master = this.bip32.fromBase58(this.settings.xprv);
         this.xprv = this.master.toBase58();
@@ -696,19 +697,21 @@ class Key extends EventEmitter {
         this.xpub = this.master.neutered().toBase58();
         this._point = secpPointFromPublicKey(this.master.publicKey);
         break;
-      case 'FROM_PRIVATE_KEY':
+      case 'FROM_PRIVATE_KEY': {
         // Key is private
         const provision = (this.settings.private instanceof Buffer) ? this.settings.private : Buffer.from(this.settings.private, 'hex');
         this._point = secpPointFromPrivateKey(provision);
         this.private = provision;
         break;
-      case 'FROM_PUBLIC_KEY':
+      }
+      case 'FROM_PUBLIC_KEY': {
         const pubkey = this.settings.pubkey || this.settings.public;
         // Key is only public
         const pubkeyBuf = (pubkey instanceof Buffer) ? pubkey : Buffer.from(pubkey, 'hex');
         this._point = secpPointFromPublicKey(pubkeyBuf);
         break;
-      case 'FROM_RANDOM':
+      }
+      case 'FROM_RANDOM': {
         this.mnemonic = bip39.generateMnemonic();
         // TODO: set property `seed` as the actual derived seed, not the seed phrase
         const interim = bip39.mnemonicToSeedSync(this.mnemonic);
@@ -717,6 +720,7 @@ class Key extends EventEmitter {
         this.xpub = this.master.neutered().toBase58();
         this._point = secpPointFromPrivateKey(this.master.privateKey);
         break;
+      }
     }
 
     // Read the pair (for modes that use master, set private from master)
@@ -975,7 +979,7 @@ class Key extends EventEmitter {
         const isHexOf = (value, bytes) => typeof value === 'string' && value.length === bytes * 2 && /^[0-9a-fA-F]+$/.test(value);
         if (!isHexOf(ivHex, KEY_ENCRYPT_IV_BYTES)) return null;
         if (!isHexOf(tagHex, KEY_ENCRYPT_TAG_BYTES)) return null;
-        if (!/^(?:[0-9a-fA-F]{2})*$/.test(ctHex)) return null;
+        if (typeof ctHex !== 'string' || ctHex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(ctHex)) return null;
         const decipher = crypto.createDecipheriv('aes-256-gcm', this._encryptionKey(), Buffer.from(ivHex, 'hex'), { authTagLength: KEY_ENCRYPT_TAG_BYTES });
         decipher.setAAD(Buffer.from(KEY_ENCRYPT_LABEL, 'utf8'));
         decipher.setAuthTag(Buffer.from(tagHex, 'hex'));

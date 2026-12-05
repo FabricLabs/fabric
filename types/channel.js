@@ -403,7 +403,6 @@ class Channel extends State {
   set balance (amount) {
     this._state.value.outgoing = amount;
     this.commit();
-    return this.balance;
   }
 
   /**
@@ -1484,8 +1483,22 @@ const MAX_TRANSFERS = 1024;
 function transferRef (ref, label) {
   if (ref == null || ref === '') return null;
   const s = String(ref);
-  if (s.length > 256 || /[\u0000-\u001f\u007f]/.test(s)) throw new Error(`${label}: transfer ref must be ≤ 256 printable characters`);
+  if (s.length > 256 || hasAsciiControl(s)) throw new Error(`${label}: transfer ref must be ≤ 256 printable characters`);
   return s;
+}
+
+/**
+ * Whether `s` holds an ASCII control character (U+0000–U+001F or U+007F).
+ * @param {string} s
+ * @returns {boolean}
+ * @private
+ */
+function hasAsciiControl (s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) return true;
+  }
+  return false;
 }
 
 /**
