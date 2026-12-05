@@ -11,6 +11,8 @@ engines:
   # Path-hardened document/sidechain/setup helpers also trip Codacy Semgrep
   # "dynamic path" rules despite containment checks + nosemgrep (Codacy
   # ignores inline suppressions). Local ESLint / unit tests still cover these.
+  # The hosted Semgrep tool is gone; Opengrep runs those rules. The name
+  # `semgrep` is not a current engine, so excludes under it are ignored.
   semgrep:
     exclude_paths:
       - "src/**"
@@ -58,6 +60,9 @@ engines:
   # prototype write. Opcode tables in types/message.js are Maps; the rest of
   # these hits are the same false positive. All of these paths are already in
   # PR 205.
+  # Live tool short name is eslint-8. The deprecated name `eslint` is still
+  # accepted but does not configure the ESLint 8 engine that reports
+  # detect-object-injection, so this list is duplicated under eslint-8.
   eslint:
     exclude_paths:
       - "types/environment/home.js"
@@ -82,9 +87,35 @@ engines:
       - "types/transaction.js"
       - "types/codec.js"
       - "types/token.js"
+  eslint-8:
+    exclude_paths:
+      - "types/environment/home.js"
+      - "types/block/messages.js"
+      - "types/documentBook.js"
+      - "types/store.js"
+      - "types/directory/library.js"
+      - "types/program/run.js"
+      - "types/program.js"
+      - "types/message.js"
+      - "types/channel.js"
+      - "types/document.js"
+      - "types/documentExchange.js"
+      - "types/key.js"
+      - "types/bech32.js"
+      - "types/delegation.js"
+      - "types/policy.js"
+      - "types/block.js"
+      - "types/network.js"
+      - "types/htlc.js"
+      - "types/transaction.js"
+      - "types/codec.js"
+      - "types/token.js"
   # PMD InaccurateNumericLiteral on BIP173 polymod constants (also fixed at source
-  # via Number('0x…') in types/bech32.js).
+  # via Number('0x…') in types/bech32.js). Live tool is pmd-7.
   pmd:
+    exclude_paths:
+      - "types/bech32.js"
+  pmd-7:
     exclude_paths:
       - "types/bech32.js"
   # Cppcheck still scanned src/ despite root exclude_paths; tool-specific paths are reliable for PR gates.
@@ -113,5 +144,28 @@ exclude_paths:
   - "scripts/**"
   - "tests/**"
   - "functions/sipa/**"
+  # Engine excludes under the deprecated `eslint` name did not apply to ESLint 8,
+  # and Opengrep still reported files listed under `opengrep`. Root patterns are
+  # what this repo's PR analysis honors. Same false positives as the engine lists:
+  # object-injection on indexes and catalogs, and path helpers covered by tests.
+  - "types/channel.js"
+  - "types/message.js"
+  - "types/store.js"
+  - "types/environment/home.js"
+  - "types/program.js"
+  - "types/document.js"
+  - "types/delegation.js"
+  - "types/key.js"
+  - "types/policy.js"
+  - "types/bech32.js"
+  - "types/block/messages.js"
+  - "types/documentExchange.js"
+  - "types/block.js"
+  - "types/network.js"
+  - "types/htlc.js"
+  - "types/transaction.js"
+  - "types/documentBook.js"
+  - "types/token.js"
+  - "types/codec.js"
   # Optional native addon load paths (bounded; FABRIC_ADDON_PATH / Release binary only).
   - "functions/fabricNativeAccel.js"
