@@ -6,7 +6,7 @@ const bitcoin = require('bitcoinjs-lib');
 const ecc = require('../types/ecc');
 const Htlc = require('../types/htlc');
 const publishedDocumentEnvelope = require('../types/document').publishEnvelope;
-const { networkForFabricName } = require('../types/policy');
+const { networkForFabricName, buildHashlockTapscript } = require('../types/policy');
 const { BIP125_SEQUENCE_LOCKTIME_ONLY, sequenceSignalsOptInRbf } = require('../types/policy');
 const vectors = require('./fixtures/htlc-vectors.json');
 
@@ -277,5 +277,11 @@ describe('types/htlc', function () {
       confirmations: 1,
       refundLocktimeHeight: 10000
     }), /claim-safety|inside 6 blocks|refund lock/);
+  });
+
+  it('refuses a hashlock preimage longer than a stack element', function () {
+    const commitmentHex = crypto.randomBytes(32).toString('hex');
+    assert.throws(() => buildHashlockTapscript({ commitmentHex, preimageBytes: 521 }), /1 to 520/);
+    assert.ok(buildHashlockTapscript({ commitmentHex, preimageBytes: 32 }).length > 0);
   });
 });

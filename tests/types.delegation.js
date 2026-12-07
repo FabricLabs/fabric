@@ -250,6 +250,22 @@ describe('@fabric/core/types/delegation', function () {
     assert.match((await hub.receive(req.uri)).error, /expired/);
   });
 
+  it('a request the clock has already passed does not move the intake clock', async function () {
+    let now = Date.now();
+    const clock = () => now;
+    const passport = new Delegation({ key: PASSPORT.identity.key, now: clock });
+    const hub = new Delegation({ key: HUB.identity.key, now: clock });
+    const grant = await hub.grant({ grantee: PASSPORT.identity.pubkey, scopes: ['message'] });
+    await passport.receive(grant.uri);
+    const stale = await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', 'stale']) });
+    now += 60 * 60 * 1000;
+    const late = await hub.receive(stale.uri);
+    assert.strictEqual(late.ok, false);
+    now -= 60 * 60 * 1000;
+    const fresh = await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', 'fresh']) });
+    assert.strictEqual((await hub.receive(fresh.uri)).ok, true);
+  });
+
   it('caps pending requests per grant', async function () {
     const passport = new Delegation({ key: PASSPORT.identity.key });
     const hub = new Delegation({ key: HUB.identity.key, maxPendingPerGrant: 3 });

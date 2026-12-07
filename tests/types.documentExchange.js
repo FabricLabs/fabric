@@ -364,5 +364,16 @@ describe('@fabric/core/types/documentExchange', function () {
       assert.ok(m.buyer.receiveSecret({ reveal: m.toBuyer.find((b) => b.type === DocumentExchange.TYPES.REVEAL) }).ok);
       assert.strictEqual(m.buyer.status, 'complete');
     });
+
+    it('restores the reveal that was sent', function () {
+      const m = setup();
+      run(m, 'free', 0);
+      const sent = m.toBuyer.find((b) => b.type === DocumentExchange.TYPES.REVEAL);
+      assert.ok(sent, 'the free rail reveals');
+      const saved = m.seller.export();
+      assert.strictEqual(saved.lastReveal.signature, sent.signature);
+      const restored = DocumentExchange.import(saved, { key: m.sellerKey, now: m.now });
+      assert.strictEqual(restored.export().lastReveal.signature, sent.signature);
+    });
   });
 });

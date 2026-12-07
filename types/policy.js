@@ -914,8 +914,12 @@ function buildHashlockTapscript (opts = {}) {
     throw new Error('buildHashlockTapscript: commitmentHex must be 32-byte hex');
   }
   const commitment = Buffer.from(commitmentHex, 'hex');
-  const sizeCheck = opts.preimageBytes != null
-    ? [script.OPS.OP_SIZE, script.number.encode(Number(opts.preimageBytes)), script.OPS.OP_EQUALVERIFY]
+  const preimageBytes = opts.preimageBytes != null ? Number(opts.preimageBytes) : null;
+  if (preimageBytes != null && (!Number.isInteger(preimageBytes) || preimageBytes < 1 || preimageBytes > 520)) {
+    throw new Error('buildHashlockTapscript: preimageBytes must be an integer from 1 to 520');
+  }
+  const sizeCheck = preimageBytes != null
+    ? [script.OPS.OP_SIZE, script.number.encode(preimageBytes), script.OPS.OP_EQUALVERIFY]
     : [];
   if (opts.pubkeyHex) {
     const pk = Buffer.from(String(opts.pubkeyHex).trim().toLowerCase(), 'hex');

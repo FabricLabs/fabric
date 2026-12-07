@@ -1210,7 +1210,10 @@ class DocumentExchange extends EventEmitter {
       history: this._state.history.slice(),
       // Seller: ciphertexts a connection refused, as sent (resealing would
       // change the hashes the signed terms commit to).
-      undelivered: (this._undelivered || []).map((d) => ({ index: d.index, ciphertext: Buffer.from(d.ciphertext).toString('hex') }))
+      undelivered: (this._undelivered || []).map((d) => ({ index: d.index, ciphertext: Buffer.from(d.ciphertext).toString('hex') })),
+      // The reveal already sent. Restoring these bytes lets a restarted
+      // seller resend it; re-signing is only the fallback.
+      lastReveal: this._lastReveal && this._lastReveal.type === TYPES.REVEAL ? this._lastReveal : null
     };
   }
 
@@ -1238,9 +1241,12 @@ class DocumentExchange extends EventEmitter {
       reason: data.reason || null,
       history: Array.isArray(data.history) ? data.history.slice() : []
     });
-    // A seller that already revealed re-signs its reveal, so a settled
-    // exchange can resend it after a restart (`settleLightning`).
-    if (data.role === 'seller' && (data.status === 'revealed' || data.status === 'complete') && ex._state.terms && ex._state.secretHex && ex._priv) {
+    // The reveal that was sent, unchanged. A seller that already revealed
+    // and has no saved reveal re-signs one, so settleLightning can resend
+    // after a restart instead of calling reveal() on a completed exchange.
+    if (data.role === 'seller' && data.lastReveal && data.lastReveal.type === TYPES.REVEAL && ex._state.terms && verifyBody(data.lastReveal, ex._state.terms.seller)) {
+      ex._lastReveal = data.lastReveal;
+    } else if (data.role === 'seller' && (data.status === 'revealed' || data.status === 'complete') && ex._state.terms && ex._state.secretHex && ex._priv) {
       ex._lastReveal = createReveal({ terms: ex._state.terms, secretHex: ex._state.secretHex }, ex._priv);
     }
     if (data.role === 'seller' && Array.isArray(data.undelivered) && data.undelivered.length) {

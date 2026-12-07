@@ -1048,7 +1048,14 @@ open (opts = {}) {
     const record = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
     const data = record(snapshot);
     for (const snap of list(data.sessions)) {
-      try { this.add(ChannelSession.import(snap, this.localPrivateKey, this._sessionDeps())); } catch (_) { /* skip foreign / duplicate */ }
+      try {
+        this.add(ChannelSession.import(snap, this.localPrivateKey, this._sessionDeps()));
+      } catch (err) {
+        // An old HTLC claim script cannot be rebuilt. Skipping the session
+        // would drop its revocations on the next export. The caller has to
+        // settle that channel on the version that signed it.
+        if (err && /old claim script/.test(String(err.message))) throw err;
+      }
     }
     for (const [alias, id] of Object.entries(record(data.peers))) if (this.has(id)) this.peers.set(alias, id);
     for (const [k, v] of Object.entries(record(data.forwards))) this.forwards.set(k, v);

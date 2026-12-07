@@ -958,6 +958,15 @@ class Store extends Actor {
   async _set (key, value, route) {
     const parentError = await this._parentError(route.path);
     if (parentError) throw new Error(`[FABRIC:STORE] ${parentError}`);
+    // Load persisted ancestors before the child is placed in memory. A child
+    // write must not invent a parent that hides fields Level already holds.
+    if (this.db && this.settings.persistent !== false) {
+      try {
+        await this._hydrateMissingParents(pointer.parse(route.path));
+      } catch (E) {
+        if (this.settings.strict) throw E;
+      }
+    }
     const persisting = !!this.db && this.settings.persistent !== false;
     const json = persistedJson(value);
     const sizeError = persisting ? persistedSizeError(route.path, json) : null;

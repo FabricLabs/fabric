@@ -3104,6 +3104,22 @@ class ChannelSession {
         throw new Error('channel snapshot has HTLCs under the old claim script: settle them before upgrading');
       }
     }
+    // Revoked counterparty commitments are justice transactions. Rebuilding
+    // one with a newer claim script changes its txid, and the penalty is
+    // then skipped. Refuse the snapshot while any such commitment remains.
+    for (const [txid, stale] of Object.entries(s._state.revoked || {})) {
+      const htlcs = stale && stale.state && stale.state.htlcs;
+      if (!Array.isArray(htlcs) || !htlcs.length || !stale.pointHex) continue;
+      let commitment = null;
+      try {
+        commitment = Channel.buildCommitment(s.funding, Object.assign({ fundedTxHex: s.fundedTxHex }, stale.state), { holder: 'remote', holderPoint: stale.pointHex });
+      } catch (_) {
+        commitment = null;
+      }
+      if (!commitment || commitment.txid !== txid) {
+        throw new Error('channel snapshot has HTLCs under the old claim script: settle them before upgrading');
+      }
+    }
     return s;
   }
 }

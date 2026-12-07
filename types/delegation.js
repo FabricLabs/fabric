@@ -2191,12 +2191,15 @@ class Delegation extends EventEmitter {
   /** @private */
   _receiveRequest (input, context) {
     return this._serial((state) => {
-      // One intake clock, never behind a time intake already used: a wall
-      // clock moved back cannot re-admit a request pruned at its deadline.
-      const now = this._intakeNow(state);
+      // Candidate intake time, not yet stored. A request that fails the
+      // window or names another participant must not move the watermark:
+      // a clock that jumps ahead and then returns would otherwise reject
+      // fresh requests for the rest of that jump.
+      const now = Math.max(this._now(), Number(state.inboxWatermark) || 0);
       const read = delegation.readRequest(input, { now });
       if (!read.ok) return read;
       if (read.request.target.slice(2) !== this._x()) return { ok: false, error: 'the request is for another participant' };
+      state.inboxWatermark = now;
       this._pruneInbox(state, now);
       if (state.inbox[read.hash]) return { ok: true, type: 'DELEGATION_REQUEST', hash: read.hash, duplicate: true, status: state.inbox[read.hash].status };
       const auth = delegation.authorize(read, this._grants(state, 'given'), { revoked: this._revokedSet(state), networkOf: this.settings.networkOf });

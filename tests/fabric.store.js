@@ -119,6 +119,29 @@ describe('@fabric/core/types/store', function () {
       assert.deepStrictEqual(store._state.content.list, [2]);
     });
 
+    it('a child write keeps fields Level already stored on the parent', async function () {
+      const store = new Store({ strict: true });
+      let reads = 0;
+      store.db = {
+        get: async (key) => {
+          if (key !== '/a') return undefined;
+          reads += 1;
+          if (reads === 1) {
+            await new Promise((resolve) => setImmediate(resolve));
+            await new Promise((resolve) => setImmediate(resolve));
+          }
+          return JSON.stringify({ x: 1 });
+        },
+        put: async () => {},
+        keys: async function * () {},
+        batch: async () => {}
+      };
+      const reading = store.get('/a');
+      await new Promise((resolve) => setImmediate(resolve));
+      await store.set('/a/b', 2);
+      assert.deepStrictEqual(await reading, { x: 1, b: 2 });
+    });
+
     it('refuses to remove a non-index key under an array stored before a reopen', async function () {
       const batches = [];
       const store = new Store({ strict: true });
