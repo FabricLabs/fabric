@@ -36,7 +36,7 @@ follows them cannot be made to sign something a site chose for it.
 | Tag | Signed string |
 |-----|---------------|
 | `Fabric/Message` | Wire frame header ‖ body (`types/message`) |
-| `Fabric/Sign` | Generic `Key#sign` / `Key#verify` |
+| `Fabric/Sign` | Generic `Key#sign` / `Key#verify` only: no Fabric type signs under it on its own behalf |
 | `Fabric/FederationWitness` | Threshold witnesses over canonical JSON naming its `kind` (Beacon epochs, federation blocks, execution runs, `Federation#sign`) |
 | `Fabric/ContractState` | Contract-namespace state tip (`Contract.stateSigning`) |
 | `Fabric/SidechainState` | Sidechain state patch proposal (`Chain.sidechain`) |
@@ -50,6 +50,12 @@ follows them cannot be made to sign something a site chose for it.
 | `Fabric/PassportCosigner` | `fabric-cosigner:1\n<scope>\n<identity>\n<cosigner>` — a cosigner key vouching for its identity within one scope (a Passport sign-in, a delegation grant, a group contract) |
 | `Fabric/OracleAttestation` | Oracle attestations (peering capability, price quotes) |
 | `Fabric/FederationInvite` | Signed federation contract invites |
+| `Fabric/Token` | Signed capability tokens (`Token#toSignedString` payload JSON; `fabric-token-capability:1:<cap>` for `Token#sign`) — Hub admin tokens |
+| `Fabric/DocumentExchange` | Negotiated blob exchange bodies (`types/documentExchange`): open, terms, funded, reveal, abort |
+| `Fabric/Identity` | `Identity#sign` / `Identity#verify` (arbitrary bytes signed as an identity) |
+| `Fabric/Contract` | `Contract#signWith` (the contract's generic message JSON) |
+| `Fabric/Service` | `Service#_signWithOwnID` |
+| `Fabric/Capability` | `Capability` scaffold tokens |
 
 Add a tag there for every new purpose; do not reuse one whose strings could be
 confused with yours.

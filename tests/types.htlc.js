@@ -6,7 +6,7 @@ const bitcoin = require('bitcoinjs-lib');
 const ecc = require('../types/ecc');
 const Htlc = require('../types/htlc');
 const publishedDocumentEnvelope = require('../types/document').publishEnvelope;
-const { networkForFabricName } = require('../types/policy');
+const { networkForFabricName, buildHashlockTapscript } = require('../types/policy');
 const { BIP125_SEQUENCE_LOCKTIME_ONLY, sequenceSignalsOptInRbf } = require('../types/policy');
 const vectors = require('./fixtures/htlc-vectors.json');
 
@@ -199,6 +199,15 @@ describe('types/htlc', function () {
     assert.strictEqual(Htlc.fundingHints({ paymentAddress: htlc.address, amountSats: 0 }).bitcoinUri, '');
   });
 
+  it('requires a 32-byte preimage before hashing (OP_SIZE 32 OP_EQUALVERIFY)', function () {
+    const htlc = new Htlc(settings);
+    const chunks = bitcoin.script.decompile(htlc.claimScript);
+    assert.strictEqual(chunks[0], bitcoin.opcodes.OP_SIZE);
+    assert.strictEqual(bitcoin.script.number.decode(Buffer.from(chunks[1])), 32);
+    assert.strictEqual(chunks[2], bitcoin.opcodes.OP_EQUALVERIFY);
+    assert.strictEqual(chunks[3], bitcoin.opcodes.OP_SHA256);
+  });
+
   it('maps bare "test" to mainnet, never regtest', function () {
     assert.strictEqual(networkForFabricName('test'), bitcoin.networks.bitcoin);
     assert.strictEqual(new Htlc(Object.assign({}, settings, { network: 'test' })).address, vectors.networks.mainnet.address);
@@ -268,5 +277,11 @@ describe('types/htlc', function () {
       confirmations: 1,
       refundLocktimeHeight: 10000
     }), /claim-safety|inside 6 blocks|refund lock/);
+  });
+
+  it('refuses a hashlock preimage longer than a stack element', function () {
+    const commitmentHex = crypto.randomBytes(32).toString('hex');
+    assert.throws(() => buildHashlockTapscript({ commitmentHex, preimageBytes: 521 }), /1 to 520/);
+    assert.ok(buildHashlockTapscript({ commitmentHex, preimageBytes: 32 }).length > 0);
   });
 });

@@ -110,7 +110,7 @@ describe('@fabric/core L1 document publish & distribution', function () {
     assert.ok(Buffer.isBuffer(buf) && buf.length > 0);
   });
 
-  it('networked peers receive priced documentPublish (publisher can quote sats)', async function () {
+  it('a priced publish gossips nothing: it is listed for exchange only', async function () {
     const port = await getFreePort();
     const server = new Peer(Object.assign(
       { verbosity: 1 },
@@ -158,14 +158,11 @@ describe('@fabric/core L1 document publish & distribution', function () {
 
     await new Promise((r) => setTimeout(r, 400));
 
-    const canonical = offers.filter((e) => e.source === 'canonical');
-    const pricing = offers.filter((e) => e.source === 'pricing');
-    assert.strictEqual(canonical.length, 1, 'buyer should observe canonical DOCUMENT_PUBLISH');
-    assert.strictEqual(pricing.length, 1, 'buyer should observe pricing gossip when rateSats > 0');
-    assert.strictEqual(canonical[0].documentId, docKey);
-    assert.strictEqual(pricing[0].documentId, docKey);
-    assert.strictEqual(pricing[0].rateSats, askSats);
-    assert.strictEqual(server._state.content.documents[docKey], body);
+    assert.strictEqual(offers.length, 0, 'no canonical or pricing gossip for a priced document');
+    const item = server._sealedBlobInventoryItems({}).find((it) => it.id === docKey);
+    assert.ok(item, 'the seller lists it for exchange');
+    assert.strictEqual(item.exchange, 1);
+    assert.ok(item.rateSats * item.blobTotal >= askSats);
 
     await server.stop();
     await client.stop();
@@ -226,7 +223,7 @@ describe('@fabric/core L1 document publish & distribution', function () {
     await client.stop();
   });
 
-  it('serveLocalDocumentInventory answers INVENTORY_REQUEST with L1 contentHash and rate', async function () {
+  it('serveLocalDocumentInventory answers INVENTORY_REQUEST with a hash-free exchange listing', async function () {
     const port = await getFreePort();
     const server = new Peer(Object.assign(
       { verbosity: 1, serveLocalDocumentInventory: true },
@@ -265,10 +262,6 @@ describe('@fabric/core L1 document publish & distribution', function () {
     const body = 'listed from peer state.';
     const askSats = 42_000;
     server._publishDocument(docKey, body, askSats);
-    // Priced docs seal by default: inventory contentHash is SHA256(K), not envelope purchase hash.
-    const sealed = server._getDocumentSealedMeta(docKey);
-    assert.ok(sealed && sealed.paymentHashHex, 'priced publish should seal content key');
-    const expectHash = sealed.paymentHashHex;
 
     await new Promise((r) => setTimeout(r, 300));
 
@@ -278,9 +271,12 @@ describe('@fabric/core L1 document publish & distribution', function () {
     await new Promise((r) => setTimeout(r, 500));
 
     assert.strictEqual(inv.length, 1);
-    assert.strictEqual(inv[0].message.object.items[0].contentHash, expectHash);
-    assert.strictEqual(inv[0].message.object.items[0].sealed, true);
-    assert.strictEqual(inv[0].message.object.items[0].rateSats, askSats);
+    const item = inv[0].message.object.items[0];
+    assert.strictEqual(item.id, docKey);
+    assert.strictEqual(item.contentHash, undefined, 'no hash of a sealed document is listed');
+    assert.strictEqual(item.sealed, true);
+    assert.strictEqual(item.exchange, 1);
+    assert.strictEqual(item.rateSats * item.blobTotal >= askSats, true);
 
     await server.stop();
     await client.stop();
@@ -345,9 +341,6 @@ describe('@fabric/core L1 document publish & distribution', function () {
     const docKey = 'relay-star/catalog-item';
     const body = 'inventory via relaying router';
     holder._publishDocument(docKey, body, 33_000);
-    const sealed = holder._getDocumentSealedMeta(docKey);
-    assert.ok(sealed && sealed.paymentHashHex, 'priced publish should seal content key');
-    const expectHash = sealed.paymentHashHex;
 
     await new Promise((r) => setTimeout(r, 400));
 
@@ -358,8 +351,9 @@ describe('@fabric/core L1 document publish & distribution', function () {
 
     assert.ok(gotInventory, 'buyer should receive relayed INVENTORY_RESPONSE');
     assert.strictEqual(inv[0].message.object.items[0].id, docKey);
-    assert.strictEqual(inv[0].message.object.items[0].contentHash, expectHash);
+    assert.strictEqual(inv[0].message.object.items[0].contentHash, undefined);
     assert.strictEqual(inv[0].message.object.items[0].sealed, true);
+    assert.strictEqual(inv[0].message.object.items[0].exchange, 1);
 
     await router.stop();
     await holder.stop();

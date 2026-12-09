@@ -34,6 +34,7 @@ const Key = require('./key');
 const truncateMiddle = require('../functions/truncateMiddle');
 const { chatTextOf, chatActorIdOf, formatChatLogLine } = require('../functions/fabricChatText');
 const { tryParsePersistedJson, tryParseWireJson, messageDataToString } = require('../functions/wireJson');
+const { stringifyRedacted } = require('../functions/redactSecrets');
 const { CliDocumentExchange } = require('./documentBook').exchange;
 const { findSession, listRefundCandidates } = require('./documentBook');
 const cliContracts = (function () {
@@ -512,7 +513,8 @@ class CLI extends FabricShell {
       getSettings: () => this.settings,
       getNetworkName: () => (this.settings && this.settings.network) || 'regtest',
       onNotice: (msg) => this._appendMessage(msg),
-      onWarning: (msg) => this._appendWarning(msg)
+      onWarning: (msg) => this._appendWarning(msg),
+      onDocumentStored: (documentId, buffer) => this._storeDocument(documentId, buffer)
     });
     this.documents = this.documentExchange.documents;
     /** Last remote inventory catalogs keyed by peer address. */
@@ -771,9 +773,6 @@ class CLI extends FabricShell {
     this.node.on('file', this._handlePeerFileReceive.bind(this));
     this.node.on('documentReceived', this._handlePeerDocumentReceived.bind(this));
     this.node.on('documentBlobRejected', this._handlePeerDocumentBlobRejected.bind(this));
-    this.node.on('documentCiphertextReceived', this._handlePeerDocumentCiphertextReceived.bind(this));
-    this.node.on('documentAwaitingKey', this._handlePeerDocumentAwaitingKey.bind(this));
-    this.node.on('documentOpened', this._handlePeerDocumentOpened.bind(this));
 
     // ## Anchor handlers
     // ### Bitcoin
@@ -1443,6 +1442,40 @@ class CLI extends FabricShell {
     this.fs.publish('STATE', JSON.stringify(state, null, '  '));
   }
 
+  /**
+   * Write the Peer's state to `STATE` now, not at the next `state` event
+   * (which only the P2P pong path emits): a document just bought or
+   * received must survive a restart.
+   * @private
+   */
+  _persistPeerState () {
+    if (!this.node || !this.fs || typeof this.fs.publish !== 'function') return;
+    try {
+      this.fs.publish('STATE', JSON.stringify(this.node.state, null, '  '));
+    } catch (err) {
+      this._appendWarning(`[FABRIC:CLI] could not write STATE: ${err && err.message ? err.message : err}`);
+    }
+  }
+
+  /**
+   * Keep a document that arrived whole (verified transfer or document
+   * exchange) in the library and on disk.
+   * @private
+   * @param {string} documentId
+   * @param {Buffer} buffer
+   */
+  _storeDocument (documentId, buffer) {
+    const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || '');
+    this.documents[documentId] = buf;
+    this._state.content.documents[documentId] = buf.toString('hex');
+    if (this.node && typeof this.node._storeReceivedDocument === 'function') {
+      this.node._storeReceivedDocument(documentId, buf);
+    } else {
+      this._syncDocumentToPeer(documentId, buf.toString('utf8'));
+    }
+    this._persistPeerState();
+  }
+
   async _handleSourceLog (msg) {
     this._appendMessage(msg);
   }
@@ -1652,6 +1685,14 @@ class CLI extends FabricShell {
     const opts = {};
     if (maxSatsArg != null && /^\d+$/.test(String(maxSatsArg))) {
       opts.maxSats = Number(maxSatsArg);
+    }
+    // A document some peer lists for exchange (free or priced) is fetched the
+    // way /buy fetches it: one protocol, each chunk checked as it arrives.
+    const listed = this.documentExchange && typeof this.documentExchange.exchangeListings === 'function'
+      ? this.documentExchange.exchangeListings(documentId, directedPeer || 'auto')
+      : [];
+    if (listed.length) {
+      return this._applyExchangeResult(this.documentExchange.buy(documentId, directedPeer || 'auto', opts.maxSats != null ? opts.maxSats : null));
     }
     const ok = this.node.requestDocument(documentId, directedPeer, opts);
     if (!ok) {
@@ -1873,52 +1914,13 @@ class CLI extends FabricShell {
   }
 
   async _handleWalletHtlcClaim (ev) {
-    if (!ev || !ev.preimageHex) return;
-    const session = ev.settlementId
-      ? findSession(this.purchaseSessions, ev.settlementId)
-      : null;
-    const documentId = (session && session.documentId) ||
-      (ev.documentId) ||
-      null;
-    // Prefer settlement match; else try any awaiting_key session with this payment hash.
-    let target = session;
-    if (!target && ev.paymentHashHex) {
-      for (const row of this.purchaseSessions.values()) {
-        if (row && row.contentHashHex === ev.paymentHashHex &&
-            (row.status === 'awaiting_key' || row.status === 'delivery_pending')) {
-          target = row;
-          break;
-        }
-      }
-    }
-    if (!target) {
-      if (documentId && this.node) {
-        const opened = this.node.openSealedDeliveryWithPreimage(documentId, ev.preimageHex);
-        if (opened.ok) {
-          this._appendMessage(`Opened ${documentId} from wallet claim watch (${ev.txid}).`);
-        }
-      }
-      return;
-    }
-    if (target.status === 'complete') return;
-    target.claimTxid = ev.txid || target.claimTxid;
-    if (!this.node) return;
-    const opened = this.node.openSealedDeliveryWithPreimage(target.documentId, ev.preimageHex);
-    if (opened.ok) {
-      target.status = 'complete';
-      target.openedFrom = 'wallet_claim_watch';
-      this._appendMessage(
-        `Auto-opened ${target.documentId} from on-chain claim ${ev.txid} (wallet watch).`
-      );
-    } else if (opened.error && /no pending sealed delivery/i.test(opened.error)) {
-      target.claimTxid = ev.txid;
-      this._appendMessage(
-        `Claim preimage stored for ${target.settlementId}; awaiting sealed ciphertext then retry open.`
-      );
-      target.pendingClaimPreimageHex = ev.preimageHex;
-    } else {
-      this._appendWarning(`Wallet claim open failed: ${opened.error}`);
-    }
+    if (!ev || !ev.settlementId) return;
+    const session = findSession(this.purchaseSessions, ev.settlementId);
+    if (!session) return;
+    // The seller claimed: record it. The claim preimage opens nothing (sealed
+    // documents are delivered only inside a document exchange).
+    session.claimTxid = ev.txid || session.claimTxid;
+    this._appendMessage(`HTLC claim observed for ${session.settlementId}: ${ev.txid}`);
   }
 
   async _handleWalletHtlcRefund (ev) {
@@ -2266,9 +2268,9 @@ class CLI extends FabricShell {
   }
 
   async _handlePeerFileReceive (ev) {
-    // Indexed frames are handled via documentReceived / documentBlobRejected / awaiting_key.
+    // Indexed frames are handled via documentReceived / documentBlobRejected.
     if (ev && (ev.status === 'need_more' || ev.status === 'complete' ||
-        ev.status === 'reject' || ev.status === 'awaiting_key')) {
+        ev.status === 'reject')) {
       if (ev.status === 'need_more') {
         this._appendMessage(
           `Receiving ${ev.documentId}: blob ${ev.received}/${ev.total} verified…`
@@ -2279,49 +2281,6 @@ class CLI extends FabricShell {
     this._appendMessage('Received file frame (awaiting verification).');
   }
 
-  async _handlePeerDocumentCiphertextReceived (ev) {
-    if (!ev || !ev.documentId) return;
-    for (const session of this.purchaseSessions.values()) {
-      if (session && session.documentId === ev.documentId &&
-          (session.status === 'delivery_pending' || session.status === 'confirmed')) {
-        session.status = 'awaiting_key';
-      }
-      if (session && session.documentId === ev.documentId && session.pendingClaimPreimageHex && this.node) {
-        const opened = this.node.openSealedDeliveryWithPreimage(
-          session.documentId,
-          session.pendingClaimPreimageHex
-        );
-        if (opened.ok) {
-          session.status = 'complete';
-          session.openedFrom = 'wallet_claim_watch';
-          delete session.pendingClaimPreimageHex;
-          this._appendMessage(
-            `Opened ${session.documentId} with stored claim preimage after ciphertext arrived.`
-          );
-        }
-      }
-    }
-    this._appendMessage(
-      `Verified sealed ciphertext for ${ev.documentId} (${ev.buffer && ev.buffer.length} bytes). Awaiting content key…`
-    );
-  }
-
-  async _handlePeerDocumentAwaitingKey (ev) {
-    if (!ev || !ev.documentId) return;
-    this._appendMessage(`Document ${ev.documentId} ciphertext complete — awaiting content-key reveal.`);
-  }
-
-  async _handlePeerDocumentOpened (ev) {
-    if (!ev || !ev.documentId || !ev.buffer) return;
-    for (const session of this.purchaseSessions.values()) {
-      if (session && session.documentId === ev.documentId &&
-          (session.status === 'awaiting_key' || session.status === 'delivery_pending')) {
-        session.status = 'complete';
-      }
-    }
-    await this._handlePeerDocumentReceived(Object.assign({}, ev, { opened: true }));
-  }
-
   async _handlePeerDocumentReceived (ev) {
     if (!ev || !ev.documentId || !ev.buffer) return;
     if (!ev.verified) {
@@ -2329,13 +2288,10 @@ class CLI extends FabricShell {
     }
     const name = ev.documentId;
     const buf = ev.buffer;
-    this.documents[name] = buf;
-    this._state.content.documents[name] = buf.toString('hex');
-    this._syncDocumentToPeer(name, buf.toString('utf8'));
+    this._storeDocument(name, buf);
     const from = (ev.origin && ev.origin.name) || 'peer';
     this._appendMessage(
       `Verified document ${name} (${buf.length} bytes) from ${from}` +
-      (ev.opened ? ' (opened with content key)' : '') +
       (ev.merkleRootHex ? ` merkle=${ev.merkleRootHex.slice(0, 16)}…` : '') +
       (ev.unindexed ? ' (single unindexed frame)' : '') +
       ' — stored in local inventory.'
@@ -3245,7 +3201,8 @@ class CLI extends FabricShell {
   }
 
   _handleSettingsRequest () {
-    this._appendMessage(`Local Settings: ${JSON.stringify(this.settings, null, '  ')}`);
+    // Settings hold the seed, xprv, passphrase, and RPC passwords: never print them.
+    this._appendMessage(`Local Settings: ${stringifyRedacted(this.settings, '  ')}`);
   }
 
   _handleHelpRequest (params) {
@@ -3270,9 +3227,8 @@ class CLI extends FabricShell {
           `  /publish <id> <rateSats> - Gossip document (+ optional sat ask)\n` +
           `  /inventory [peer] [btc] - Local catalog, or request a peer's inventory\n` +
           `  /offers [id]   - Ranked sale offers (price/latency/score)\n` +
-          `  /buy <id> [seller|auto] [sats] - Open L1 purchase session\n` +
-          `  /confirm <settlementId> <txid> - Verify pay + request delivery\n` +
-          `  /claimwatch <id> [claimTxid] - Open sealed doc from on-chain claim preimage\n` +
+          `  /buy <id> [seller|auto] [maxSats] - Fetch a listed document by exchange (free or paid)\n` +
+          `  /confirm <settlementId> <txid> - Verify an exchange (or legacy) payment\n` +
           `  /refunds [filter] - List outstanding / failed / mature refunds\n` +
           `  /refund <id> [addr] [feeSats] - Buyer refund after HTLC locktime\n` +
           `  /request <id> [peer] [maxSats] - Ask for a document (seller /approve)\n` +

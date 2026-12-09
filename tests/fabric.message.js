@@ -1035,7 +1035,8 @@ const {
   deliver,
   assertLocalObserve,
   peelReadyPeer,
-  Key
+  Key,
+  NOISE_CLAIM
 } = require('./helpers/peer');
 const SIGNING_TAGS = require('../types/key').TAGS;
 const Bech32 = require('../types/bech32');
@@ -1053,7 +1054,7 @@ function buildSessionOfferBody (peer, authorKey, nonce) {
       parentPubkey: authorKey.pubkey,
       parentSignature: authorKey.signSchnorr(proof, SIGNING_TAGS.SESSION_KEY).toString('hex')
     },
-    object: { challenge: nonce }
+    object: { challenge: nonce, noiseBinding: NOISE_CLAIM }
   };
 }
 
@@ -2065,6 +2066,11 @@ describe('Message legacy bodies', function () {
         object: { initiator: 'a'.repeat(20), counterparty: 'b'.repeat(20), solution: '0011223344556677', maxFrameBytes: 65536 }
       };
       assert.deepStrictEqual(roundTrip('SessionOpen', open), open);
+    });
+
+    it('a session offer never carries the identity xpub', function () {
+      assert.strictEqual(claim.parentXpub, null);
+      assert.ok(!/[xt]pub[1-9A-HJ-NP-Za-km-z]{20,}/.test(JSON.stringify(sessionOffer)));
     });
 
     it('a field session offer passes the key-exchange check like JSON', function () {

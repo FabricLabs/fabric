@@ -11,6 +11,11 @@ const net = require('net');
 const { EventEmitter } = require('events');
 const { PassThrough } = require('stream');
 const SIGNING_TAGS = require('../types/key').TAGS;
+
+// Noise statics a fake connection "saw", and the mirrored binding the remote
+// signs into its session offer / open (Peer#_checkSessionNoiseBinding).
+const NOISE_SEEN = Object.freeze({ local: '11'.repeat(32), remote: '22'.repeat(32) });
+const NOISE_CLAIM = Object.freeze({ local: NOISE_SEEN.remote, remote: NOISE_SEEN.local });
 const Bech32 = require('../types/bech32');
 const Hash256 = require('../types/hash256');
 
@@ -1144,7 +1149,7 @@ describe('@fabric/core/types/peer', function () {
         assert.ok(/^[0-9a-f]{64}$/.test(body.merkleRootHex));
       });
       it('multi-blob P2P_FILE_SEND reassembles and rejects wrong bytes', function () {
-        const seller = new Peer({ listen: false, peersDb: null, sealPricedDocuments: false });
+        const seller = new Peer({ listen: false, peersDb: null });
         const buyer = new Peer({ listen: false, peersDb: null });
         const payload = Buffer.alloc(5000, 0x7a).toString('utf8');
         seller._state.content.documents = { 'doc-xl': payload };
@@ -1180,7 +1185,7 @@ describe('@fabric/core/types/peer', function () {
       });
       it('P2P_FILE_SEND of a document over MAX_DOCUMENT_BLOBS blobs warns and sends nothing', function () {
         const { MAX_DOCUMENT_BLOBS } = require('../constants');
-        const seller = new Peer({ listen: false, peersDb: null, sealPricedDocuments: false });
+        const seller = new Peer({ listen: false, peersDb: null });
         seller._state.content.documents = { 'doc-huge': 'x'.repeat(MAX_DOCUMENT_BLOBS + 1) };
         seller.settings.inventoryBlobChunkBytes = 1;
         const frames = [];
@@ -1190,143 +1195,6 @@ describe('@fabric/core/types/peer', function () {
         assert.strictEqual(seller._sendP2pFileSendToPeer('doc-huge', 'buyer:3'), false);
         assert.strictEqual(frames.length, 0);
         assert.ok(warnings.some((w) => /Cannot send document doc-huge/.test(w)));
-      });
-      it('sealed priced doc: ciphertext without key; open only after settlement authorize', function () {
-        const seller = new Peer({
-          listen: false,
-          peersDb: null,
-          sealPricedDocuments: true,
-          // Exercise settlement → DOCUMENT_REQUEST auto-fulfill path (off by default).
-          autoFulfillDocumentRequests: true
-        });
-        const buyer = new Peer({ listen: false, peersDb: null });
-        const secret = 'sealed-secret-' + 'Z'.repeat(3000);
-        seller._publishDocument('doc-seal', secret, 250);
-        const meta = seller._getDocumentSealedMeta('doc-seal');
-        assert.ok(meta && meta.paymentHashHex);
-
-        let opened = null;
-        let cipher = null;
-        buyer.on('documentCiphertextReceived', (ev) => { cipher = ev; });
-        buyer.on('documentReceived', (ev) => { opened = ev; });
-
-        seller.connections['buyer:2'] = {
-          _writeFabric: (buf) => buyer._handleFabricMessage(buf, { name: 'seller:2' }, null)
-        };
-
-        // Unpaid request path: ciphertext only.
-        assert.ok(seller._sendP2pFileSendToPeer('doc-seal', 'buyer:2', { revealKey: false }));
-        assert.ok(cipher && cipher.verified);
-        assert.strictEqual(opened, null);
-        assert.ok(!buyer._state.content.documents['doc-seal']);
-
-        // Explicit revealKey (seller-side after settlement) unlocks.
-        assert.ok(seller._sendP2pFileSendToPeer('doc-seal', 'buyer:2', { revealKey: true }));
-        assert.ok(opened && opened.opened && opened.verified);
-        assert.strictEqual(opened.buffer.toString('utf8'), secret);
-
-        // A refused write (closed stream, legacy frame cap) is not a send, and no key follows it.
-        let revealed = 0;
-        seller.on('documentContentKeyRevealed', () => { revealed += 1; });
-        seller.connections['buyer:legacy'] = { _writeFabric: () => false };
-        assert.strictEqual(seller._sendP2pFileSendToPeer('doc-seal', 'buyer:legacy', { revealKey: true }), false);
-        assert.strictEqual(revealed, 0);
-
-        // DocumentRequest echoing public paymentHash alone must not unlock.
-        const buyer2 = new Peer({ listen: false, peersDb: null });
-        let opened2 = null;
-        buyer2.on('documentReceived', (ev) => { opened2 = ev; });
-        seller.connections['buyer:3'] = {
-          _writeFabric: (buf) => buyer2._handleFabricMessage(buf, { name: 'seller:3' }, null)
-        };
-        const echoReq = Message.fromLegacyBody('DocumentRequest', {
-          document: 'doc-seal',
-          contentHashHex: meta.paymentHashHex
-        });
-        echoReq.signWithKey(buyer2.key);
-        seller._handleFabricMessage(echoReq.toBuffer(), { name: 'buyer:3' }, null);
-        assert.strictEqual(opened2, null);
-
-        // After authorizeDocumentKeyReveal, matching request unlocks via auto-fulfill.
-        const buyer3 = new Peer({ listen: false, peersDb: null });
-        let opened3 = null;
-        buyer3.on('documentReceived', (ev) => { opened3 = ev; });
-        seller.connections['buyer:4'] = {
-          _writeFabric: (buf) => buyer3._handleFabricMessage(buf, { name: 'seller:4' }, null)
-        };
-        const auth = seller.authorizeDocumentKeyReveal({
-          documentId: 'doc-seal',
-          contentHashHex: meta.paymentHashHex,
-          settlementId: 'test-settlement'
-        });
-        assert.ok(auth.ok, auth.error);
-        const okReq = Message.fromLegacyBody('DocumentRequest', {
-          document: 'doc-seal',
-          contentHashHex: meta.paymentHashHex
-        });
-        okReq.signWithKey(buyer3.key);
-        seller._handleFabricMessage(okReq.toBuffer(), { name: 'buyer:4' }, null);
-        assert.ok(opened3 && opened3.opened);
-        assert.strictEqual(opened3.buffer.toString('utf8'), secret);
-      });
-      it('junk DocumentContentKeyReveal cannot burn sealed open slot', function () {
-        const {
-          prepareSealedSale,
-          buildKeyRevealMessage,
-          KEY_REVEAL_TYPE
-        } = require('../types/document');
-        const buyer = new Peer({ listen: false, peersDb: null });
-        const attacker = new Key();
-        const seller = new Key();
-        const sale = prepareSealedSale(Buffer.from('cooperative-secret', 'utf8'));
-        const docId = 'doc-reveal-dos';
-        buyer.pendingSealedDeliveries[docId] = {
-          ciphertext: sale.ciphertext,
-          merkleRootHex: 'aa'.repeat(32),
-          paymentHashHex: sale.paymentHashHex,
-          iv: sale.encryption.iv,
-          plaintextSha256: sale.plaintextSha256,
-          origin: { name: 'seller' },
-          updated: Date.now()
-        };
-
-        let opened = null;
-        let warned = 0;
-        buyer.on('documentReceived', (ev) => { opened = ev; });
-        buyer.on('warning', (msg) => {
-          if (/DocumentContentKeyReveal rejected/i.test(String(msg))) warned++;
-        });
-
-        // Attacker echoes public paymentHash with a wrong key — must not claim the slot.
-        const junkBody = {
-          type: KEY_REVEAL_TYPE,
-          object: {
-            documentId: docId,
-            keyHex: '00'.repeat(32),
-            paymentHashHex: sale.paymentHashHex
-          }
-        };
-        const junkMsg = Message.fromLegacyBody('DOCUMENT_KEY_REVEAL', junkBody).signWithKey(attacker);
-        buyer._handleFabricMessage(junkMsg.toBuffer(), { name: 'attacker:1' }, null);
-        assert.ok(warned >= 1);
-        assert.strictEqual(opened, null);
-        assert.ok(buyer.pendingSealedDeliveries[docId]);
-        const logicKey = buyer._logicalRegistrationKey('DocumentContentKeyReveal', junkBody.object);
-        assert.strictEqual(logicKey, null);
-
-        // Seller's real reveal still opens.
-        const good = buildKeyRevealMessage({
-          documentId: docId,
-          keyHex: sale.keyHex,
-          paymentHashHex: sale.paymentHashHex,
-          iv: sale.encryption.iv,
-          plaintextSha256: sale.plaintextSha256
-        });
-        const goodMsg = Message.fromLegacyBody('DOCUMENT_KEY_REVEAL', good).signWithKey(seller);
-        buyer._handleFabricMessage(goodMsg.toBuffer(), { name: 'seller:1' }, null);
-        assert.ok(opened && opened.opened);
-        assert.strictEqual(opened.buffer.toString('utf8'), 'cooperative-secret');
-        assert.ok(!buyer.pendingSealedDeliveries[docId]);
       });
       it('DOCUMENT_REQUEST queues pending when autoFulfillDocumentRequests is false', function () {
         const peer = new Peer({
@@ -1458,52 +1326,6 @@ describe('@fabric/core/types/peer', function () {
         assert.strictEqual(outs.a, 0);
         assert.strictEqual(outs.b, 1);
       });
-      it('authorizeDocumentKeyReveal requires settlementId or txid', function () {
-        const peer = new Peer({ listen: false, peersDb: null });
-        const missing = peer.authorizeDocumentKeyReveal({
-          documentId: 'd1',
-          contentHashHex: 'ab'.repeat(32)
-        });
-        assert.strictEqual(missing.ok, false);
-        assert.match(missing.error, /settlementId or txid/);
-        const ok = peer.authorizeDocumentKeyReveal({
-          documentId: 'd1',
-          contentHashHex: 'ab'.repeat(32),
-          settlementId: 's1'
-        });
-        assert.strictEqual(ok.ok, true);
-      });
-      it('forceReveal is ignored unless allowForceDocumentKeyReveal is set', function () {
-        const peer = new Peer({
-          listen: false,
-          peersDb: null,
-          autoFulfillDocumentRequests: false,
-          allowForceDocumentKeyReveal: false,
-          sealPricedDocuments: true
-        });
-        peer._publishDocument('doc-force', 'secret-force', 50);
-        const meta = peer._getDocumentSealedMeta('doc-force');
-        assert.ok(meta && meta.paymentHashHex);
-        const pending = peer._queuePendingDocumentRequest('doc-force', { name: 'buyer:f' }, {
-          document: 'doc-force',
-          contentHashHex: meta.paymentHashHex
-        });
-        peer.connections['buyer:f'] = { _writeFabric: () => {} };
-        assert.strictEqual(
-          peer._mayRevealDocumentContentKey('doc-force', meta.paymentHashHex, {
-            contentHashHex: meta.paymentHashHex
-          }, { forceReveal: true }),
-          false
-        );
-        peer.settings.allowForceDocumentKeyReveal = true;
-        assert.strictEqual(
-          peer._mayRevealDocumentContentKey('doc-force', meta.paymentHashHex, {
-            contentHashHex: meta.paymentHashHex
-          }, { forceReveal: true }),
-          true
-        );
-        assert.ok(pending.key);
-      });
     });
 
     describe('_handleGenericMessage', function () {
@@ -1535,11 +1357,11 @@ describe('@fabric/core/types/peer', function () {
         });
         peer._handleGenericMessage({
           type: 98,
-          host: '10.4.5.6',
+          host: '198.51.100.56',
           port: 7777,
           transport: 'fabric'
         }, { name: '9.9.9.9:2' });
-        assert.ok(peer.candidates.some((c) => c.host === '10.4.5.6' && Number(c.port) === 7777));
+        assert.ok(peer.candidates.some((c) => c.host === '198.51.100.56' && Number(c.port) === 7777));
       });
       it('derived-key debug summary uses Key.pubkey not settings.public', function () {
         const peer = new Peer({ listen: false, peersDb: null });
@@ -1740,7 +1562,7 @@ describe('@fabric/core/types/peer', function () {
         assert.strictEqual(inner.name, 'd1');
         assert.strictEqual(Buffer.from(inner.body, 'base64').toString('utf8'), 'zz');
       });
-      it('_announceLocalDocumentsToPeer writes canonical + pricing buffers per document', function () {
+      it('_announceLocalDocumentsToPeer announces free documents only, never a priced one by hash', function () {
         const peer = new Peer({ listen: false, peersDb: null });
         peer._state.content.documents = { doc1: 'a', doc2: 'bb' };
         peer._state.content.documentRates = { doc1: 500, doc2: 0 };
@@ -1749,10 +1571,9 @@ describe('@fabric/core/types/peer', function () {
           _writeFabric: (b) => writes.push(b)
         };
         peer._announceLocalDocumentsToPeer('peerZ');
-        assert.strictEqual(writes.length, 3);
+        assert.strictEqual(writes.length, 1);
         assert.strictEqual(Message.fromBuffer(writes[0]).type, 'DOCUMENT_PUBLISH');
-        assert.strictEqual(Message.fromBuffer(writes[1]).type, 'P2P_DOCUMENT_PUBLISH');
-        assert.strictEqual(Message.fromBuffer(writes[2]).type, 'DOCUMENT_PUBLISH');
+        assert.ok(!writes.some((b) => Message.fromBuffer(b).type === 'P2P_DOCUMENT_PUBLISH'));
       });
       it('handles P2P_STATE_ANNOUNCE', function (done) {
         const peer = new Peer({ listen: false, peersDb: null });
@@ -2223,6 +2044,7 @@ describe('@fabric/core/types/peer', function () {
         const remoteProof = server._sessionKeyProofMessage(remotePeerId, remoteKey.pubkey, remoteKey.pubkey);
         let replyBuffer = null;
         server.connections[connAddress] = {
+          _fabricNoiseBinding: NOISE_SEEN,
           _writeFabric: (buf, socket) => { replyBuffer = buf; }
         };
 
@@ -2234,7 +2056,7 @@ describe('@fabric/core/types/peer', function () {
             parentPubkey: remoteKey.pubkey,
             parentSignature: remoteKey.signSchnorr(remoteProof, SIGNING_TAGS.SESSION_KEY).toString('hex')
           },
-          object: { challenge: 'cafebabe' }
+          object: { challenge: 'cafebabe', noiseBinding: NOISE_CLAIM }
         };
         const msg = Message.fromLegacyBody('P2P_SESSION_OFFER', content);
         msg.signWithKey(remoteKey);
@@ -2278,6 +2100,7 @@ describe('@fabric/core/types/peer', function () {
         server._addressToId = { [oldAddr]: remotePeerId };
 
         server.connections[newAddr] = {
+          _fabricNoiseBinding: NOISE_SEEN,
           _writeFabric: (buf) => { replyBuffer = buf; }
         };
 
@@ -2289,7 +2112,7 @@ describe('@fabric/core/types/peer', function () {
             parentPubkey: remoteKey.pubkey,
             parentSignature: remoteKey.signSchnorr(remoteProof, SIGNING_TAGS.SESSION_KEY).toString('hex')
           },
-          object: { challenge: 'challenge' }
+          object: { challenge: 'challenge', noiseBinding: NOISE_CLAIM }
         };
         const msg = Message.fromLegacyBody('P2P_SESSION_OFFER', content);
         msg.signWithKey(remoteKey);
@@ -2313,7 +2136,7 @@ describe('@fabric/core/types/peer', function () {
         const serverKey = new Key();
         const serverId = fabricIdOf(serverKey);
         const serverProof = peer._sessionKeyProofMessage(serverId, serverKey.pubkey, serverKey.pubkey);
-        peer.connections[connAddress] = { _writeFabric: () => {} };
+        peer.connections[connAddress] = { _fabricNoiseBinding: NOISE_SEEN, _writeFabric: () => {} };
 
         const content = {
           type: 'P2P_SESSION_OPEN',
@@ -2326,7 +2149,8 @@ describe('@fabric/core/types/peer', function () {
           object: {
             initiator: peer.identity.id,
             counterparty: serverId,
-            solution: 'challenge'
+            solution: 'challenge',
+            noiseBinding: NOISE_CLAIM
           }
         };
         const msg = Message.fromLegacyBody('P2P_SESSION_OPEN', content);
@@ -2345,7 +2169,7 @@ describe('@fabric/core/types/peer', function () {
         const serverKey = new Key();
         const serverId = fabricIdOf(serverKey);
         const serverProof = peer._sessionKeyProofMessage(serverId, serverKey.pubkey, serverKey.pubkey);
-        peer.connections[connAddress] = { _writeFabric: () => {} };
+        peer.connections[connAddress] = { _fabricNoiseBinding: NOISE_SEEN, _writeFabric: () => {} };
 
         const content = {
           type: 'P2P_SESSION_OPEN',
@@ -2358,7 +2182,8 @@ describe('@fabric/core/types/peer', function () {
           object: {
             initiator: peer.identity.id,
             counterparty: serverId,
-            solution: 'challenge'
+            solution: 'challenge',
+            noiseBinding: NOISE_CLAIM
           }
         };
         const msg = Message.fromLegacyBody('P2P_SESSION_OPEN', content);
@@ -3834,7 +3659,7 @@ describe('@fabric/core Peer wire limits', function () {
       assert.strictEqual(warnings.filter((w) => w.includes('Not delivering doc-many')).length, 1);
     });
 
-    it('refuses a sealed many-blob document once per peer', function () {
+    it('never sends a sealed document as file frames', function () {
       const peer = offlinePeer();
       const writes = [];
       peer.connections['127.0.0.1:14'] = {
@@ -3842,14 +3667,14 @@ describe('@fabric/core Peer wire limits', function () {
         _writeFabric (buf) { writes.push(buf); return true; }
       };
       const doc = Document.seal(Buffer.alloc(3 * Document.SEALED_CHUNK_BYTES, 5));
-      assert.ok(doc.blobs.length > 1);
+      assert.ok(peer.publishSealedDocument(doc, { rateSats: 1000, documentId: 'doc-sealed' }).ok);
       const refused = [];
-      peer.on('documentDeliveryRefused', (ev) => refused.push(ev));
+      peer.on('documentRequestRefused', (ev) => refused.push(ev));
       peer.on('warning', () => {});
-      assert.strictEqual(peer._sendSealedBlobsToPeer(doc, 'doc-sealed', '127.0.0.1:14', { revealKey: true }), false);
+      assert.strictEqual(peer._sendP2pFileSendToPeer('doc-sealed', '127.0.0.1:14'), false);
       assert.strictEqual(writes.length, 0);
       assert.strictEqual(refused.length, 1);
-      assert.strictEqual(refused[0].documentId, 'doc-sealed');
+      assert.match(refused[0].reason, /document exchange/);
     });
 
     it('clamps an advertised cap to MAX_FRAME_BYTES', function () {
@@ -3886,6 +3711,25 @@ describe('@fabric/core Peer wire limits', function () {
       assert.ok(!peer._state.content.documents || !peer._state.content.documents[longId]);
       peer._publishDocument('d'.repeat(MAX_DOCUMENT_ID_LENGTH), 'body');
       assert.strictEqual(peer._state.content.documents['d'.repeat(MAX_DOCUMENT_ID_LENGTH)], 'body');
+    });
+
+    it('never keeps a priced document\'s plaintext in the public catalog, before or after withdrawal', function () {
+      const peer = offlinePeer();
+      assert.strictEqual(peer._publishDocument('paid', 'secret', 1000), true);
+      const content = peer._state.content;
+      assert.ok(content.documentSealedBlobs.paid, 'listed for exchange');
+      assert.ok(!Object.prototype.hasOwnProperty.call(content.documents, 'paid'), 'no plaintext copy');
+      // A state from an older build that kept the plaintext beside the listing.
+      content.documents.paid = 'secret';
+      assert.strictEqual(peer.withdrawSealedDocument('paid'), true);
+      assert.ok(!Object.prototype.hasOwnProperty.call(content.documents, 'paid'), 'withdrawal drops the plaintext');
+      assert.ok(!content.documentSealedBlobs.paid);
+      assert.ok(!content.documentRates || !content.documentRates.paid);
+      assert.strictEqual(JSON.stringify(content).includes('secret'), false);
+      const writes = [];
+      peer.connections['127.0.0.1:21'] = { _writeFabric (buf) { writes.push(buf); return true; } };
+      assert.strictEqual(peer._sendP2pFileSendToPeer('paid', '127.0.0.1:21'), false, 'nothing left to deliver');
+      assert.strictEqual(writes.length, 0);
     });
 
     it('ignores DOCUMENT_REQUEST for an over-long id', function () {

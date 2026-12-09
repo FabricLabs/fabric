@@ -4,7 +4,9 @@
  * @fileoverview P2TR (BIP 341) script-path hash time-locked contract: one
  * output, two leaves, over the NUMS internal key (no key-path spend).
  *
- *   - Claim: `OP_SHA256 <paymentHash> OP_EQUALVERIFY <claimX> OP_CHECKSIG`
+ *   - Claim: `OP_SIZE 32 OP_EQUALVERIFY OP_SHA256 <paymentHash> OP_EQUALVERIFY <claimX> OP_CHECKSIG`
+ *     (a 32-byte preimage only, as Lightning requires, so a hash shared with an
+ *     invoice can never be claimed on chain with a preimage of another length)
  *     (the preimage plus the claimer's Schnorr signature)
  *   - Refund: `<lock> OP_CHECKLOCKTIMEVERIFY OP_DROP <refundX> OP_CHECKSIG`
  *     (the refunder's signature once the chain reaches `lock`)
@@ -153,7 +155,7 @@ class Htlc {
 
     const claimPubkeyHex = toBuffer(settings.claimPubkey).toString('hex');
     const refundPubkeyHex = toBuffer(settings.refundPubkey).toString('hex');
-    const claim = buildHashlockLeaf({ id: 'claim', commitmentHex: paymentHash.toString('hex'), pubkeyHex: claimPubkeyHex });
+    const claim = buildHashlockLeaf({ id: 'claim', commitmentHex: paymentHash.toString('hex'), pubkeyHex: claimPubkeyHex, preimageBytes: 32 });
     const refund = buildSpendLeaf({ id: 'refund', keys: [refundPubkeyHex], threshold: 1, after: { type: 'cltv', height: lock } });
     const tree = composeTaprootTree({
       network: networkName || 'mainnet',

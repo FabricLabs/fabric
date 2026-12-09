@@ -308,7 +308,8 @@
     "zeromq@6.8.0": true
   },
   "overrides": {
+    "tar": "=8.1.5",
     "glob": "=14.0.6",
-    "minimatch": "=11.0.9"
+    "minimatch": "=11.0.11"
   }
 }

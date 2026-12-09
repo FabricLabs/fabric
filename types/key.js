@@ -406,7 +406,17 @@ const SIGNING_TAGS = Object.freeze({
   // (a Passport sign-in, a delegation grant, a group contract).
   PASSPORT_COSIGNER: 'Fabric/PassportCosigner',
   ORACLE_ATTESTATION: 'Fabric/OracleAttestation',
-  FEDERATION_INVITE: 'Fabric/FederationInvite'
+  FEDERATION_INVITE: 'Fabric/FederationInvite',
+  // Signed capability tokens (`Token#toSignedString`, Hub admin tokens).
+  TOKEN: 'Fabric/Token',
+  // Negotiated blob exchanges (`types/documentExchange`): open, terms, funded, reveal, abort.
+  DOCUMENT_EXCHANGE: 'Fabric/DocumentExchange',
+  // Purpose-specific signers that used to share `Fabric/Sign`, so none of
+  // them can be used as a signing oracle for another (or for `Key#sign`).
+  IDENTITY: 'Fabric/Identity',
+  CONTRACT: 'Fabric/Contract',
+  SERVICE: 'Fabric/Service',
+  CAPABILITY: 'Fabric/Capability'
 });
 const { payments } = require('bitcoinjs-lib');
 
@@ -437,6 +447,12 @@ const taggedHash = Hash256.tagged;
  * @private
  */
 const KEY_SIGN_TAG = SIGNING_TAGS.SIGN;
+
+/** {@link Key#encrypt}: format prefix, HKDF salt + AES-GCM AAD, sizes. */
+const KEY_ENCRYPT_PREFIX = 'fgcm1';
+const KEY_ENCRYPT_LABEL = 'Fabric/KeyEncrypt/v1';
+const KEY_ENCRYPT_IV_BYTES = 12;
+const KEY_ENCRYPT_TAG_BYTES = 16;
 const SCHNORR_TAG_PATTERN = /^Fabric\/[A-Za-z0-9/._-]{1,96}$/;
 
 /**
@@ -526,7 +542,7 @@ class Key extends EventEmitter {
       network: 'main',
       curve: 'secp256k1',
       derivation: FABRIC_KEY_DERIVATION_PATH,
-      mode: 'aes-256-cbc',
+      mode: 'aes-256-gcm',
       prefix: '00',
       public: null,
       private: null,
@@ -661,7 +677,7 @@ class Key extends EventEmitter {
         this.status = 'seeded';
         break;
       }
-      case 'FROM_WIF':
+      case 'FROM_WIF': {
         const decoded = decodeCheck(this.settings.wif);
         const privateKey = decoded.slice(1, 33);
         const isCompressed = decoded.length === 34 && decoded[33] === 0x01;
@@ -669,6 +685,7 @@ class Key extends EventEmitter {
         this.private = Buffer.isBuffer(privateKey) ? privateKey : Buffer.from(privateKey);
         if (!isCompressed) this._pubUncompressed = true;
         break;
+      }
       case 'FROM_XPRV':
         this.master = this.bip32.fromBase58(this.settings.xprv);
         this.xprv = this.master.toBase58();
@@ -680,19 +697,21 @@ class Key extends EventEmitter {
         this.xpub = this.master.neutered().toBase58();
         this._point = secpPointFromPublicKey(this.master.publicKey);
         break;
-      case 'FROM_PRIVATE_KEY':
+      case 'FROM_PRIVATE_KEY': {
         // Key is private
         const provision = (this.settings.private instanceof Buffer) ? this.settings.private : Buffer.from(this.settings.private, 'hex');
         this._point = secpPointFromPrivateKey(provision);
         this.private = provision;
         break;
-      case 'FROM_PUBLIC_KEY':
+      }
+      case 'FROM_PUBLIC_KEY': {
         const pubkey = this.settings.pubkey || this.settings.public;
         // Key is only public
         const pubkeyBuf = (pubkey instanceof Buffer) ? pubkey : Buffer.from(pubkey, 'hex');
         this._point = secpPointFromPublicKey(pubkeyBuf);
         break;
-      case 'FROM_RANDOM':
+      }
+      case 'FROM_RANDOM': {
         this.mnemonic = bip39.generateMnemonic();
         // TODO: set property `seed` as the actual derived seed, not the seed phrase
         const interim = bip39.mnemonicToSeedSync(this.mnemonic);
@@ -701,6 +720,7 @@ class Key extends EventEmitter {
         this.xpub = this.master.neutered().toBase58();
         this._point = secpPointFromPrivateKey(this.master.privateKey);
         break;
+      }
     }
 
     // Read the pair (for modes that use master, set private from master)
@@ -894,6 +914,28 @@ class Key extends EventEmitter {
     };
   }
 
+  /**
+   * AES-256-GCM key for {@link Key#encrypt}: HKDF-SHA256 over the private key
+   * with a purpose label, so the signing key is never used as a cipher key.
+   * @private
+   * @returns {Buffer}
+   */
+  _encryptionKey () {
+    const HKDF = require('./hkdf');
+    const hkdf = new HKDF({
+      algorithm: 'sha256',
+      initial: privateKeyToBuffer(this.private),
+      salt: Buffer.from(KEY_ENCRYPT_LABEL, 'utf8')
+    });
+    return Buffer.from(hkdf.derive(Buffer.from('aes-256-gcm', 'utf8'), 32));
+  }
+
+  /**
+   * Encrypt a UTF-8 string to this key (authenticated). Output:
+   * `fgcm1:<iv hex>:<tag hex>:<ciphertext hex>`.
+   * @param {string} value
+   * @returns {string|null} `null` without a private key or on failure.
+   */
   encrypt (value) {
     if (!this.private) {
       if (this.settings.debug) console.error('[FABRIC:KEY]', 'Cannot encrypt without private key');
@@ -901,21 +943,25 @@ class Key extends EventEmitter {
     }
 
     try {
-      const ivbuff = crypto.randomBytes(16);
-      // Derive a 32-byte key from the private key using SHA-256
-      const key = crypto.createHash('sha256')
-        .update(this.private.toString('hex'))
-        .digest();
-      const cipher = crypto.createCipheriv(this.settings.mode, key, ivbuff);
-      let encrypted = cipher.update(value, 'utf8', 'hex');
-      encrypted += cipher.final('hex');
-      return ivbuff.toString('hex') + ':' + encrypted;
+      const iv = crypto.randomBytes(KEY_ENCRYPT_IV_BYTES);
+      const cipher = crypto.createCipheriv('aes-256-gcm', this._encryptionKey(), iv, { authTagLength: KEY_ENCRYPT_TAG_BYTES });
+      cipher.setAAD(Buffer.from(KEY_ENCRYPT_LABEL, 'utf8'));
+      const ciphertext = Buffer.concat([cipher.update(String(value), 'utf8'), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      return [KEY_ENCRYPT_PREFIX, iv.toString('hex'), tag.toString('hex'), ciphertext.toString('hex')].join(':');
     } catch {
       if (this.settings.debug) console.error('[FABRIC:KEY]', 'Encryption failed');
       return null;
     }
   }
 
+  /**
+   * Decrypt {@link Key#encrypt} output. Also opens the old unauthenticated
+   * `<iv>:<ciphertext>` AES-256-CBC form so stored data can be read and
+   * re-encrypted; set `settings.legacyDecrypt: false` to refuse it.
+   * @param {string|Buffer} text
+   * @returns {string|null} `null` when it does not open.
+   */
   decrypt (text) {
     if (!text) return null;
     if (!this.private) {
@@ -923,29 +969,51 @@ class Key extends EventEmitter {
       return null;
     }
     if (text instanceof Buffer) text = text.toString('utf8');
+    if (typeof text !== 'string' || !text.includes(':')) return null;
 
     try {
-      if (typeof text !== 'string' || !text.includes(':')) return null;
       const parts = text.split(':');
-      const ivHex = parts.shift();
-      if (!/^[0-9a-fA-F]{32}$/.test(ivHex || '')) return null;
-      const blobHex = parts.join(':');
-      if (!blobHex || !/^[0-9a-fA-F]+$/.test(blobHex)) return null;
+      if (parts[0] === KEY_ENCRYPT_PREFIX) {
+        if (parts.length !== 4) return null;
+        const [, ivHex, tagHex, ctHex] = parts;
+        const isHexOf = (value, bytes) => typeof value === 'string' && value.length === bytes * 2 && /^[0-9a-fA-F]+$/.test(value);
+        if (!isHexOf(ivHex, KEY_ENCRYPT_IV_BYTES)) return null;
+        if (!isHexOf(tagHex, KEY_ENCRYPT_TAG_BYTES)) return null;
+        if (typeof ctHex !== 'string' || ctHex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(ctHex)) return null;
+        const decipher = crypto.createDecipheriv('aes-256-gcm', this._encryptionKey(), Buffer.from(ivHex, 'hex'), { authTagLength: KEY_ENCRYPT_TAG_BYTES });
+        decipher.setAAD(Buffer.from(KEY_ENCRYPT_LABEL, 'utf8'));
+        decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+        return Buffer.concat([decipher.update(Buffer.from(ctHex, 'hex')), decipher.final()]).toString('utf8');
+      }
 
-      const iv = Buffer.from(ivHex, 'hex');
-      const blob = Buffer.from(parts.join(':'), 'hex');
-      // Use the same key derivation as encrypt
-      const key = crypto.createHash('sha256')
-        .update(this.private.toString('hex'))
-        .digest();
-      const decipher = crypto.createDecipheriv(this.settings.mode, key, iv);
-      let decrypted = decipher.update(blob, 'hex', 'utf8');
-      decrypted += decipher.final('utf8');
-      return decrypted;
+      if (this.settings.legacyDecrypt === false) return null;
+      return this._decryptLegacyCbc(parts);
     } catch {
       if (this.settings.debug) console.error('[FABRIC:KEY]', 'Decryption failed');
       return null;
     }
+  }
+
+  /**
+   * Old `Key#encrypt` format: AES-256-CBC, key SHA256(hex private key), no
+   * MAC. Read-only, for migrating stored data; never written.
+   * @private
+   * @deprecated
+   * @param {string[]} parts `text.split(':')`
+   * @returns {string|null}
+   */
+  _decryptLegacyCbc (parts) {
+    const ivHex = parts.shift();
+    if (!/^[0-9a-fA-F]{32}$/.test(ivHex || '')) return null;
+    const blobHex = parts.join(':');
+    if (!blobHex || !/^[0-9a-fA-F]+$/.test(blobHex)) return null;
+    const key = crypto.createHash('sha256')
+      .update(this.private.toString('hex'))
+      .digest();
+    const decipher = crypto.createDecipheriv('aes-256-cbc', key, Buffer.from(ivHex, 'hex'));
+    let decrypted = decipher.update(Buffer.from(blobHex, 'hex'), undefined, 'utf8');
+    decrypted += decipher.final('utf8');
+    return decrypted;
   }
 
   _sign (msg, tag = KEY_SIGN_TAG) {
@@ -1097,6 +1165,40 @@ class Key extends EventEmitter {
    * This method should be called when the key is no longer needed
    * to prevent sensitive data from remaining in memory.
    */
+  /**
+   * Public view for `JSON.stringify`. Never includes the private key, xprv,
+   * xpub, seed, mnemonic, passphrase, or password — a Key held by a Peer,
+   * Identity, or settings object must not leak them into logs or payloads.
+   * @returns {{ type: string, public: (string|null), address: (string|null), network: string }}
+   */
+  toJSON () {
+    const data = this['@data'] || {};
+    // The current key first: `Key.Mnemonic` swaps `public` (as a hex string)
+    // after construction, so `@data` can name the key it replaced.
+    let pub = null;
+    if (typeof this.public === 'string' && this.public) {
+      pub = this.public;
+    } else {
+      try { pub = this.pubkey; } catch (_) { pub = null; }
+    }
+    if (!pub) pub = data.public || null;
+    return {
+      type: 'Key',
+      public: pub,
+      address: data.address || null,
+      network: this.settings && this.settings.network
+    };
+  }
+
+  /**
+   * Redacted form for `console.log` / `util.inspect`.
+   * @returns {string}
+   */
+  [Symbol.for('nodejs.util.inspect.custom')] () {
+    const view = this.toJSON();
+    return `Key { public: ${view.public ? `'${view.public}'` : 'null'}, private: ${this.private ? '[redacted]' : 'null'} }`;
+  }
+
   secure () {
     // Update state before clearing key material, so commit can still be signed.
     this._state.status = 'secured';
@@ -2244,9 +2346,19 @@ function loadIdentityFromWalletFile (opts = {}) {
   const os = require('os');
   const path = require('path');
   const Environment = require('./environment');
-  const home = opts.home || process.env.HOME || os.homedir();
-  const store = opts.store || path.join(home, '.fabric');
-  const walletPath = opts.walletPath || path.join(store, 'wallet.json');
+  // Each location must be an absolute path: no relative segments resolved
+  // against the working directory, and no NUL bytes.
+  const absolute = (value) => {
+    const text = String(value == null ? '' : value);
+    if (!text || text.includes('\0') || !path.isAbsolute(text)) return null;
+    return path.normalize(text);
+  };
+  const home = absolute(opts.home || process.env.HOME || os.homedir());
+  if (!home) return null;
+  const store = opts.store ? absolute(opts.store) : `${home.replace(/[\\/]+$/, '')}${path.sep}.fabric`;
+  if (!store) return null;
+  const walletPath = opts.walletPath ? absolute(opts.walletPath) : `${store.replace(/[\\/]+$/, '')}${path.sep}wallet.json`;
+  if (!walletPath) return null;
   const environment = new Environment({
     home,
     path: walletPath,

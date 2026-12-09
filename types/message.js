@@ -76,6 +76,8 @@ const {
   DOCUMENT_KEY_REVEAL_TYPE,
   DOCUMENT_BLOB_QUOTE_TYPE,
   DOCUMENT_BLOB_BATCH_TYPE,
+  DOCUMENT_EXCHANGE_TYPE,
+  DOCUMENT_EXCHANGE_BLOB_TYPE,
   JSON_CALL_TYPE,
   PATCH_MESSAGE_TYPE,
   CONTRACT_PROPOSAL_TYPE,
@@ -341,6 +343,8 @@ const WIRE_TYPE_DECODE_ORDER = Object.freeze([
   [DOCUMENT_KEY_REVEAL_TYPE, 'DOCUMENT_KEY_REVEAL'],
   [DOCUMENT_BLOB_QUOTE_TYPE, 'DOCUMENT_BLOB_QUOTE'],
   [DOCUMENT_BLOB_BATCH_TYPE, 'DOCUMENT_BLOB_BATCH'],
+  [DOCUMENT_EXCHANGE_TYPE, 'DOCUMENT_EXCHANGE'],
+  [DOCUMENT_EXCHANGE_BLOB_TYPE, 'DOCUMENT_EXCHANGE_BLOB'],
   [BLOCK_CANDIDATE, 'BLOCK_CANDIDATE'],
   [P2P_PING, 'P2P_PING'],
   [P2P_PONG, 'P2P_PONG'],
@@ -425,29 +429,21 @@ const WIRE_TYPE_DECODE_ORDER = Object.freeze([
   [LIGHTNING_PONG, 'LIGHTNING_PONG']
 ]);
 
-const CANONICAL_WIRE_TYPE_BY_OPCODE = Object.freeze(
-  WIRE_TYPE_DECODE_ORDER.reduce((acc, pair) => {
-    const code = pair[0];
-    const name = pair[1];
-    if (typeof code !== 'number' || !Number.isFinite(code)) return acc;
-    if (acc[code] !== undefined) {
-      throw new Error(`duplicate AMP opcode ${code}: ${acc[code]} and ${name}`);
-    }
-    acc[code] = name;
-    return acc;
-  }, {})
-);
+const CANONICAL_WIRE_TYPE_BY_OPCODE = new Map();
+for (const [code, name] of WIRE_TYPE_DECODE_ORDER) {
+  if (typeof code !== 'number' || !Number.isFinite(code)) continue;
+  if (CANONICAL_WIRE_TYPE_BY_OPCODE.has(code)) {
+    throw new Error(`duplicate AMP opcode ${code}: ${CANONICAL_WIRE_TYPE_BY_OPCODE.get(code)} and ${name}`);
+  }
+  CANONICAL_WIRE_TYPE_BY_OPCODE.set(code, name);
+}
 
-const CANONICAL_MESSAGE_TYPE_STRINGS = Object.freeze(
-  Object.entries(CANONICAL_WIRE_TYPE_BY_OPCODE).reduce((acc, entry) => {
-    const code = Number(entry[0]);
-    const name = entry[1];
-    acc[name] = code;
-    return acc;
-  }, {})
-);
+const CANONICAL_MESSAGE_TYPE_STRINGS = new Map();
+for (const [code, name] of CANONICAL_WIRE_TYPE_BY_OPCODE) {
+  CANONICAL_MESSAGE_TYPE_STRINGS.set(name, code);
+}
 
-const LEGACY_MESSAGE_TYPE_ALIASES = Object.freeze({
+const LEGACY_MESSAGE_TYPE_ALIASES = new Map(Object.entries({
   BitcoinBlock: BITCOIN_BLOCK_TYPE,
   BitcoinBlockHash: BITCOIN_BLOCK_HASH_TYPE,
   BitcoinTransaction: BITCOIN_TRANSACTION_TYPE,
@@ -506,6 +502,8 @@ const LEGACY_MESSAGE_TYPE_ALIASES = Object.freeze({
   DocumentContentKeyReveal: DOCUMENT_KEY_REVEAL_TYPE,
   DocumentBlobQuote: DOCUMENT_BLOB_QUOTE_TYPE,
   DocumentBlobBatch: DOCUMENT_BLOB_BATCH_TYPE,
+  DocumentExchange: DOCUMENT_EXCHANGE_TYPE,
+  DocumentExchangeBlob: DOCUMENT_EXCHANGE_BLOB_TYPE,
   DocumentPublish: DOCUMENT_PUBLISH_TYPE,
   SidechainStatePatch: SIDECHAIN_STATE_PATCH_TYPE,
   BlockCandidate: BLOCK_CANDIDATE,
@@ -547,7 +545,7 @@ const LEGACY_MESSAGE_TYPE_ALIASES = Object.freeze({
   P2P_CONTRACT_PUBLISH: P2P_CONTRACT_PUBLISH,
   P2P_CONTRACT_MESSAGE: P2P_CONTRACT_MESSAGE,
   P2P_CONTRACT_PROPOSAL: CONTRACT_PROPOSAL_TYPE
-});
+}));
 
 /**
  * Wire-level type strings (ALL_CAPS, opcode decode) ↔ JSON-oriented friendly names (PascalCase
@@ -555,28 +553,21 @@ const LEGACY_MESSAGE_TYPE_ALIASES = Object.freeze({
  * {@link Message#friendlyType} and {@link Message#toObject} `type` use friendly names.
  */
 /** @private */
-const FRIENDLY_TYPE_BY_WIRE = Object.freeze((() => {
-  const tmp = {};
-  for (const friendly of Object.keys(LEGACY_MESSAGE_TYPE_ALIASES)) {
-    const code = LEGACY_MESSAGE_TYPE_ALIASES[friendly];
-    if (typeof code !== 'number' || !Number.isFinite(code)) continue;
-    const wire = CANONICAL_WIRE_TYPE_BY_OPCODE[code];
-    if (!wire || tmp[wire] !== undefined) continue;
-    tmp[wire] = friendly;
-  }
-  for (const wire of Object.values(CANONICAL_WIRE_TYPE_BY_OPCODE)) {
-    if (tmp[wire] === undefined) tmp[wire] = wire;
-  }
-  return tmp;
-})());
+const FRIENDLY_TYPE_BY_WIRE = new Map();
+for (const [friendly, code] of LEGACY_MESSAGE_TYPE_ALIASES) {
+  if (typeof code !== 'number' || !Number.isFinite(code)) continue;
+  const wire = CANONICAL_WIRE_TYPE_BY_OPCODE.get(code);
+  if (!wire || FRIENDLY_TYPE_BY_WIRE.has(wire)) continue;
+  FRIENDLY_TYPE_BY_WIRE.set(wire, friendly);
+}
+for (const wire of CANONICAL_WIRE_TYPE_BY_OPCODE.values()) {
+  if (!FRIENDLY_TYPE_BY_WIRE.has(wire)) FRIENDLY_TYPE_BY_WIRE.set(wire, wire);
+}
 
-const FRIENDLY_TO_WIRE_TYPE = Object.freeze((() => {
-  const tmp = {};
-  for (const [wire, friendly] of Object.entries(FRIENDLY_TYPE_BY_WIRE)) {
-    if (tmp[friendly] === undefined) tmp[friendly] = wire;
-  }
-  return tmp;
-})());
+const FRIENDLY_TO_WIRE_TYPE = new Map();
+for (const [wire, friendly] of FRIENDLY_TYPE_BY_WIRE) {
+  if (!FRIENDLY_TO_WIRE_TYPE.has(friendly)) FRIENDLY_TO_WIRE_TYPE.set(friendly, wire);
+}
 
 /**
  * @private
@@ -585,7 +576,7 @@ const FRIENDLY_TO_WIRE_TYPE = Object.freeze((() => {
  */
 function friendlyTypeFromWire (wire) {
   const w = String(wire || '').trim();
-  return FRIENDLY_TYPE_BY_WIRE[w] || w;
+  return FRIENDLY_TYPE_BY_WIRE.get(w) || w;
 }
 
 /**
@@ -595,7 +586,7 @@ function friendlyTypeFromWire (wire) {
  */
 function wireTypeFromFriendly (friendly) {
   const f = String(friendly || '').trim();
-  return FRIENDLY_TO_WIRE_TYPE[f] || f;
+  return FRIENDLY_TO_WIRE_TYPE.get(f) || f;
 }
 
 /**
@@ -606,21 +597,21 @@ function wireTypeFromFriendly (friendly) {
  */
 function canonicalTypeCode (value) {
   if (typeof value === 'number' && Number.isFinite(value)) {
-    return CANONICAL_WIRE_TYPE_BY_OPCODE[value] !== undefined ? value : null;
+    return CANONICAL_WIRE_TYPE_BY_OPCODE.has(value) ? value : null;
   }
   if (typeof value === 'string') {
     const s = value.trim();
     if (!s) return null;
-    if (Object.prototype.hasOwnProperty.call(CANONICAL_MESSAGE_TYPE_STRINGS, s)) {
-      return CANONICAL_MESSAGE_TYPE_STRINGS[s];
+    if (CANONICAL_MESSAGE_TYPE_STRINGS.has(s)) {
+      return CANONICAL_MESSAGE_TYPE_STRINGS.get(s);
     }
-    if (Object.prototype.hasOwnProperty.call(LEGACY_MESSAGE_TYPE_ALIASES, s)) {
-      const code = LEGACY_MESSAGE_TYPE_ALIASES[s];
+    if (LEGACY_MESSAGE_TYPE_ALIASES.has(s)) {
+      const code = LEGACY_MESSAGE_TYPE_ALIASES.get(s);
       return (typeof code === 'number' && Number.isFinite(code)) ? code : null;
     }
     if (/^\d+$/.test(s)) {
       const n = Number(s);
-      return CANONICAL_WIRE_TYPE_BY_OPCODE[n] !== undefined ? n : null;
+      return CANONICAL_WIRE_TYPE_BY_OPCODE.has(n) ? n : null;
     }
   }
   return null;
@@ -634,7 +625,7 @@ function canonicalTypeCode (value) {
  */
 function canonicalTypeName (value) {
   const code = canonicalTypeCode(value);
-  if (code != null) return CANONICAL_WIRE_TYPE_BY_OPCODE[code] || null;
+  if (code != null) return CANONICAL_WIRE_TYPE_BY_OPCODE.get(code) || null;
   if (typeof value === 'string') {
     const s = value.trim();
     return s || null;
@@ -1196,7 +1187,7 @@ class Message extends Actor {
       throw new Error(`Message.fromFields: no body schema registered for type ${type}`);
     }
     // Schemas registered by name only (e.g. `FabricProgramRun`) are codecs, not wire types.
-    if (typeof type === 'string' && !CANONICAL_MESSAGE_TYPE_STRINGS[type] && !LEGACY_MESSAGE_TYPE_ALIASES[type]) {
+    if (typeof type === 'string' && !CANONICAL_MESSAGE_TYPE_STRINGS.has(type) && !LEGACY_MESSAGE_TYPE_ALIASES.has(type)) {
       throw new Error(`Message.fromFields: ${type} has no wire opcode; use Message.encodeBody with its schema`);
     }
     const message = new Message(Object.assign({}, opts, {
@@ -1255,11 +1246,14 @@ class Message extends Actor {
   }
 
   get types () {
-    return Object.assign({}, CANONICAL_MESSAGE_TYPE_STRINGS, LEGACY_MESSAGE_TYPE_ALIASES);
+    return Object.assign(
+      Object.fromEntries(CANONICAL_MESSAGE_TYPE_STRINGS),
+      Object.fromEntries(LEGACY_MESSAGE_TYPE_ALIASES)
+    );
   }
 
   get codes () {
-    return Object.assign({}, CANONICAL_WIRE_TYPE_BY_OPCODE);
+    return Object.fromEntries(CANONICAL_WIRE_TYPE_BY_OPCODE);
   }
 
   get magic () {
@@ -1304,7 +1298,7 @@ class Message extends Actor {
     const code = parseInt(this.raw.type.toString('hex'), 16);
     // Strict Protocol V1: unregistered opcodes must NOT alias to P2P_BASE_MESSAGE
     // (that would run generic JSON dispatch / relay paths on hostile type bytes).
-    return CANONICAL_WIRE_TYPE_BY_OPCODE[code] || 'UNKNOWN_MESSAGE';
+    return CANONICAL_WIRE_TYPE_BY_OPCODE.get(code) || 'UNKNOWN_MESSAGE';
   }
 
   /**
@@ -1324,14 +1318,19 @@ Object.defineProperty(Message.prototype, 'type', {
     // not (decoding and hostile-frame tests rely on that). An unregistered
     // name used to become P2P_BASE_MESSAGE silently, so a typo produced a
     // frame nobody handles; it now throws.
+    const named = typeof value === 'string'
+      ? (LEGACY_MESSAGE_TYPE_ALIASES.has(value)
+          ? LEGACY_MESSAGE_TYPE_ALIASES.get(value)
+          : (CANONICAL_MESSAGE_TYPE_STRINGS.has(value) ? CANONICAL_MESSAGE_TYPE_STRINGS.get(value) : null))
+      : null;
     const code = typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= (2 ** 32 - 1)
       ? value
-      : (typeof value === 'string' && Object.prototype.hasOwnProperty.call(this.types, value) ? this.types[value] : null);
+      : named;
     // Inherited names (`toString`, `constructor`) are not types.
     if (!Number.isInteger(code)) {
       throw new TypeError(`Unknown message type: ${value}`);
     }
-    if (typeof value === 'number') value = CANONICAL_WIRE_TYPE_BY_OPCODE[value] || value;
+    if (typeof value === 'number') value = CANONICAL_WIRE_TYPE_BY_OPCODE.get(value) || value;
 
     const padded = padDigits(code.toString(16), 8);
     this['@type'] = value;
@@ -1390,8 +1389,8 @@ Message.canonicalTypeCode = canonicalTypeCode;
 Message.canonicalTypeName = canonicalTypeName;
 Message.typeEquals = typeEquals;
 Message.WIRE_TYPE_DECODE_ORDER = WIRE_TYPE_DECODE_ORDER;
-Message.FRIENDLY_TYPE_BY_WIRE = FRIENDLY_TYPE_BY_WIRE;
-Message.FRIENDLY_TO_WIRE_TYPE = FRIENDLY_TO_WIRE_TYPE;
+Message.FRIENDLY_TYPE_BY_WIRE = Object.freeze(Object.fromEntries(FRIENDLY_TYPE_BY_WIRE));
+Message.FRIENDLY_TO_WIRE_TYPE = Object.freeze(Object.fromEntries(FRIENDLY_TO_WIRE_TYPE));
 
 // --- AMP body field codec (formerly functions/messageBodyCodec) ---
 const BODY_FIELD_TYPES = Object.freeze([
@@ -2224,7 +2223,7 @@ const KEYED_LAYOUTS = Object.freeze({
       { path: 'routeId', field: 'routeId', kind: 'string' }
     ]
   },
-  // `{ type: 'DocumentBlobBatch', object: batch }` (`createBlobBatch`); `blobs` holds the key wraps.
+  // `{ type: 'DocumentBlobBatch', object: batch }` (retired static-hash sale; peers ignore it); `blobs` held the key wraps.
   DOCUMENT_BLOB_BATCH: {
     envelope: true,
     keys: [
@@ -2237,6 +2236,25 @@ const KEYED_LAYOUTS = Object.freeze({
       { path: 'expiresAt', field: 'expiresAt', kind: 'u64' },
       { path: 'blobs', field: 'blobs', kind: 'json' },
       { path: 'routeId', field: 'routeId', kind: 'string' }
+    ]
+  },
+  // A signed `types/documentExchange` body (open, terms, funded, reveal,
+  // abort); every other field rides in `extra`, so the signature checks the
+  // same object the sender signed.
+  DOCUMENT_EXCHANGE: {
+    envelope: false,
+    keys: [
+      { path: 'type', field: 'type', kind: 'string' },
+      { path: 'exchangeId', field: 'exchangeId', kind: 'hex32' }
+    ]
+  },
+  // One per-exchange ciphertext as raw bytes.
+  DOCUMENT_EXCHANGE_BLOB: {
+    envelope: false,
+    keys: [
+      { path: 'exchangeId', field: 'exchangeId', kind: 'hex32' },
+      { path: 'index', field: 'index', kind: 'u32' },
+      { path: 'ciphertext', field: 'ciphertext', kind: 'base64' }
     ]
   }
 });
@@ -2326,6 +2344,8 @@ const SCHEMA_DOCUMENT_BLOB_QUOTE = keyedSchema(KEYED_LAYOUTS.DOCUMENT_BLOB_QUOTE
  * @private
  */
 const SCHEMA_DOCUMENT_BLOB_BATCH = keyedSchema(KEYED_LAYOUTS.DOCUMENT_BLOB_BATCH);
+const SCHEMA_DOCUMENT_EXCHANGE = keyedSchema(KEYED_LAYOUTS.DOCUMENT_EXCHANGE);
+const SCHEMA_DOCUMENT_EXCHANGE_BLOB = keyedSchema(KEYED_LAYOUTS.DOCUMENT_EXCHANGE_BLOB);
 
 /**
  * Parse an inbound AMP body: prefer JSON (legacy), else registered field schema.
@@ -2470,7 +2490,9 @@ function tryParseMessageBody (message) {
     [P2P_FILE_SEND, 'P2P_FILE_SEND', 'FileSend', SCHEMA_P2P_FILE_SEND],
     [DOCUMENT_KEY_REVEAL_TYPE, 'DOCUMENT_KEY_REVEAL', 'DocumentContentKeyReveal', SCHEMA_DOCUMENT_KEY_REVEAL],
     [DOCUMENT_BLOB_QUOTE_TYPE, 'DOCUMENT_BLOB_QUOTE', 'DocumentBlobQuote', SCHEMA_DOCUMENT_BLOB_QUOTE],
-    [DOCUMENT_BLOB_BATCH_TYPE, 'DOCUMENT_BLOB_BATCH', 'DocumentBlobBatch', SCHEMA_DOCUMENT_BLOB_BATCH]
+    [DOCUMENT_BLOB_BATCH_TYPE, 'DOCUMENT_BLOB_BATCH', 'DocumentBlobBatch', SCHEMA_DOCUMENT_BLOB_BATCH],
+    [DOCUMENT_EXCHANGE_TYPE, 'DOCUMENT_EXCHANGE', 'DocumentExchange', SCHEMA_DOCUMENT_EXCHANGE],
+    [DOCUMENT_EXCHANGE_BLOB_TYPE, 'DOCUMENT_EXCHANGE_BLOB', 'DocumentExchangeBlob', SCHEMA_DOCUMENT_EXCHANGE_BLOB]
   ];
   for (const [code, name, alias, schema] of keyed) {
     registerBodySchema(code, schema);
@@ -2545,7 +2567,9 @@ const LEGACY_BODY_TYPES = Object.freeze([
   'P2P_FILE_SEND',
   'DOCUMENT_KEY_REVEAL',
   'DOCUMENT_BLOB_QUOTE',
-  'DOCUMENT_BLOB_BATCH'
+  'DOCUMENT_BLOB_BATCH',
+  'DOCUMENT_EXCHANGE',
+  'DOCUMENT_EXCHANGE_BLOB'
 ]);
 
 /**
@@ -2859,7 +2883,7 @@ function keyedValueFits (kind, value) {
     case 'hex32':
       return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
     case 'hex':
-      return typeof value === 'string' && /^(?:[0-9a-f]{2})*$/.test(value);
+      return typeof value === 'string' && value.length % 2 === 0 && /^[0-9a-f]*$/.test(value);
     case 'base64':
       return typeof value === 'string' && Buffer.from(value, 'base64').toString('base64') === value;
     case 'json':
@@ -3202,10 +3226,9 @@ Message.LEGACY_BODY_TYPES = LEGACY_BODY_TYPES;
  * @returns {boolean}
  */
 Message.isRegisteredType = function isRegisteredType (type) {
-  if (typeof type === 'number') return Object.prototype.hasOwnProperty.call(CANONICAL_WIRE_TYPE_BY_OPCODE, type);
+  if (typeof type === 'number') return CANONICAL_WIRE_TYPE_BY_OPCODE.has(type);
   if (typeof type !== 'string' || !type) return false;
-  return Object.prototype.hasOwnProperty.call(CANONICAL_MESSAGE_TYPE_STRINGS, type) ||
-    Object.prototype.hasOwnProperty.call(LEGACY_MESSAGE_TYPE_ALIASES, type);
+  return CANONICAL_MESSAGE_TYPE_STRINGS.has(type) || LEGACY_MESSAGE_TYPE_ALIASES.has(type);
 };
 Message.DEPRECATED_WIRE_TYPES = DEPRECATED_WIRE_TYPES;
 Message.encodeLegacyBody = encodeLegacyBody;

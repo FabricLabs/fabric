@@ -12,7 +12,7 @@ const {
 const { encodeFabricUri } = require('../types/message');
 const { importSeed, deriveAccount } = require('../types/key').Accounts;
 const { classifyGossipWireType, isPublicGossipFloodType } = require('../types/network');
-const { createChallenge, verifyAssertion } = require('../types/passport');
+const { createChallenge, verifyAssertion, pairwiseIdentityKey } = require('../types/passport');
 
 const d = Delegation;
 
@@ -130,7 +130,7 @@ describe('@fabric/core/types/delegation', function () {
     assert.strictEqual((await passport.outboxItem(req.hash)).status, 'signed');
     const v = verifyAssertion(got.result.answer.uri, { origin: SITE, nonce: c.nonce, challengeHash: c.hash, network: 'regtest', allow: c.request, challengeExpiresAt: c.expiresAt });
     assert.strictEqual(v.ok, true, v.error);
-    assert.strictEqual(v.device, PASSPORT.identity.pubkey);
+    assert.strictEqual(v.device, null, 'a pairwise answer names no device sites could link by');
     assert.strictEqual((await hub.inboxItem(req.hash)).rule, 'goon-sign-in');
   });
 
@@ -228,6 +228,127 @@ describe('@fabric/core/types/delegation', function () {
     const frames = await reopened.frames();
     assert.deepStrictEqual(frames.map((f) => f.type), ['DELEGATION_GRANT', 'DELEGATION_REQUEST', 'DELEGATION_RESULT']);
     assert.ok(frames.every((f) => /^[0-9a-f]{64}$/.test(f.hash) && f.hex));
+  });
+
+  it('prunes decided requests once they could no longer be replayed', async function () {
+    let now = Date.now();
+    const clock = () => now;
+    const passport = new Delegation({ key: PASSPORT.identity.key, now: clock });
+    const hub = new Delegation({ key: HUB.identity.key, now: clock });
+    const grant = await hub.grant({ grantee: PASSPORT.identity.pubkey, scopes: ['message'] });
+    await passport.receive(grant.uri);
+    const req = await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', 'old']) });
+    await hub.receive(req.uri);
+    await hub.decline(req.hash, 'no');
+    // Inside its window the decided request is still remembered: a replay is a duplicate.
+    assert.strictEqual((await hub.receive(req.uri)).duplicate, true);
+    now += 60 * 60 * 1000;
+    const next = await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', 'new']) });
+    assert.strictEqual((await hub.receive(next.uri)).ok, true);
+    assert.strictEqual(await hub.inboxItem(req.hash), null, 'expired decided request pruned');
+    // And the old frame is refused as expired, not accepted again.
+    assert.match((await hub.receive(req.uri)).error, /expired/);
+  });
+
+  it('a request the clock has already passed does not move the intake clock', async function () {
+    let now = Date.now();
+    const clock = () => now;
+    const passport = new Delegation({ key: PASSPORT.identity.key, now: clock });
+    const hub = new Delegation({ key: HUB.identity.key, now: clock });
+    const grant = await hub.grant({ grantee: PASSPORT.identity.pubkey, scopes: ['message'] });
+    await passport.receive(grant.uri);
+    const stale = await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', 'stale']) });
+    now += 60 * 60 * 1000;
+    const late = await hub.receive(stale.uri);
+    assert.strictEqual(late.ok, false);
+    now -= 60 * 60 * 1000;
+    const fresh = await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', 'fresh']) });
+    assert.strictEqual((await hub.receive(fresh.uri)).ok, true);
+  });
+
+  it('caps pending requests per grant', async function () {
+    const passport = new Delegation({ key: PASSPORT.identity.key });
+    const hub = new Delegation({ key: HUB.identity.key, maxPendingPerGrant: 3 });
+    const grant = await hub.grant({ grantee: PASSPORT.identity.pubkey, scopes: ['message'] });
+    await passport.receive(grant.uri);
+    const out = [];
+    for (let i = 0; i < 5; i++) {
+      const r = await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', `m${i}`]) });
+      out.push(await hub.receive(r.uri));
+    }
+    assert.deepStrictEqual(out.map((r) => r.ok), [true, true, true, false, false]);
+    assert.match(out[3].error, /under this grant/);
+  });
+
+  it('expired pending requests stop holding the per-grant cap', async function () {
+    let now = Date.now();
+    const clock = () => now;
+    const passport = new Delegation({ key: PASSPORT.identity.key, now: clock });
+    const hub = new Delegation({ key: HUB.identity.key, now: clock, maxPendingPerGrant: 2 });
+    const grant = await hub.grant({ grantee: PASSPORT.identity.pubkey, scopes: ['message'] });
+    await passport.receive(grant.uri);
+    const ask = async (text) => hub.receive((await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', text]) })).uri);
+    const first = await ask('a');
+    assert.ok(first.ok);
+    assert.ok((await ask('b')).ok);
+    assert.match((await ask('c')).error, /under this grant/);
+    now += 60 * 60 * 1000;
+    assert.ok((await ask('d')).ok, 'the unanswered, expired requests no longer count');
+    assert.strictEqual((await hub.inboxItem(first.hash) || { status: 'expired' }).status, 'expired');
+    assert.strictEqual((await hub.pending()).length, 1);
+  });
+
+  it('expires pending entries stored without `until` by an earlier version', async function () {
+    let now = Date.now();
+    const clock = () => now;
+    const passport = new Delegation({ key: PASSPORT.identity.key, now: clock });
+    const hub = new Delegation({ key: HUB.identity.key, now: clock, maxPendingPerGrant: 1 });
+    const grant = await hub.grant({ grantee: PASSPORT.identity.pubkey, scopes: ['message'] });
+    await passport.receive(grant.uri);
+    const ask = async (text) => hub.receive((await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', text]) })).uri);
+    const first = await ask('a');
+    assert.ok(first.ok);
+    delete hub._state.inbox[first.hash].until; // as written before `until` existed
+    now += 2 * 24 * 60 * 60 * 1000;
+    assert.ok((await ask('b')).ok, 'the legacy entry no longer holds the cap');
+  });
+
+  it('keeps a decided legacy row (no `until`) as long as intake would accept a replay', function () {
+    const ttl = require('../constants').DELEGATION_REQUEST_MAX_TTL_MS;
+    const skew = Delegation.DELEGATION_CLOCK_SKEW_MS;
+    const now = 10 * ttl;
+    const hub = new Delegation({ key: HUB.identity.key, now: () => now });
+    // Received `at`; issued one skew ahead, with the longest lifetime, it is
+    // accepted until at + ttl + 2 * skew.
+    const state = { inbox: {
+      inside: { status: 'signed', at: now - ttl - 2 * skew + 1 },
+      outside: { status: 'signed', at: now - ttl - 2 * skew },
+      pending: { status: 'pending', at: now - ttl - 2 * skew }
+    } };
+    const expired = [];
+    hub.on('requestExpired', (ev) => expired.push(ev.hash));
+    hub._pruneInbox(state);
+    assert.ok(state.inbox.inside, 'still inside the replay window');
+    assert.strictEqual(state.inbox.outside, undefined);
+    assert.strictEqual(state.inbox.pending, undefined);
+    assert.deepStrictEqual(expired, ['pending']);
+  });
+
+  it('keeps a request actionable for as long as intake would accept it', async function () {
+    let now = Date.now();
+    const clock = () => now;
+    const passport = new Delegation({ key: PASSPORT.identity.key, now: clock });
+    const hub = new Delegation({ key: HUB.identity.key, now: clock });
+    const grant = await hub.grant({ grantee: PASSPORT.identity.pubkey, scopes: ['message'] });
+    await passport.receive(grant.uri);
+    const sent = await passport.request({ target: HUB.identity.pubkey, request: Message.fromVector(['P2P_CHAT_MESSAGE', 'skew']) });
+    const first = await hub.receive(sent.uri);
+    const expiresAt = hub._state.inbox[first.hash].until - Delegation.DELEGATION_CLOCK_SKEW_MS;
+    now = expiresAt + 1000; // past its nominal expiry, inside the skew window
+    const again = await hub.receive(sent.uri);
+    assert.strictEqual(again.status, 'pending', 'a prune inside the window does not expire it');
+    const pending = (await hub.pending()).find((p) => p.hash === first.hash);
+    assert.ok((await hub.sign(first.hash, d.answerMessage(pending.read, HUB.identity.key))).uri);
   });
 
   it('serializes concurrent writes', async function () {
@@ -378,14 +499,20 @@ describe('@fabric/core/types/delegation frames', function () {
       const a = d.answerPassport(read, { signer: 'hub', network: 'regtest', wallet: HUB.wallet, now: NOW + 300 }, HUB.identity.key);
       const v = verifyAssertion(a.uri, { origin: SITE, nonce: c.nonce, challengeHash: c.hash, network: 'regtest', allow: c.request, challengeExpiresAt: c.expiresAt, now: NOW + 400 });
       assert.strictEqual(v.ok, true, v.error);
-      assert.strictEqual(v.device, PASSPORT.identity.pubkey);
+      assert.strictEqual(v.device, null, 'pairwise: no device');
+      const main = d.answerPassport(read, { signer: 'hub', network: 'regtest', identity: 'main', wallet: HUB.wallet, now: NOW + 300 }, HUB.identity.key);
+      const vm = verifyAssertion(main.uri, { origin: SITE, nonce: c.nonce, challengeHash: c.hash, network: 'regtest', allow: c.request, challengeExpiresAt: c.expiresAt, now: NOW + 400 });
+      assert.strictEqual(vm.ok, true, vm.error);
+      assert.strictEqual(vm.device, PASSPORT.identity.pubkey, 'main: names the asker');
 
       const result = d.createResult({ request: read.hash, answer: a.uri, now: NOW + 500 }, HUB.identity.key);
       const back = d.readResult(result.uri, { now: NOW + 600 });
       assert.strictEqual(back.ok, true, back.error);
       assert.strictEqual(back.result.request, read.hash);
       assert.strictEqual(back.result.answer.type, 'PASSPORT_ASSERTION');
-      assert.strictEqual(back.result.answer.author, HUB.identity.pubkey.slice(2));
+      // Signed with the Hub's identity for this site, not its main key (M7).
+      assert.strictEqual(back.result.answer.author, pairwiseIdentityKey(HUB.identity.key, { origin: SITE }).pubkey.slice(2));
+      assert.notStrictEqual(back.result.answer.author, HUB.identity.pubkey.slice(2));
     });
 
     it('an assertion that outlives its challenge does not answer the request', function () {

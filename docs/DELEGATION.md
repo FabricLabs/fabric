@@ -157,6 +157,11 @@ asked (`outbox`), and every frame. `receive(frame)` takes any frame addressed
 to it; an authorized request emits `request` with its notification. The app
 answers with `sign(hash, frame)` or `decline(hash, reason)` and sends the
 returned result wherever the request came from. Writes are serialized.
+A request is kept in `inbox` until it could no longer be replayed (its own
+expiry plus clock skew), then dropped once decided; pending requests are
+capped in total (`maxPending`, 200) and per grant (`maxPendingPerGrant`, 20).
+A pending request past its own expiry can no longer be decided; it is marked
+`expired` (event `requestExpired`) and stops counting against either cap.
 
 ## Transport
 `@fabric/http` serves three things, none of which decide anything:

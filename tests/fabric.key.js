@@ -1306,3 +1306,73 @@ describe('@fabric/core/functions/fabricOperatorIdentity', function () {
     }
   });
 });
+
+describe('@fabric/core/types/key serialization', function () {
+  const XPRV = /[xt]prv[1-9A-HJ-NP-Za-km-z]{20,}/;
+
+  it('JSON.stringify never includes private material', function () {
+    const key = new Key({ mnemonic: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about' });
+    const json = JSON.stringify({ nested: { key } });
+    assert.ok(!XPRV.test(json), 'xprv leaked');
+    assert.ok(!json.includes('abandon'), 'mnemonic leaked');
+    assert.ok(!json.includes(key.private.toString('hex')), 'private key leaked');
+    const view = JSON.parse(json).nested.key;
+    assert.strictEqual(view.type, 'Key');
+    assert.strictEqual(view.public, key.pubkey);
+  });
+
+  it('JSON names the current public key after Key.Mnemonic swaps it', function () {
+    const key = Key.Mnemonic();
+    const view = JSON.parse(JSON.stringify(key));
+    assert.strictEqual(view.public, key.public);
+    assert.ok(!JSON.stringify(key).includes(key.seed.split(' ')[0] + ' '), 'mnemonic leaked');
+  });
+
+  it('util.inspect redacts private material', function () {
+    const util = require('util');
+    const key = new Key();
+    const text = util.inspect({ a: { b: key } }, { depth: 10 });
+    assert.ok(!XPRV.test(text), 'xprv leaked');
+    assert.ok(!text.includes(key.private.toString('hex')), 'private key leaked');
+    assert.ok(text.includes(key.pubkey));
+  });
+});
+
+describe('@fabric/core/types/key encrypt', function () {
+  const crypto = require('crypto');
+  const MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+
+  it('writes AES-256-GCM (fgcm1) and rejects altered ciphertext, tag, or IV', function () {
+    const key = new Key({ mnemonic: MNEMONIC });
+    const blob = key.encrypt('secret value');
+    const parts = blob.split(':');
+    assert.strictEqual(parts[0], 'fgcm1');
+    assert.strictEqual(parts.length, 4);
+    assert.strictEqual(key.decrypt(blob), 'secret value');
+    for (const i of [1, 2, 3]) {
+      const changed = parts.slice();
+      const bytes = Buffer.from(changed[i], 'hex');
+      bytes[0] ^= 1;
+      changed[i] = bytes.toString('hex');
+      assert.strictEqual(key.decrypt(changed.join(':')), null, `part ${i}`);
+    }
+    assert.strictEqual(new Key().decrypt(blob), null);
+  });
+
+  it('does not use the private key itself as the cipher key', function () {
+    const key = new Key({ mnemonic: MNEMONIC });
+    const legacyKey = crypto.createHash('sha256').update(key.private.toString('hex')).digest();
+    assert.notDeepStrictEqual(key._encryptionKey(), legacyKey);
+    assert.notDeepStrictEqual(key._encryptionKey(), Buffer.from(key.private));
+  });
+
+  it('still opens the old CBC form for migration unless legacyDecrypt is false', function () {
+    const key = new Key({ mnemonic: MNEMONIC });
+    const iv = crypto.randomBytes(16);
+    const cipherKey = crypto.createHash('sha256').update(key.private.toString('hex')).digest();
+    const cipher = crypto.createCipheriv('aes-256-cbc', cipherKey, iv);
+    const legacy = iv.toString('hex') + ':' + cipher.update('old data', 'utf8', 'hex') + cipher.final('hex');
+    assert.strictEqual(key.decrypt(legacy), 'old data');
+    assert.strictEqual(new Key({ mnemonic: MNEMONIC, legacyDecrypt: false }).decrypt(legacy), null);
+  });
+});

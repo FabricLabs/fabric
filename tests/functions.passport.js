@@ -17,7 +17,10 @@ const {
   createChallenge,
   readChallenge,
   signAssertion,
-  verifyAssertion
+  verifyAssertion,
+  pairwiseIdentityKey,
+  pairwiseAudience,
+  PASSPORT_IDENTITY_MODES
 } = require('../types/passport');
 const Key = require('../types/key');
 const { PASSPORT_CONNECT, PASSPORT_SESSION, PASSPORT_RESUME, PASSPORT_REFUSED } = require('../constants');
@@ -135,8 +138,9 @@ describe('@fabric/core/types/passport', function () {
     assert.ok(a.expiresAt <= c.expiresAt);
     const v = verifyAssertion(a.uri, expected(c));
     assert.strictEqual(v.ok, true, v.error);
-    assert.strictEqual(v.identity.pubkey, ACCOUNT.identity.pubkey);
-    assert.strictEqual(v.identity.id, ACCOUNT.identity.id);
+    const site = pairwiseIdentityKey(ACCOUNT.identity.key, { origin: SITE });
+    assert.strictEqual(v.identity.pubkey, site.pubkey);
+    assert.strictEqual(a.identity.mode, 'pairwise');
     assert.strictEqual(v.network, 'regtest');
     assert.strictEqual(v.wallet, null);
     assert.strictEqual(v.cosigner, null);
@@ -299,6 +303,7 @@ describe('@fabric/core/types/passport', function () {
       disclose: ['wallet'],
       wallet: desk.wallet,
       device: DEVICE.pubkey,
+      identity: 'main',
       now: NOW + 300
     }, desk.identity.key);
     const v = verifyAssertion(a.uri, expected(c));
@@ -419,7 +424,7 @@ describe('@fabric/core/types/passport peer sessions (v3)', function () {
     assert.strictEqual(a.sessionKey, SESSION.pubkey);
     const v = verifyAssertion(a.uri, expected(challenge));
     assert.strictEqual(v.ok, true, v.error);
-    assert.strictEqual(v.identity.pubkey, USER.identity.pubkey);
+    assert.strictEqual(v.identity.pubkey, pairwiseIdentityKey(USER.identity.key, { peer: PEER.pubkey }).pubkey);
     assert.strictEqual(v.sessionKey, SESSION.pubkey);
     assert.strictEqual(v.origin, 'https://app.example');
     assert.ok(v.wallet);
@@ -429,7 +434,7 @@ describe('@fabric/core/types/passport peer sessions (v3)', function () {
     const back = readPeerSession(s.uri, { peer: PEER.pubkey, sessionKey: SESSION.pubkey, assertionHash: hash, now: NOW + 130 });
     assert.strictEqual(back.ok, true, back.error);
     assert.strictEqual(back.session.sessionId, s.sessionId);
-    assert.strictEqual(back.session.identity.id, USER.identity.id);
+    assert.strictEqual(back.session.identity.id, v.identity.id);
     assert.match(readPeerSession(s.uri, { peer: IMPOSTOR.pubkey, now: NOW + 130 }).error, /another peer/);
     assert.match(readPeerSession(s.uri, { now: NOW + 130 }).error, /expected peer/, 'the signer check is never skipped');
 
@@ -540,7 +545,7 @@ describe('@fabric/core/types/passport peer sessions (v3)', function () {
     const v = verifyAssertion(a.uri, expected(challenge));
     assert.strictEqual(v.ok, true, v.error);
     assert.strictEqual(v.sessionKey, SESSION.pubkey);
-    assert.strictEqual(v.device, PASSPORT_KEY.pubkey);
+    assert.strictEqual(v.device, null, 'a pairwise answer does not name the asking device');
 
     // The same grant does not cover another peer, or a site sign-in.
     const elsewhere = handshake({ peerKey: IMPOSTOR }).challenge;
@@ -606,5 +611,58 @@ describe('@fabric/core/types/passport peer sessions (v3)', function () {
       assert.match(read(cut.toBuffer(), { now: NOW + 40 }).error, new RegExp(`malformed ${type} body`));
     }
     assert.strictEqual(grant.message.toFields().peers, PEER.pubkey);
+  });
+});
+
+describe('@fabric/core/types/passport pairwise identities (M7)', function () {
+  const OTHER_SITE = 'https://other.example';
+  const PEER_KEY = new Key();
+
+  it('gives each site its own identity, the same on every visit', function () {
+    const a1 = assertion(challenge());
+    const a2 = assertion(challenge());
+    const b = signAssertion({ challenge: createChallenge({ origin: OTHER_SITE, network: 'regtest', now: NOW }).uri, origin: OTHER_SITE, signer: 'passport', network: 'regtest', now: NOW + 10 }, ACCOUNT.identity.key);
+    assert.strictEqual(a1.identity.pubkey, a2.identity.pubkey);
+    assert.notStrictEqual(a1.identity.pubkey, b.identity.pubkey);
+    assert.notStrictEqual(a1.identity.pubkey, ACCOUNT.identity.pubkey);
+    assert.notStrictEqual(b.identity.pubkey, ACCOUNT.identity.pubkey);
+    assert.notStrictEqual(a1.identity.id, b.identity.id);
+  });
+
+  it('derives deterministically from the identity key and the normalized audience', function () {
+    const k1 = pairwiseIdentityKey(ACCOUNT.identity.key, { origin: 'https://example.com' });
+    const k2 = pairwiseIdentityKey(ACCOUNT.identity.key, { origin: 'https://EXAMPLE.com:443/path' });
+    assert.strictEqual(k1.pubkey, k2.pubkey);
+    const again = deriveAccount(importSeed(FIXTURE_SEED), { account: 0, network: 'regtest' });
+    assert.strictEqual(pairwiseIdentityKey(again.identity.key, { origin: SITE }).pubkey, k1.pubkey);
+    const otherAccount = deriveAccount(MASTER, { account: 1, network: 'regtest' });
+    assert.notStrictEqual(pairwiseIdentityKey(otherAccount.identity.key, { origin: SITE }).pubkey, k1.pubkey);
+    const peerKey = pairwiseIdentityKey(ACCOUNT.identity.key, { peer: PEER_KEY.pubkey });
+    assert.notStrictEqual(peerKey.pubkey, k1.pubkey);
+    assert.strictEqual(pairwiseAudience({ peer: PEER_KEY.pubkey }), `peer:${PEER_KEY.pubkey}`);
+    assert.strictEqual(pairwiseAudience({ origin: 'https://EXAMPLE.com:443' }), 'origin:https://example.com');
+    assert.throws(() => pairwiseAudience({}), /origin or peer/);
+    assert.throws(() => pairwiseIdentityKey({ pubkey: ACCOUNT.identity.pubkey }, { origin: SITE }), /private signing Key/);
+  });
+
+  it('signs with the main identity only when asked', function () {
+    assert.deepStrictEqual(PASSPORT_IDENTITY_MODES, ['pairwise', 'main']);
+    const c = challenge();
+    const main = assertion(c, { identity: 'main' });
+    assert.strictEqual(main.identity.mode, 'main');
+    const v = verifyAssertion(main.uri, expected(c));
+    assert.strictEqual(v.ok, true, v.error);
+    assert.strictEqual(v.identity.pubkey, ACCOUNT.identity.pubkey);
+    assert.strictEqual(v.identity.id, ACCOUNT.identity.id);
+    assert.throws(() => assertion(challenge(), { identity: 'shared' }), /identity must be one of/);
+  });
+
+  it('binds a disclosed cosigner to the site identity', function () {
+    const c = challenge({ request: ['cosigner'] });
+    const a = assertion(c, { disclose: ['cosigner'], cosignerKey: ACCOUNT.cosigner.key });
+    const v = verifyAssertion(a.uri, expected(c));
+    assert.strictEqual(v.ok, true, v.error);
+    assert.strictEqual(v.identity.pubkey, pairwiseIdentityKey(ACCOUNT.identity.key, { origin: SITE }).pubkey);
+    assert.ok(v.cosigner);
   });
 });

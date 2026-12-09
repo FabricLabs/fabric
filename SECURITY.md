@@ -31,6 +31,12 @@ Relay uses the same class of controls as gossip, with separate state: logical de
 
 When gossip or peering arrives inside a foreign-signed `P2P_RELAY` (or onion peel), the **outer** envelope is what mesh-floods; the unwrapped inner is local-observe only (no last-hop budget burn, no candidate enqueue, no second inner `relayFrom`) — same trust boundary as peeled chat/alias.
 
+## Dial targets learned from the network
+A host from a `P2P_PEERING_OFFER` or `P2P_PEER_ANNOUNCE` is queued only if this node may dial it: public addresses always; private (RFC 1918, CGNAT, unique-local) and loopback addresses only when the peer that sent the offer itself reached us from that kind of network, so a public peer cannot point the mesh at internal services; link-local addresses (169.254/16 — cloud metadata — and fe80::/10) and unroutable ones (unspecified, multicast, reserved) never. IPv6 literals are parsed before they are classified, so every spelling of an address (expanded, leading zeros, a zone id, a dotted tail) gets the same answer, and addresses that carry an IPv4 address (IPv4-mapped, IPv4-compatible, NAT64 `64:ff9b::/96`, 6to4) take the class of the address they carry. The rule is checked again at dial time. A hostname is resolved at dial time, every address it resolves to must pass the same rule, and the socket connects to a checked address (no second lookup a rebinding name could answer differently). A candidate's provenance travels with the queued candidate itself, so it cannot be lost and the candidate taken for a local one. `peering.allowPrivate: true` lifts the private, loopback, and link-local rules for LAN and regtest playnets. Coverage: [`tests/fabric.peer.admission.js`](tests/fabric.peer.admission.js).
+
+## Watchtower limits
+`services/watchtower.js` refuses blobs over `maxBlobBytes` (64 KiB). Clients admitted only by a current session (not registered with the node) share `maxSessionFilings` (1024) at `maxPerSessionClient` (8) each, so the operator and registered clients always keep the rest of `maxFilings`. A registered filing replaced through a session enters that pool and needs room in it. The snapshot records exactly which filings were session-admitted (`client|hint`), so export / import restores those rows the same way and no others.
+
 ## P2P_RELAY mesh flood
 Inbound `P2P_RELAY` unwraps the inner AMP body for local handling, then forwards the **original outer envelope bit-identical** (never hop-re-wraps a new signed `P2P_RELAY`). Nested `P2P_RELAY` unwrap depth is capped (`PEER_MAX_RELAY_NEST_DEPTH` / `settings.peerScore.maxRelayNestDepth`). Prefer `P2P_FORWARD` for directed/onion paths ([docs/P2P_FORWARD.md](docs/P2P_FORWARD.md)).
 
@@ -48,7 +54,6 @@ Exact wire duplicates are already dropped via the FIFO-capped wire-hash cache (`
 - `P2P_PEER_ANNOUNCE` / `P2P_STATE_ANNOUNCE` (Actor id of announce / state)
 - `BitcoinBlock` / `BITCOIN_BLOCK` (tip / hash)
 - `P2P_PEER_ALIAS` (signer + nickname)
-- `DocumentContentKeyReveal` (`documentId` + `SHA256(keyHex)` — only well-formed preimages; claim runs **after** successful open so junk public-hash frames cannot burn the slot)
 
 Cache size: `PEER_MAX_LOGICAL_REGISTER_CACHE` (default 10000), overridable via `settings.logicalRegister.maxCache`. **Not** in this list: chat (intentional repeats), session handshake, inventory request/response (ephemeral), `P2P_FILE_SEND` (blob ingest has its own rules), `CONTRACT_MESSAGE` (mutations — unauthorized ops are hard-punished separately). Gossip / peering offers keep their dedicated payload caches.
 
@@ -67,6 +72,9 @@ Source-routed nesting for IP-hiding delivery (see [docs/P2P_FORWARD.md](docs/P2P
 - Peeled / relay-as-is inners do **not** re-debit the TCP hop’s inbound wire-traffic credits (outer envelope already paid).
 - Peeled / relay-as-is logical-register duplicates (including `CONTRACT_PUBLISH` hijack) do not soft/hijack-penalize the TCP last hop.
 - **Accepted risk:** hop IDs and inner payload are cleartext at each layer unless the app seals content. Not Sphinx.
+
+## Noise channel binding
+Noise (`Noise_XX_25519_AESGCM_SHA256`) uses a fresh static key per connection, so the handshake alone does not say *who* is on the other end. Each side therefore signs the statics it saw into its `P2P_SESSION_OFFER` / `P2P_SESSION_OPEN` as `object.noiseBinding = { local, remote }` (the offer is sent only after the Noise handshake). The receiver requires `local` to equal the remote static it saw and `remote` its own. A man in the middle runs a separate handshake on each leg, so a relayed offer names the wrong statics and the session is refused as a session-key violation (hard disconnect + temporary ban of that connection). The binding is mandatory: an offer or open without one is refused the same way (there is no unbound mode for older peers). Coverage: [`tests/fabric.peer.noise-binding.js`](tests/fabric.peer.noise-binding.js) (direct session bound; relaying MITM refused).
 
 ## Peer scoring / misbehavior
 Registry score (Bitcoin Core–style) is earned on ping-gated `P2P_PONG` and spent for trust (peer selection and eviction). Misbehavior lowers score via `_applyPeerMisbehavior` / `_derankPeerForWireTraffic`. New peers start at **0**, so hard offenses also **disconnect** the socket (de-rank alone is ineffective at the floor).
@@ -89,6 +97,9 @@ Exact wire duplicates remain a silent drop (no score change). Wire-hash dedup re
 
 ## Chat mesh amplify
 `P2P_CHAT_MESSAGE` still emits locally, but mesh `relayFrom` is **per-origin rate-limited** (`CHAT_MAX_RELAYS_PER_ORIGIN_PER_MINUTE` / `settings.chat.maxRelaysPerOriginPerMinute`, default 30/min).
+
+## Inbound admission
+Hard-misbehavior bans hold the peer's **IP** (an IPv6 **/64**; IPv4-mapped addresses are unwrapped) as well as its `ip:port` and key, so a banned peer cannot come back from a new source port with a new key. Loopback is exempt so local meshes and tests keep working. The server accepts at most `constraints.inbound.max` sockets (`PEER_MAX_INBOUND_CONNECTIONS`, 256; `server.maxConnections`) and at most `constraints.inbound.perIp` concurrent sockets per IP or /64 (`PEER_MAX_INBOUND_PER_IP`, 8; loopback exempt). Coverage: [`tests/fabric.peer.admission.js`](tests/fabric.peer.admission.js).
 
 ## Inbound frame size
 Wire frames larger than `HEADER_SIZE + MAX_MESSAGE_SIZE` (`MAX_FRAME_BYTES`, 32976 bytes for the 32 KiB body cap; override body via `settings.maxMessageSize`) **or shorter than `HEADER_SIZE`** are dropped **before** parse / body-hash / signature work. Unparseable buffers are dropped the same way (no score / ban). Truncated frames are not treated as body-hash mismatches — that would hard-ban a TCP peer for a partial NOISE chunk.
@@ -130,11 +141,10 @@ dropped by frame-hash dedup. Chat/alias remain raw UTF-8. Coverage: `tests/fabri
 ## Inventory HTLC binding
 Buyers must rebuild the buyer-bound P2TR (`Htlc.validateOffer`) and must not fund a seller-advertised `paymentAddress` that does not match. When an AMP signer is known (`inventoryResponse.signerPubkeyHex` / offer `ampSignerPubkey` / HTLC `sellerPublicKeyHex`), it must match the resolved seller x-only key before funding.
 
-Paid CLI `/confirm` fails closed without Hub confirmation or successful local L1 amount verify. `authorizeDocumentKeyReveal` requires a `settlementId` or `txid`. Private DocumentRequest rewrite is directed (never mesh-broadcast). Sealed multi-blob purchase plans stay on a single seller.
+Paid CLI `/confirm` fails closed without Hub confirmation or successful local L1 amount verify. Sealed documents are sold only through negotiated document exchanges; a sealed `P2P_FILE_SEND`, `DocumentContentKeyReveal`, `DocumentBlobQuote` or `DocumentBlobBatch` is dropped on receipt. Private DocumentRequest rewrite is directed (never mesh-broadcast). Sealed multi-blob purchase plans stay on a single seller.
 
 ## Memory caps (document path)
 - `DocumentBlobTransferBook`: max incomplete transfers (`MAX_PENDING_BLOB_TRANSFERS`, default 64) + TTL eviction
-- Pending sealed ciphertext: `PEER_MAX_PENDING_SEALED_DELIVERIES` (default 32)
 - Private DocumentRequest reverse routes: `PEER_MAX_DOCUMENT_RELAY_ROUTES` (default 256)
 
 ## Operator-facing docs
@@ -161,5 +171,8 @@ Interactive mesh signing uses the existing `P2P_MUSIG_*` opcodes (`0x4220`–`0x
 ## Disclosure
 Report vulnerabilities to **`security@fabric.pub`**. Do not file public GitHub issues for undisclosed flaws. See also [AUDIT.md](AUDIT.md).
 
+## Encryption to a key (`Key#encrypt`, `Codec`, encrypted `Store`)
+`Key#encrypt` writes `fgcm1:<iv>:<tag>:<ciphertext>`: AES-256-GCM under a key HKDF-SHA256-derived from the private key (salt and AAD `Fabric/KeyEncrypt/v1`), so the signing key is never a cipher key and altered ciphertext does not open. The old unauthenticated `<iv>:<ciphertext>` AES-256-CBC form is still **read** (never written) so stored data can be migrated; `new Key({ …, legacyDecrypt: false })` refuses it. `Codec` and `Store.openEncrypted` need a real key (`key`, or `seed` / `FABRIC_SEED`) and throw rather than invent a random one, unless `ephemeral: true`; `FabricShell` encrypts to its node key. `Store#_setEncrypted` never falls back to plaintext.
+
 ## Tokens and scaffolds (not auth)
-`Token.toString()` is a JWT-shaped MAC with a hardcoded secret (`ffff`). Do not use it for sessions or admin. Hub and Sensemaker issue Schnorr-signed strings (`toSignedString` / node-signed session). `Capability#_generateToken` uses macaroon `rootKey: 'secret'`. `Session.encrypt` / `decrypt` are no-ops.
+Signed tokens (`Token#toSignedString`, used for Hub admin tokens) are BIP340 signatures under their own tag, `Fabric/Token`, so no other signature by the issuer key (`Key#sign`'s generic `Fabric/Sign`, `Identity#sign`, contract signatures) verifies as a token. A token carries `cap`, `iss`, `sub`, `iat`, `exp`, a random `jti`, and an optional `aud`; the default lifetime is 90 days. `Token.verifySigned(token, key, { cap, audience, revokedBefore, isRevoked })` checks the capability, the audience, an issued-before revocation time, and a per-token revocation callback; a token whose `iat` is more than 60 s in the future is refused. The old three-segment form (a SHA-256 "MAC" over a hardcoded secret) is gone: `Token#toString` is only a label and `Token.fromString` throws. Tokens signed before `Fabric/Token` no longer verify; re-mint them. `Capability#_generateToken` uses macaroon `rootKey: 'secret'`. `Session.encrypt` / `decrypt` are no-ops.

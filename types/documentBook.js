@@ -839,11 +839,12 @@ class DocumentBook extends Book {
         rootVerified,
         mime: it.mime || null,
         sealed,
-        // Sealed only: the convergence scope, and a pay-after-verify price
-        // (channel balance transfer once the chunk opened) next to the HTLC ask.
-        convergence: sealed && (it.convergence === 'public' || it.convergence === 'scoped') ? it.convergence : null,
+        // Sealed only: a pay-after-verify price (channel balance transfer once
+        // the chunk opened) next to the HTLC ask.
         creditRateSats: sealed && Number.isSafeInteger(Number(it.creditRateSats)) && Number(it.creditRateSats) > 0 ? Number(it.creditRateSats) : null,
         paymentModes: Array.isArray(it.paymentModes) ? it.paymentModes.filter((m) => m === 'htlc' || m === 'credit') : null,
+        // A public listing bought through a negotiated exchange (id, size, count, price only).
+        exchange: Number(it.exchange) === 1 && sealed,
         peerScore,
         latencyMs,
         hops,
@@ -1519,8 +1520,8 @@ static readAsk (message, opts = {}) {
       byIndex.set(o.blobIndex, o.contentHashHex);
     }
     const distinct = new Set(byIndex.values());
-    // One convergent chunk repeated at every index is one key for one
-    // ciphertext, not a document-level seal.
+    // One chunk repeated at every index is one key for one ciphertext, not a
+    // document-level seal.
     if (byIndex.size > 1 && blobHashes.size === 1) return false;
     return distinct.size <= 1;
   }
@@ -1945,8 +1946,7 @@ module.exports.paginateInventoryItems = paginateInventoryItems;
 const DocumentBlobTransferBook = (function () {
 /**
  * @fileoverview Buyer-side reassembly of indexed `P2P_FILE_SEND` blob frames
- * into a {@link Document}: purchase expectations, per-origin quotas, and
- * verify-before-pay for sealed per-blob frames.
+ * into a {@link Document}: purchase expectations and per-origin quotas.
  */
 
 const crypto = require('crypto');
@@ -2120,54 +2120,6 @@ class DocumentBlobTransferBook extends Book {
       leafIv: obj.perBlob === true && obj.iv != null && obj.iv !== '' ? String(obj.iv) : null,
       chunkBytes: obj.chunkBytes != null ? Number(obj.chunkBytes) : null
     };
-  }
-
-  /**
-   * Verify-before-pay: check one free sealed per-blob `P2P_FILE_SEND` body
-   * (ciphertext of blob `i`) against the document root **before** funding the
-   * HTLC for `K_i`. The ciphertext must hash to its `blobHashHex` and the leaf
-   * `(blobHash, paymentHash, iv)` must open to the root with the frame's
-   * inclusion proof (or `expected.proof`). Pins from verified offer leaves
-   * ({@link Document.verifyOfferLeaves}) are enforced when given.
-   * @param {Object} obj raw `P2P_FILE_SEND` body (`sealed`, `perBlob`)
-   * @param {Object} expected
-   * @param {string} expected.merkleRootHex
-   * @param {number} expected.blobTotal
-   * @param {number} [expected.blobIndex]
-   * @param {string} [expected.blobHashHex]
-   * @param {string} [expected.paymentHashHex]
-   * @param {string} [expected.iv]
-   * @param {string[]} [expected.proof]
-   * @returns {{ ok: boolean, error: (string|undefined), blobIndex: (number|undefined), blobHashHex: (string|undefined), paymentHashHex: (string|null|undefined), iv: (string|null|undefined), bytes: (Buffer|undefined) }}
-   */
-  static verifySealedFrame (obj, expected = {}) {
-    const frame = DocumentBlobTransferBook.parseFrame(obj);
-    if (!frame.ok) return { ok: false, error: frame.error };
-    if (frame.unindexed) return { ok: false, error: 'not an indexed blob frame' };
-    const root = _hex64OrNull(expected.merkleRootHex);
-    if (!root) return { ok: false, error: 'expected merkleRootHex required' };
-    if (frame.merkleRootHex !== root) return { ok: false, error: 'merkleRootHex mismatch', blobIndex: frame.blobIndex };
-    const total = Math.round(Number(expected.blobTotal));
-    if (frame.blobTotal !== total) return { ok: false, error: 'blobTotal mismatch', blobIndex: frame.blobIndex };
-    if (expected.blobIndex != null && frame.blobIndex !== Number(expected.blobIndex)) {
-      return { ok: false, error: 'blobIndex mismatch', blobIndex: frame.blobIndex };
-    }
-    const paymentHashHex = _hex64OrNull(obj.paymentHashHex);
-    const iv = obj.iv != null && obj.iv !== '' ? String(obj.iv) : null;
-    const wantBlob = _hex64OrNull(expected.blobHashHex);
-    if (wantBlob && wantBlob !== frame.blobHashHex) return { ok: false, error: 'blob hash is not the advertised leaf', blobIndex: frame.blobIndex };
-    const wantPay = _hex64OrNull(expected.paymentHashHex);
-    if (wantPay && wantPay !== paymentHashHex) return { ok: false, error: 'payment hash is not the advertised leaf', blobIndex: frame.blobIndex };
-    if (expected.iv != null && expected.iv !== '' && !Document.sameIv(expected.iv, iv)) {
-      return { ok: false, error: 'iv is not the advertised leaf', blobIndex: frame.blobIndex };
-    }
-    const out = { ok: true, blobIndex: frame.blobIndex, blobHashHex: frame.blobHashHex, paymentHashHex, iv, bytes: frame.bytes };
-    const proof = Array.isArray(obj.proof) ? obj.proof : expected.proof;
-    if (!Array.isArray(proof)) return { ok: false, error: 'missing inclusion proof', blobIndex: frame.blobIndex };
-    if (!Document.verifyInclusion({ merkleRootHex: root, blobTotal: total, blobIndex: frame.blobIndex, blobHashHex: frame.blobHashHex, paymentHashHex, iv: frame.leafIv, proof })) {
-      return { ok: false, error: 'inclusion proof does not open to merkleRootHex', blobIndex: frame.blobIndex };
-    }
-    return out;
   }
 
   /**
@@ -2734,19 +2686,18 @@ function readResolvedImportFile (absolutePath) {
  */
 
 /**
- * Blobs the Peer will advertise for a priced document of `plainBytes`:
- * sealed as AES-256-GCM (16-byte tag) unless `sealPricedDocuments` is off,
- * cut at `inventoryBlobChunkBytes`.
+ * Blobs the Peer will advertise for a priced document of `plainBytes`. The
+ * Peer seals priced documents with `Document.seal` at the fixed sealed blob
+ * size (`Document.SEALED_CHUNK_BYTES`, each blob's plaintext 16 bytes shorter
+ * for its AES-256-GCM tag), whatever `inventoryBlobChunkBytes` says.
  * @private
- * @param {object} peer
+ * @param {object} peer Unused; kept for callers.
  * @param {number} plainBytes
  * @returns {number}
  */
 function advertisedBlobCount (peer, plainBytes) {
-  const settings = (peer && peer.settings) || {};
-  const bytes = plainBytes + (settings.sealPricedDocuments !== false ? 16 : 0);
-  const chunk = Math.max(1, Number(settings.inventoryBlobChunkBytes) || Document.CHUNK_BYTES);
-  return Math.max(1, Math.ceil(bytes / chunk));
+  const plainChunk = Math.max(1, Document.SEALED_CHUNK_BYTES - 16);
+  return Math.max(1, Math.ceil(Math.max(0, Number(plainBytes) || 0) / plainChunk));
 }
 
 /**
@@ -3180,6 +3131,13 @@ class CliDocumentExchange {
     const seller = sellerArg || 'auto';
     const amount = amountArg != null ? Number(amountArg) : null;
 
+    // Exchange listings (`exchange: 1`, no per-blob hashes), free or priced,
+    // are bought through one protocol: a document exchange driven by the
+    // market agent. Only listings from peers that predate exchanges fall
+    // through to a legacy purchase session below.
+    const listed = this.exchangeListings(id, seller);
+    if (listed.length) return this._buyThroughExchange(id, listed, { seller, maxSats: amount });
+
     const sample = this.offerBook.listOffers({ documentId: id })[0];
     const blobTotal = sample && sample.blobTotal != null ? Number(sample.blobTotal) : 0;
     if (seller === 'auto' && blobTotal > 1) {
@@ -3308,10 +3266,18 @@ class CliDocumentExchange {
     if (!sessionKey || !txid) {
       return { ok: false, error: 'Usage: /confirm <settlementId|documentId> <txid>' };
     }
-    const session = findSession(this.purchaseSessions, sessionKey);
-    if (!session) return { ok: false, error: 'Unknown purchase session. Use /buy first.' };
     const tx = String(txid).trim();
     if (!/^[0-9a-fA-F]{64}$/.test(tx)) return { ok: false, error: 'txid must be 64 hex chars' };
+    const exchangeSession = this._marketSession(String(sessionKey).trim());
+    if (exchangeSession) {
+      // Same proof as any paid session: the txid must pay the HTLC address.
+      const verified = await this.verifyL1PaymentForSession(exchangeSession, tx);
+      if (!verified.ok) return { ok: false, error: verified.error };
+      const out = this._market.confirm(exchangeSession.settlementId, tx);
+      return { ok: true, message: `Funding ${tx} recorded for exchange ${out.settlementId}; the seller reveals the secret once it sees the payment.` };
+    }
+    const session = findSession(this.purchaseSessions, sessionKey);
+    if (!session) return { ok: false, error: 'Unknown purchase session. Use /buy first.' };
 
     const settings = this._settings();
     if (settings.hubRpcUrl) {
@@ -3394,124 +3360,276 @@ class CliDocumentExchange {
       session,
       message: ok
         ? `Confirmed ${session.settlementId}; DocumentRequest sent to ${session.seller}. ` +
-          `Awaiting verified ciphertext then content-key reveal (or /claimwatch after seller claim).`
+          `Awaiting verified delivery.`
         : `Confirmed locally but could not send DocumentRequest to ${session.seller}.`
     };
   }
 
   /**
-   * @param {string} sessionKey
-   * @param {string|null} [claimTxid]
-   * @returns {Promise<ExchangeResult>}
+   * Buy an exchange listing. A free one opens a free-rail exchange per run of
+   * `DocumentExchange.MAX_EXCHANGE_BLOBS` blobs (`Peer#openDocumentExchange`),
+   * which completes on its own. A priced one needs a funded HTLC per
+   * exchange: that is the market agent's job (`Market#want`), not this
+   * session flow, so it is refused here.
+   * @private
+   * @param {string} id
+   * @param {Object} offer
+   * @returns {ExchangeResult}
    */
-  async claimWatch (sessionKey, claimTxid = null) {
-    if (!sessionKey) {
-      return { ok: false, error: 'Usage: /claimwatch <settlementId|documentId> [claimTxid]' };
-    }
-    const session = findSession(this.purchaseSessions, sessionKey);
-    if (!session) return { ok: false, error: 'Unknown purchase session. Use /buy first.' };
-    if (session.status === 'complete') {
-      return { ok: true, message: `Session ${session.settlementId} already complete.`, session };
-    }
-    if (session.status === 'refunded') {
-      return { ok: false, error: `Session ${session.settlementId} was refunded; cannot open.` };
-    }
-
-    let claim = claimTxid ? String(claimTxid).trim() : (session.claimTxid || null);
-    const settings = this._settings();
+  /**
+   * The market agent behind `/buy`: one per CLI, sharing its offer book and
+   * Peer. It opens each document exchange (free, HTLC, channel, or credit
+   * rail), checks every chunk as it arrives, and assembles the document.
+   * On the L1 (htlc) rail a paid exchange waits for the host to fund its
+   * HTLC (`fundingRequired`; pay, then `/confirm <settlementId> <txid>`).
+   * Other paid rails need no `/confirm`: a channel exchange pays by channel
+   * HTLC, and a credit exchange opens the blobs first and then pays by
+   * channel transfer. Assembled documents go into
+   * the CLI library.
+   * @returns {Object|null} `services/market` instance, or null without a Peer
+   */
+  market () {
+    if (this._market) return this._market;
     const peer = this._peer();
+    if (!peer || typeof peer.openDocumentExchange !== 'function') return null;
+    // Required here, not at the top: services/market requires this module.
+    const Market = require('../services/market');
+    const settings = this._settings();
+    const tickMs = settings.documentMarketTickMs != null ? Number(settings.documentMarketTickMs) : 5000;
+    const market = new Market({ book: this.offerBook, network: this._networkName(), budgetSats: 0, tickMs });
+    market.attach({
+      peer,
+      book: this.offerBook,
+      getTransaction: (txid) => this.fetchRawTxHex(txid),
+      // A broadcast refund releases its budget once bitcoind reports it
+      // confirmed (the market tick asks; see Market#refundConfirmed).
+      confirmations: (txid) => this.transactionConfirmations(txid)
+    });
+    this._market = market;
+    // L1 HTLC terms are checked against the chain tip; without one the agent
+    // refuses to fund (free and credit purchases do not need it).
+    this.refreshMarketTip();
+    market.on('fundingRequired', (session) => this._notice(
+      `{bold}Pay for ${session.documentId}{/bold}: ${session.amountSats} sats to ${session.paymentAddress}\n` +
+      `  exchange ${session.settlementId}, blobs ${(session.blobIndexes || []).join(',')}\n` +
+      `Next: pay, then /confirm ${session.settlementId} <txid>`
+    ));
+    market.on('documentAssembled', ({ documentId, buffer }) => {
+      this.documents[documentId] = buffer;
+      // Paid for: the host persists it now, not at some later state event.
+      if (typeof this.host.onDocumentStored === 'function') {
+        try { this.host.onDocumentStored(documentId, buffer); } catch (e) { this._warn(`could not store ${documentId}: ${e && e.message ? e.message : e}`); }
+      }
+      this._notice(`{bold}Received{/bold} ${documentId} (${buffer.length} bytes) through a document exchange`);
+    });
+    market.on('documentRejected', (ev) => this._warn(`Document ${ev.documentId} did not match its pinned sha256: rejected`));
+    market.on('sessionFailed', (session) => this._warn(`Exchange ${session.settlementId} for ${session.documentId} failed: ${session.error || 'unknown'}`));
+    market.on('sessionFraud', (session) => this._warn(`Exchange ${session.settlementId}: seller fraud proven; blobs will be bought elsewhere`));
+    market.on('refundReady', (session) => this._notice(`Exchange ${session.settlementId} can be refunded: /refund ${session.settlementId} [address]`));
+    market.on('warning', (msg) => this._warn(msg));
+    market.on('error', (msg) => this._warn(msg));
+    market.start().catch((e) => this._warn(`market agent did not start: ${e && e.message ? e.message : e}`));
+    return market;
+  }
 
-    if (!claim && settings.hubRpcUrl && settings.hubAdminToken) {
+  /**
+   * Confirmations of a transaction, from this CLI's bitcoind (0 when unknown
+   * or unconfirmed). Tries the node's index, then the wallet.
+   * @param {string} txid
+   * @returns {Promise<number>}
+   */
+  async transactionConfirmations (txid) {
+    const bitcoin = this._bitcoin();
+    const id = String(txid || '').trim();
+    if (!id || !bitcoin || typeof bitcoin._makeRPCRequest !== 'function') return 0;
+    for (const [method, params] of [['getrawtransaction', [id, true]], ['gettransaction', [id]]]) {
       try {
-        const body = {
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'GetInventoryHtlcSellerReveal',
-          params: {
-            settlementId: session.settlementId,
-            adminToken: settings.hubAdminToken
-          }
-        };
-        const res = await fetch(String(settings.hubRpcUrl).replace(/\/$/, '') + '/services/rpc', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(body)
-        });
-        const json = await res.json();
-        const result = json && json.result;
-        if (result && result.claimTxid) claim = String(result.claimTxid);
-        if (result && result.preimageHex && peer) {
-          const opened = peer.openSealedDeliveryWithPreimage(session.documentId, result.preimageHex);
-          if (opened.ok) {
-            session.status = 'complete';
-            session.claimTxid = claim || session.claimTxid;
-            session.openedFrom = 'hub_reveal';
-            return {
-              ok: true,
-              session,
-              message:
-                `Opened ${session.documentId} from Hub seller reveal` +
-                (claim ? ` (claimTxid=${claim})` : '') + '.'
-            };
-          }
-        }
-      } catch (e) {
-        this._warn(`Hub seller-reveal lookup failed: ${e.message}`);
-      }
+        const tx = await bitcoin._makeRPCRequest(method, params);
+        const n = Number(tx && tx.confirmations);
+        if (Number.isFinite(n)) return Math.max(0, n);
+      } catch (_) { /* try the next source */ }
     }
+    return 0;
+  }
 
-    if (!claim || !/^[0-9a-fA-F]{64}$/.test(claim)) {
-      return {
-        ok: false,
-        error:
-          'Usage: /claimwatch <settlementId> <claimTxid> — provide the seller claim txid ' +
-          '(or configure hubRpcUrl + hubAdminToken for GetInventoryHtlcSellerReveal).'
-      };
+  /**
+   * Give the market agent the chain tip from this CLI's bitcoind.
+   * @returns {Promise<number|null>} height, or null without one
+   */
+  async refreshMarketTip () {
+    const market = this._market;
+    const bitcoin = this._bitcoin();
+    if (!market || !bitcoin || typeof bitcoin._makeRPCRequest !== 'function') return null;
+    try {
+      const height = Math.floor(Number(await bitcoin._makeRPCRequest('getblockcount')));
+      if (!(height > 0)) return null;
+      market.onBlock({ height });
+      return height;
+    } catch (_) {
+      return null;
     }
+  }
 
-    const paymentHash = session.contentHashHex ||
-      (session.htlc && session.htlc.paymentHashHex) || null;
-    if (!paymentHash) {
-      return { ok: false, error: 'Session has no contentHash / paymentHash to match claim preimage.' };
-    }
+  /**
+   * Exchange listings for a document from one seller (`auto`: any). The
+   * seller may be named by address, Fabric id, or public key, as the market
+   * agent matches it; a connected Fabric id also matches its address.
+   * @param {string} id
+   * @param {string} [seller='auto']
+   * @returns {Object[]}
+   */
+  exchangeListings (id, seller = 'auto') {
+    const Market = require('../services/market');
+    const peer = this._peer();
+    const resolved = seller && seller !== 'auto' && peer && typeof peer._resolveToAddress === 'function'
+      ? peer._resolveToAddress(seller)
+      : null;
+    return this.offerBook.listOffers({ documentId: id }).filter((o) => o.exchange === true &&
+      (!seller || seller === 'auto' || Market.sellerMatches(o, seller) || (resolved && Market.sellerMatches(o, resolved))));
+  }
 
-    const txHex = await this.fetchRawTxHex(claim);
-    if (!txHex) {
-      return {
-        ok: false,
-        error: `Could not fetch claim tx ${claim} (need local bitcoind). Pass a mined/mempool claimTxid.`
-      };
+  /**
+   * Buy a document listed for exchange, free or priced, through the market
+   * agent. `maxSats` caps what it may pay (default: the best listing's price
+   * for every blob); a free document costs nothing.
+   * @private
+   * @param {string} id
+   * @param {Object[]} listed exchange offers for `id`
+   * @param {{ seller: string, maxSats: (number|null) }} opts
+   * @returns {ExchangeResult}
+   */
+  _buyThroughExchange (id, listed, opts = {}) {
+    const market = this.market();
+    if (!market) return { ok: false, error: 'no Peer to open a document exchange' };
+    const best = this.offerBook.rankOffers(listed)[0] || listed[0];
+    const blobTotal = Math.max(1, Math.floor(Number(best.blobTotal) || 1));
+    const rate = Math.max(0, Math.floor(Number(best.rateSats) || 0));
+    const credit = Math.max(0, Math.floor(Number(best.creditRateSats) || 0));
+    const listedCost = Math.max(rate, credit) * blobTotal;
+    const maxSats = opts.maxSats != null && Number.isFinite(Number(opts.maxSats))
+      ? Math.max(0, Math.floor(Number(opts.maxSats)))
+      : listedCost;
+    if (listedCost > 0 && maxSats <= 0) return { ok: false, error: `${id} is priced: give a cap, /buy ${id} auto <maxSats>` };
+    // The budget grows by this purchase's cap; sats already committed stay committed.
+    const status = market.status();
+    const budget = Number(status && status.budgetSats) || 0;
+    if (maxSats > 0) market.setBudget(budget + maxSats);
+    if (listedCost > 0) this.refreshMarketTip();
+    const Market = require('../services/market');
+    let seller = opts.seller && opts.seller !== 'auto' ? opts.seller : null;
+    // A connected Fabric id names the seller by its address, as listings do.
+    const peer = seller ? this._peer() : null;
+    const resolved = peer && typeof peer._resolveToAddress === 'function' ? peer._resolveToAddress(seller) : null;
+    if (resolved && listed.some((o) => Market.sellerMatches(o, resolved)) && !listed.some((o) => Market.sellerMatches(o, seller))) seller = resolved;
+    try {
+      market.want(id, { maxSats, blobTotal, seller });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : String(e) };
     }
-
-    const extracted = Htlc.extractPreimage(txHex, paymentHash);
-    if (!extracted.ok) {
-      return { ok: false, error: `Claim watch failed: ${extracted.error || 'preimage not found'}` };
-    }
-
-    session.claimTxid = claim;
-    if (!peer) return { ok: false, error: 'Peer not ready.' };
-    const opened = peer.openSealedDeliveryWithPreimage(session.documentId, extracted.preimageHex);
-    if (!opened.ok) {
-      session.error = opened.error;
-      if (opened.error && /no pending sealed delivery/i.test(opened.error)) {
-        return {
-          ok: false,
-          error:
-            `Preimage found in claim ${claim} but no pending sealed ciphertext for ${session.documentId}. ` +
-            `Wait for delivery (session status=${session.status}) then retry.`
-        };
-      }
-      session.status = 'fraud';
-      return { ok: false, error: `Open with claim preimage failed: ${opened.error}` };
-    }
-    session.status = 'complete';
-    session.openedFrom = 'claim_witness';
+    market.tick().catch((e) => this._warn(`market tick failed: ${e && e.message ? e.message : e}`));
+    const price = listedCost > 0 ? `up to ${maxSats} sats (listed ${listedCost})` : 'free';
     return {
       ok: true,
+      message: `{bold}Document exchange{/bold} ${id}: ${blobTotal} blob(s), ${price}` +
+        (seller ? ` from ${seller}` : '') +
+        `\nBlobs are checked as they arrive; ${listedCost > 0 ? 'you will be asked to fund each exchange.' : 'the document is stored when complete.'}`
+    };
+  }
+
+  /**
+   * Refund a funded exchange HTLC after its locktime: the market agent builds
+   * and signs the refund, the CLI's bitcoind broadcasts it.
+   * @private
+   */
+  async _refundExchange (session, destinationAddress, feeSats) {
+    const market = this._market;
+    // This refund's own destination and fee: never written to the shared
+    // market settings, where an overlapping /refund could replace them.
+    const opts = {};
+    if (destinationAddress) opts.destinationAddress = String(destinationAddress);
+    if (feeSats != null && Number.isFinite(Number(feeSats))) opts.feeSats = Math.max(1, Math.floor(Number(feeSats)));
+    if (!opts.destinationAddress && !market.settings.refundAddress) return { ok: false, error: `Usage: /refund ${session.settlementId} <destinationAddress> [feeSats]` };
+    const built = await market.buildRefund(session.settlementId, opts);
+    if (!built.ok) return { ok: false, error: built.error };
+    const bitcoin = this._bitcoin();
+    if (!bitcoin || typeof bitcoin._makeRPCRequest !== 'function') {
+      return { ok: true, message: `Refund for ${session.settlementId} signed (txid ${built.txid}); broadcast it yourself:\n${built.txHex}` };
+    }
+    try {
+      const txid = await bitcoin._makeRPCRequest('sendrawtransaction', [built.txHex]);
+      // The market tick checks this txid's confirmations and then releases
+      // the session's sats (refundConfirmed).
+      if (session.refund) {
+        session.refund.broadcastAt = Date.now();
+        if (txid) session.refund.txid = String(txid);
+        if (typeof market.commit === 'function') {
+          try { market.commit(); } catch (_) { /* the broadcast stands */ }
+        }
+      }
+      return { ok: true, message: `Refund broadcast for ${session.settlementId}: ${txid}` };
+    } catch (e) {
+      return { ok: false, error: `refund broadcast failed: ${e && e.message ? e.message : e} (tx ${built.txHex})` };
+    }
+  }
+
+  /**
+   * The market agent's L1 HTLC sessions, shaped as `listRefundCandidates`
+   * rows. Only sessions whose sats reached (or may have reached) the HTLC.
+   * @private
+   * @returns {Object[]}
+   */
+  _marketRefundRows () {
+    const market = this._market;
+    const sessions = market && market._state && market._state.content && market._state.content.sessions;
+    if (!sessions) return [];
+    const shown = ['refund_pending', 'refunded', 'fraud', 'complete'];
+    return Object.values(sessions)
+      .filter((s) => s && s.htlc && s.rail === 'htlc' && (shown.includes(s.status) || market._bucketOf(s) === 'locked'))
+      .map((s) => ({
+        settlementId: s.settlementId,
+        documentId: s.documentId,
+        status: s.status,
+        htlc: s.htlc,
+        paymentAddress: s.paymentAddress || s.htlc.paymentAddress || null,
+        amountSats: s.amountSats,
+        txid: s.txid || null,
+        refundTxid: (s.refund && s.refund.txid) || null,
+        error: s.error || s.lastError || null,
+        seller: s.sellerId || null
+      }));
+  }
+
+  /**
+   * The market session for a settlement id, if the market agent owns it.
+   * @private
+   */
+  _marketSession (key) {
+    const market = this._market;
+    if (!market || !key) return null;
+    const sessions = market._state && market._state.content && market._state.content.sessions;
+    return sessions && Object.prototype.hasOwnProperty.call(sessions, key) ? sessions[key] : null;
+  }
+
+  /**
+   * Retired: a seller's claim preimage no longer opens a sealed delivery.
+   * Sealed documents are bought through a document exchange
+   * (`Peer#openDocumentExchange`), which checks each chunk as it arrives.
+   * A legacy purchase still awaiting delivery is named, with its way out:
+   * open it with the release it was bought under, or refund it after its
+   * locktime if the seller never claimed (see `docs/L1_DOCUMENT_EXCHANGE.md`).
+   * @param {string} [sessionKey] legacy settlement id or document id
+   * @returns {Promise<ExchangeResult>}
+   */
+  async claimWatch (sessionKey = null) {
+    const retired = 'claimwatch is retired: buy sealed documents through a document exchange';
+    const session = sessionKey ? findSession(this.purchaseSessions, sessionKey) : null;
+    if (!session || session.status !== 'delivery_pending') return { ok: false, error: retired };
+    return {
+      ok: false,
       session,
-      message:
-        `Opened ${session.documentId} from claim witness ${claim} ` +
-        `(vin=${extracted.vin}, session ${session.settlementId} → complete).`
+      error: `${retired}. Session ${session.settlementId} was funded under the retired sale: ` +
+        'open it with the release it was bought under (`/claimwatch` there), or, if the seller has not claimed, ' +
+        `/refund ${session.settlementId} once its locktime matures.`
     };
   }
 
@@ -3525,6 +3643,8 @@ class CliDocumentExchange {
     if (!sessionKey) {
       return { ok: false, error: 'Usage: /refund <settlementId|documentId> [destinationAddress] [feeSats]' };
     }
+    const exchangeSession = this._marketSession(String(sessionKey).trim());
+    if (exchangeSession) return this._refundExchange(exchangeSession, destinationAddress, feeSats);
     const session = findSession(this.purchaseSessions, sessionKey);
     if (!session) return { ok: false, error: 'Unknown purchase session. Use /buy first.' };
     if (session.status === 'complete') {
@@ -3648,7 +3768,10 @@ class CliDocumentExchange {
       return { ok: false, error: 'Usage: /refunds [outstanding|mature|failed|pending|refunded|all]' };
     }
     const tip = await this.bitcoinTipHeight();
-    const rows = listRefundCandidates(this.purchaseSessions, tip, { filter: f });
+    // Legacy purchases and the market agent's L1 HTLCs; each row's
+    // settlement id routes /refund to its owner.
+    const legacy = this.purchaseSessions instanceof Map ? [...this.purchaseSessions.values()] : Object.values(this.purchaseSessions || {});
+    const rows = listRefundCandidates(legacy.concat(this._marketRefundRows()), tip, { filter: f });
     if (!rows.length) {
       return {
         ok: true,

@@ -1788,13 +1788,13 @@ const {
   inlineScript
 } = programScriptSource;
 
-const USAGE = [
-  'Usage: fabric run <file.script>',
+const RUN_USAGE_TEXT = [
+  'Usage: fabric run FILE.script',
   '',
   'Run a .script ARC definition. This is the only streaming CLI command.',
   'shell and chat open the TUI. fabric setup is an interactive CLI command.',
   '',
-  '  echo "OP_VERIFY_MESSAGE <pubkey>" | fabric run examples/localVerifier.script',
+  '  echo "OP_VERIFY_MESSAGE PUBKEY" | fabric run examples/localVerifier.script',
   ''
 ].join('\n');
 
@@ -2159,12 +2159,12 @@ async function runCli (argv, io) {
   const stdin = (io && io.stdin) || process.stdin;
   const args = (argv || []).filter((arg) => arg !== '--');
   if (args.includes('-h') || args.includes('--help')) {
-    out.write(USAGE);
+    out.write(RUN_USAGE_TEXT);
     return 0;
   }
   const file = args.find((arg) => arg && !String(arg).startsWith('-'));
   if (!file) {
-    err.write(USAGE);
+    err.write(RUN_USAGE_TEXT);
     return 1;
   }
   const loaded = loadProgramFile(file);
@@ -2176,7 +2176,8 @@ async function runCli (argv, io) {
 }
 
 return {
-  USAGE,
+  USAGE: RUN_USAGE_TEXT,
+  RUN_USAGE_TEXT,
   parseScript,
   renderScript,
   scriptMessage,
@@ -2491,15 +2492,64 @@ function verifyContractBlockRun (artifacts, fail) {
   if (!HEX64.test(claimed)) return fail('claimedRunCommitmentHex must be 64 hex chars');
   const programHash = String(artifacts.programHash || '').toLowerCase();
   if (!HEX64.test(programHash)) return fail('programHash must be 64 hex chars');
+  // Convict only the key that signed this block (Q1): the claim binds the
+  // parent digest, the patches, the claimed run commitment and programHash.
   const Contract = require('./contract');
+  const Witness = require('./witness');
+  const published = block.block || block;
+  const claim = block.claim || (published && published.claim) || null;
+  if (!claim || !Witness.verifyArtifact(claim, worker)) return fail('contract block is not signed by the accused');
+  const parent = block.parent;
+  const scriptHex = parent && parent.content && parent.content.scriptHex;
+  if (typeof scriptHex !== 'string' || !scriptHex) return fail('parent has no program');
+  const kind = parent.content.kind === 'tapscript' ? 'tapscript' : 'bitcoin-script';
+  let parentProgramHash;
+  try {
+    const Program = require('./program');
+    const prog = Program.from({ language: kind, source: scriptHex });
+    if (!prog.compile().ok) return fail('parent program did not compile');
+    parentProgramHash = String(prog.programHash).toLowerCase();
+  } catch (err) {
+    return fail('parent program did not compile');
+  }
+  if (parentProgramHash !== programHash) return fail('programHash is not the parent program');
+  let expected;
+  try {
+    // The commitment in the signature is the block's own, never the value
+    // the proof names. A random claimed hash cannot mint a new offence.
+    expected = Contract.blockClaimBody({ parent, block: published, programHash });
+  } catch (err) {
+    return fail(err.message);
+  }
+  for (const field of ['type', 'basisDigest', 'patchesDigest', 'runCommitmentHex', 'programHash']) {
+    if (String(claim[field] || '').toLowerCase() !== String(expected[field]).toLowerCase()) {
+      return fail(`signed claim does not match the block (${field})`);
+    }
+  }
+  if (String(expected.runCommitmentHex).toLowerCase() !== claimed) {
+    return fail('claimed run is not the block\'s own run commitment');
+  }
   const verdict = Contract.verifyBlock({
     parent: block.parent,
-    block: block.block || block
+    block: published
   });
   if (verdict.ok) return fail('claimed run matches the rerun');
-  if (!verdict.replay || claimed === verdict.replay.runCommitmentHex) {
-    return fail('claimed run matches the rerun');
+  const own = verdict.claimed && verdict.claimed.content ? verdict.claimed.content : null;
+  if (own && own.runCommitmentHex != null && String(own.runCommitmentHex).toLowerCase() !== claimed) {
+    return fail('claimed run is not the block\'s own run commitment');
   }
+  if (own && own.producer != null && String(own.producer).toLowerCase() !== worker) {
+    return fail('block names another producer');
+  }
+  if (!verdict.replay) return fail('block did not replay');
+  // The signed programHash must name the program the replay ran (the parent's
+  // script), as the FabricProgramRun path binds it.
+  const ran = verdict.replay.run || {};
+  if (!ran.programHash || String(ran.programHash).toLowerCase() !== programHash) {
+    return fail('programHash is not the replayed program');
+  }
+  // A signed block that does not replay is a wrong run, whether or not its
+  // claimed commitment equals the replay's (a false stack can keep it).
   return {
     ok: true,
     offender: worker,

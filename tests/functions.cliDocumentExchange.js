@@ -107,9 +107,12 @@ describe('functions/cliDocumentExchange (headless CLI surface)', function () {
     peer.connections.b = { _writeFabric: (buf) => { written.push(buf); return true; } };
     peer._respondInventoryFromLocalDocuments({ object: { offerBtc: true } }, { name: 'b' });
     const item = Message.tryParseLegacyBody(Message.fromBuffer(written[0])).value.items[0];
-    const blobs = item.blobs || (item.documentBlobIndex && item.documentBlobIndex.blobs);
-    assert.strictEqual(blobs.length, 2);
-    assert.ok(blobs.every((b) => Number(b.rateSats) >= HTLC_MINIMUM_SATS), JSON.stringify(blobs.map((b) => b.rateSats)));
+    // The listing names the blob count and one per-blob rate, never hashes.
+    assert.strictEqual(item.blobTotal, 2);
+    assert.strictEqual(item.exchange, 1);
+    assert.ok(Number(item.rateSats) >= HTLC_MINIMUM_SATS, String(item.rateSats));
+    assert.strictEqual(item.blobs, undefined);
+    assert.strictEqual(item.documentBlobIndex, undefined);
   });
 
   it('inventory skips a document too large to advertise and serves the rest', function () {
@@ -461,36 +464,6 @@ describe('functions/cliDocumentExchange (headless CLI surface)', function () {
     assert.ok(!throwing.paidSettlements.has(session2.dedupeKey));
   });
 
-  it('claimWatch requires claim txid or hub reveal; refuses refunded sessions', async function () {
-    const session = createDocumentPurchaseSession({
-      documentId: 'doc-claim',
-      seller: 'seller:1',
-      contentHashHex: '44'.repeat(32),
-      amountSats: 1,
-      paymentAddress: 'bcrt1q',
-      network: 'regtest'
-    });
-    const exchange = new CliDocumentExchange({
-      getPeer: () => ({}),
-      getBitcoin: () => null,
-      getSettings: () => ({})
-    });
-    exchange.purchaseSessions.set(session.settlementId, session);
-    assert.ok(!(await exchange.claimWatch(null)).ok);
-    assert.ok(!(await exchange.claimWatch('missing')).ok);
-    const needTx = await exchange.claimWatch(session.settlementId);
-    assert.ok(!needTx.ok);
-    assert.match(needTx.error, /claimTxid|claimwatch/i);
-
-    session.status = 'refunded';
-    const refused = await exchange.claimWatch(session.settlementId, '55'.repeat(32));
-    assert.ok(!refused.ok);
-
-    session.status = 'complete';
-    const done = await exchange.claimWatch(session.settlementId);
-    assert.ok(done.ok);
-  });
-
   it('refund and listRefunds handle maturity / missing HTLC', async function () {
     const session = createDocumentPurchaseSession({
       documentId: 'doc-ref',
@@ -692,5 +665,114 @@ describe('@fabric/core/functions/contractSidechainLocal path hardening', functio
     // Second ensure is not created
     const again = local.ensureLocalContractChain(root, id);
     assert.strictEqual(again.created, false);
+  });
+
+  it('buys free and priced exchange listings through one protocol (the market agent)', async function () {
+    const EventEmitter = require('events');
+    const DocumentExchange = require('../types/documentExchange');
+    const opened = [];
+    const peer = Object.assign(new EventEmitter(), {
+      _state: { content: { documents: {}, documentRates: {} } },
+      settings: {},
+      connections: { 's:1': {} },
+      _documentExchanges: new Map(),
+      openDocumentExchange (seller, opts) { opened.push({ seller, opts }); return { ok: true, exchangeId: `x${opened.length}` }; }
+    });
+    const exchange = new CliDocumentExchange({
+      getPeer: () => peer,
+      getFilesystem: () => null,
+      getSettings: () => ({ network: 'regtest', documentMarketTickMs: 0 }),
+      getNetworkName: () => 'regtest'
+    });
+    const blobTotal = DocumentExchange.MAX_EXCHANGE_BLOBS + 1;
+    const offers = [{ documentId: 'doc', exchange: true, sellerAddress: 's:1', sellerId: 's', rateSats: 0, blobTotal }];
+    const book = exchange.offerBook;
+    book.listOffers = (f = {}) => offers.filter((o) => !f.documentId || o.documentId === f.documentId);
+    book.rankOffers = (o) => o;
+
+    const free = exchange.buy('doc');
+    assert.ok(free.ok, free.error);
+    assert.match(free.message, /free/);
+    await exchange.market().tick();
+    assert.ok(opened.length >= 1, 'a free exchange is opened');
+    assert.ok(opened.every((o) => o.opts.rail === 'free' && o.opts.maxSats === 0));
+
+    offers.push({ documentId: 'paid', exchange: true, sellerAddress: 's:1', sellerId: 's', rateSats: 1000, blobTotal: 1 });
+    const before = opened.length;
+    const refused = exchange.buy('paid', 'auto', 0);
+    assert.strictEqual(refused.ok, false, 'a priced listing needs a cap above 0');
+    const paid = exchange.buy('paid');
+    assert.ok(paid.ok, paid.error);
+    assert.match(paid.message, /up to 1000 sats/);
+    await exchange.market().tick();
+    const mine = opened.slice(before);
+    assert.ok(mine.length >= 1, 'the priced listing opens an exchange too');
+    assert.ok(mine.every((o) => o.opts.documentId === 'paid' && o.opts.rail !== 'free' && o.opts.maxSats <= 1000));
+    await exchange.market().stop();
+  });
+
+  it('stores a bought document at once, tracks refund confirmations, and lists the market\'s refunds', async function () {
+    const EventEmitter = require('events');
+    const peer = Object.assign(new EventEmitter(), {
+      _state: { content: { documents: {}, documentRates: {} } },
+      settings: {},
+      connections: {},
+      _documentExchanges: new Map(),
+      openDocumentExchange () { return { ok: false, error: 'unused' }; }
+    });
+    let rawFails = false;
+    const bitcoin = {
+      async _makeRPCRequest (method, params) {
+        if (method === 'getblockchaininfo') return { blocks: 50 };
+        if (method === 'getrawtransaction') {
+          if (rawFails) throw new Error('No such mempool or blockchain transaction');
+          return { confirmations: params[0] === 'deep' ? 6 : 0 };
+        }
+        if (method === 'gettransaction') return { confirmations: 2 };
+        return null;
+      }
+    };
+    const stored = [];
+    const exchange = new CliDocumentExchange({
+      getPeer: () => peer,
+      getBitcoin: () => bitcoin,
+      getFilesystem: () => null,
+      getSettings: () => ({ network: 'regtest', documentMarketTickMs: 0 }),
+      getNetworkName: () => 'regtest',
+      onDocumentStored: (id, buffer) => stored.push({ id, buffer })
+    });
+    const market = exchange.market();
+    try {
+      // A completed exchange reaches the host's store, not only memory.
+      market.emit('documentAssembled', { documentId: 'doc', buffer: Buffer.from('bytes') });
+      assert.deepStrictEqual(stored.map((s) => [s.id, s.buffer.toString()]), [['doc', 'bytes']]);
+      assert.strictEqual(exchange.documents.doc.toString(), 'bytes');
+
+      // The market agent can ask bitcoind how deep a refund is.
+      assert.strictEqual(await market._confirmations('deep'), 6);
+      rawFails = true;
+      assert.strictEqual(await exchange.transactionConfirmations('wallet-tx'), 2, 'falls back to the wallet');
+      assert.strictEqual(await exchange.transactionConfirmations(''), 0);
+
+      // /refunds lists the market's L1 HTLCs beside legacy purchases.
+      market._state.content.sessions['ex-9'] = {
+        settlementId: 'ex-9',
+        documentId: 'doc',
+        status: 'refund_pending',
+        rail: 'htlc',
+        budget: 'locked',
+        amountSats: 1000,
+        paymentAddress: 'bcrt1qmarket',
+        htlc: { paymentAddress: 'bcrt1qmarket', refundLocktimeHeight: 10 },
+        refund: { txid: 'ab'.repeat(32) }
+      };
+      market._state.content.sessions['ex-free'] = { settlementId: 'ex-free', documentId: 'doc', status: 'complete', rail: 'free' };
+      const listed = await exchange.listRefunds('outstanding');
+      assert.ok(listed.ok, listed.error);
+      assert.deepStrictEqual(listed.rows.map((r) => [r.settlementId, r.bucket, r.refundTxid]), [['ex-9', 'mature', 'ab'.repeat(32)]]);
+      assert.match(listed.message, /ex-9/);
+    } finally {
+      await market.stop();
+    }
   });
 });

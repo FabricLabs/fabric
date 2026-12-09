@@ -1655,6 +1655,44 @@ class Service extends Actor {
  * @class FabricShell
  */
 class FabricShell extends Service {
+  /**
+   * Open the shell's encrypted store with a key that survives a restart:
+   * a configured seed (`settings.seed` or `FABRIC_SEED`, the same codec key
+   * as before), else private key material in `settings.key` (a `Key` with a
+   * private key, or an object with `xprv` / `private` / `mnemonic` / `seed`), encrypting
+   * to the node's key, which the Peer derives from that same setting. With
+   * neither, the node's key is random and never saved, so the store is kept
+   * in memory only (`ephemeral`) instead of writing values no later run
+   * could decrypt.
+   * @param {Object} settings
+   * @param {Object} node the shell's Peer
+   * @param {function(string)} [warn]
+   * @returns {Store}
+   * @private
+   */
+  static _openStore (settings, node, warn) {
+    const Codec = require('./codec');
+    const envSeed = typeof process !== 'undefined' && process.env && process.env.FABRIC_SEED;
+    if ((settings.seed != null && settings.seed !== '') || envSeed) return Store.openEncrypted(settings);
+    // Only `settings.key`: the Peer builds its key from that alone, so
+    // top-level `xprv` / `private` / `mnemonic` would leave a random node key.
+    const given = settings.key;
+    // A string is taken as the Peer takes it (`{ seed: key }`): a stable key.
+    const configured = given instanceof Key
+      ? !!given.private
+      : (typeof given === 'string' ? given.trim() !== '' : Codec.hasKeyMaterial(given));
+    if (configured && node && node.key && node.key.private) {
+      // Earlier releases encrypted with `settings.key` itself (the master
+      // key); the store now uses the Peer's Fabric key. Keep old values
+      // readable, re-encrypting each under the new key as it is read.
+      return Store.openEncrypted(Object.assign({}, settings, { key: node.key, legacyKey: given }));
+    }
+    if (typeof warn === 'function' && settings.persistent !== false && settings.ephemeral !== true) {
+      warn('[FABRIC:APP] No seed or key configured: the encrypted store is in memory only.');
+    }
+    return Store.openEncrypted(Object.assign({}, settings, { key: undefined, ephemeral: true, persistent: false }));
+  }
+
   constructor (definition = {}) {
     super(definition);
 
@@ -1675,7 +1713,7 @@ class FabricShell extends Service {
     this.node = new Peer(this.settings);
     this.actor = new Actor(this.settings);
     this.machine = new Machine(this.settings);
-    this.store = Store.openEncrypted(this.settings);
+    this.store = FabricShell._openStore(this.settings, this.node, (msg) => this.emit('warning', msg));
 
     this.tips = new Store({ path: './stores/tips' });
     this.stash = new Store({ path: './stores/stash' });
@@ -1728,7 +1766,7 @@ class FabricShell extends Service {
   }
 
   async _signWithOwnID (input) {
-    return this.key.sign(input);
+    return this.key.sign(input, Key.TAGS.SERVICE);
   }
 
   async start () {

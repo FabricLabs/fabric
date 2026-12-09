@@ -208,6 +208,59 @@ class Lightning extends Service {
     }
   }
 
+  /**
+   * Peer settings for the document exchange `lightning` rail, backed by
+   * this node: `lightningInvoice` (seller: an invoice locked to the
+   * exchange preimage), `lightningPay` (buyer: pay the invoice in the signed
+   * terms) and `lightningInvoiceStatus` (seller: is it paid?). Spread into
+   * the Peer: `new Peer({ ...lightning.documentExchangeHooks() })`. No Fabric
+   * channel is involved; funds move only on the Lightning Network.
+   * @param {Object} [opts]
+   * @param {number} [opts.payTimeoutMs=60000]
+   * @returns {Object} `{ lightningInvoice, lightningPay, lightningInvoiceStatus }`
+   */
+  documentExchangeHooks (opts = {}) {
+    return Lightning.documentExchangeHooks(this, opts);
+  }
+
+  /**
+   * {@link Lightning#documentExchangeHooks} for any node with the same
+   * methods (`createInvoice`, `pay`, optional `callRpc`).
+   * @param {Object} node
+   * @param {Object} [opts]
+   * @param {number} [opts.payTimeoutMs=60000]
+   * @returns {Object} `{ lightningInvoice, lightningPay, lightningInvoiceStatus }`
+   */
+  static documentExchangeHooks (node, opts = {}) {
+    if (!node || typeof node.createInvoice !== 'function' || typeof node.pay !== 'function') {
+      throw new Error('documentExchangeHooks needs a node with createInvoice and pay');
+    }
+    const payTimeoutMs = Number(opts.payTimeoutMs) > 0 ? Number(opts.payTimeoutMs) : 60000;
+    return {
+      async lightningInvoice (request) {
+        const out = await node.createInvoice(request.amountMsat, request.label, request.description, {
+          preimage: request.preimageHex,
+          expiry: request.expirySeconds
+        });
+        if (!out || String(out.paymentHash || '').toLowerCase() !== request.paymentHashHex) {
+          throw new Error('the node issued an invoice for another payment hash');
+        }
+        return { bolt11: out.bolt11 };
+      },
+      async lightningPay (request) {
+        return node.pay(request.invoice, payTimeoutMs);
+      },
+      async lightningInvoiceStatus (request) {
+        if (typeof node.callRpc !== 'function') return { paid: false };
+        const out = await node.callRpc('listinvoices', { payment_hash: request.paymentHashHex });
+        const row = out && Array.isArray(out.invoices) ? out.invoices[0] : null;
+        if (!row || row.status !== 'paid') return { paid: false };
+        const received = Number(row.amount_received_msat != null ? row.amount_received_msat : row.amount_msat);
+        return { paid: received >= request.amountMsat };
+      }
+    };
+  }
+
   static plugin (state) {
     const lightning = new Lightning(state);
     const plugin = new LightningPlugin(state);
@@ -1403,5 +1456,7 @@ Lightning.Bolt12Semantics = {
   summarizeBolt12RecurrenceFromDecode
 };
 Lightning.FabricPayment = require('../types/bech32').Payment;
+/** BOLT11 codec ({@link Bech32}.Invoice): `decode`, `encode`. */
+Lightning.Bolt11 = require('../types/bech32').Invoice;
 
 module.exports = Lightning;

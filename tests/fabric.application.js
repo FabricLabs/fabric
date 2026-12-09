@@ -17,6 +17,31 @@ describe('@fabric/core/types/service (FabricShell)', function () {
       assert.equal(typeof FabricShell, 'function');
     });
 
+    it('keeps the encrypted store in memory when no key is configured, and keys it from a seed', function () {
+      const saved = process.env.FABRIC_SEED;
+      delete process.env.FABRIC_SEED;
+      try {
+        const bare = new FabricShell();
+        assert.strictEqual(bare.store.settings.persistent, false, 'a random, unsaved node key never writes to disk');
+        const seed = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+        const a = new FabricShell({ seed, path: './stores/test-shell-a' });
+        const b = new FabricShell({ seed, path: './stores/test-shell-b' });
+        assert.notStrictEqual(a.store.settings.persistent, false);
+        assert.strictEqual(a.store.codec.key.pubkey, b.store.codec.key.pubkey, 'the same seed gives the same codec key on every run');
+
+        // Top-level key material is not the node's key (the Peer reads only `settings.key`).
+        const xprv = new (require('../types/key'))({ seed }).xprv;
+        const loose = new FabricShell({ xprv, path: './stores/test-shell-c' });
+        assert.strictEqual(loose.store.settings.persistent, false, 'top-level xprv leaves a random node key: memory only');
+        const keyed1 = new FabricShell({ key: { xprv }, path: './stores/test-shell-d' });
+        const keyed2 = new FabricShell({ key: { xprv }, path: './stores/test-shell-e' });
+        assert.notStrictEqual(keyed1.store.settings.persistent, false);
+        assert.strictEqual(keyed1.store.codec.key.pubkey, keyed2.store.codec.key.pubkey, 'settings.key gives the same store key on every run');
+      } finally {
+        if (saved !== undefined) process.env.FABRIC_SEED = saved;
+      }
+    });
+
     it('has a normal lifecycle', async function () {
       const app = new FabricShell();
       await app.start();

@@ -725,7 +725,10 @@ function readFile (filePath) {
 /**
  * CLI: collect | replay | verify. Reads files or stdin (`-`).
  * @param {string[]} argv
- * @param {{ stdin?: NodeJS.ReadableStream, stdout?: NodeJS.WritableStream, stderr?: NodeJS.WritableStream }} [io]
+ * @param {Object} [io]
+ * @param {stream.Readable} [io.stdin]
+ * @param {stream.Writable} [io.stdout]
+ * @param {stream.Writable} [io.stderr]
  * @returns {number} process exit code
  */
 function runCli (argv = [], io = {}) {
@@ -736,7 +739,7 @@ function runCli (argv = [], io = {}) {
 
   if (action === 'help' || action === '-h' || action === '--help') {
     out.write([
-      'Usage: node types/block/messages.js <collect|replay|verify> [file ...]',
+      'Usage: node types/block/messages.js collect|replay|verify [file ...]',
       '',
       '  collect  Ingest AMP hex / JSON / JSONL into a FabricMessageCollection.',
       '  replay   Parse each stored frame and print hash, type, appType.',

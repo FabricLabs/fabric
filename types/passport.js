@@ -164,6 +164,55 @@ function assertSigningKey (key) {
   }
 }
 
+/** Domain tag of the per-audience identity derivation. */
+const PASSPORT_PAIRWISE_TAG = 'fabric/passport/pairwise/v1';
+/** Which identity an assertion is signed with: per audience (default) or the account's own. */
+const PASSPORT_IDENTITY_MODES = Object.freeze(['pairwise', 'main']);
+const SECP256K1_ORDER = BigInt('0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141');
+
+/**
+ * The audience a pairwise identity is derived for: the site's origin (v2) or
+ * the peer's key (v3). Normalized, so every spelling of one site maps to one key.
+ * @param {Object} audience
+ * @param {string} [audience.origin]
+ * @param {string} [audience.peer]
+ * @returns {string}
+ */
+function pairwiseAudience (audience = {}) {
+  if (audience.peer) {
+    const peer = compressedPubkey(audience.peer);
+    if (!peer) throw new TypeError('pairwiseAudience: peer must be a compressed pubkey');
+    return `peer:${peer}`;
+  }
+  const origin = normalizeOrigin(audience.origin);
+  if (!origin) throw new TypeError('pairwiseAudience: http(s) origin or peer required');
+  return `origin:${origin}`;
+}
+
+/**
+ * Derive the identity key an account uses with one audience. The child is
+ * HMAC-SHA256 keyed by the identity's private key over the audience, so it is
+ * deterministic (recovered from the seed), and no one without that private key
+ * can tell two audiences' keys belong to one account, or compute either from
+ * the other or from the main identity pubkey.
+ * @param {Key} key The account's identity private key.
+ * @param {Object} audience
+ * @param {string} [audience.origin]
+ * @param {string} [audience.peer]
+ * @returns {Key}
+ */
+function pairwiseIdentityKey (key, audience) {
+  assertSigningKey(key);
+  const label = pairwiseAudience(audience);
+  const secret = Buffer.isBuffer(key.private) ? key.private : Buffer.from(String(key.private), 'hex');
+  for (let i = 0; i < 256; i++) {
+    const d = crypto.createHmac('sha256', secret).update(`${PASSPORT_PAIRWISE_TAG}\n${label}\n${i}`).digest();
+    const n = BigInt(`0x${d.toString('hex')}`);
+    if (n > 0n && n < SECP256K1_ORDER) return new Key({ private: d.toString('hex') });
+  }
+  throw new Error('pairwiseIdentityKey: no valid key');
+}
+
 /**
  * @private
  * @param {string|Buffer|Message} input
@@ -570,15 +619,23 @@ function walletDisclosure (wallet, network) {
  * @param {{ segwit: { xpub: string }, standard: { xpub: string } }} [params.wallet] Needed to disclose `wallet`.
  * @param {Key} [params.cosignerKey] Needed to disclose `cosigner`.
  * @param {string} [params.device] Compressed pubkey of the participant that asked (delegated sign-ins).
+ *   Sent only with `identity: 'main'`: one device key in every site's assertion would link
+ *   the user's per-site identities. The challenge hash already binds the answer to the request.
  * @param {string} [params.clientNonce] v3: the nonce this client sent in its connect; a
  *   challenge carrying another is refused, so one connection's challenge is not signed for another.
+ * @param {string} [params.identity] `pairwise` (default): sign with the identity
+ *   derived for this audience ({@link pairwiseIdentityKey}: the origin for v2,
+ *   the peer for v3), so sites cannot link the user by key. `main`: sign with
+ *   `key` itself, the same identity everywhere (a Hub signing its own operator in).
  * @param {number} [params.ttlMs]
  * @param {number} [params.now]
- * @param {Key} key The identity's private key.
- * @returns {{ message: Message, uri: string, challengeHash: string, identity: { id: string, pubkey: string }, network: string, disclosed: string[], expiresAt: number, peer: (string|null), sessionKey: (string|null) }}
+ * @param {Key} key The account's identity private key.
+ * @returns {{ message: Message, uri: string, challengeHash: string, identity: { id: string, pubkey: string, mode: string }, network: string, disclosed: string[], expiresAt: number, peer: (string|null), sessionKey: (string|null) }}
  */
 function signAssertion (params = {}, key) {
   assertSigningKey(key);
+  const mode = params.identity == null || params.identity === '' ? 'pairwise' : String(params.identity);
+  if (!PASSPORT_IDENTITY_MODES.includes(mode)) throw new TypeError(`identity must be one of ${PASSPORT_IDENTITY_MODES.join(', ')}`);
   let origin = null;
   if (params.origin != null && params.origin !== '') {
     origin = normalizeOrigin(params.origin);
@@ -607,9 +664,13 @@ function signAssertion (params = {}, key) {
     if (!challenge.request.includes(item)) throw new Error(`signAssertion: the challenge did not ask for ${item}`);
   }
   let device = '';
-  if (params.device) {
+  if (params.device && mode === 'main') {
     device = String(params.device).toLowerCase();
     if (!PUBKEY_PATTERN.test(device)) throw new TypeError('device must be a compressed pubkey');
+  }
+  const accountPubkey = String(key.pubkey || '').toLowerCase();
+  if (mode === 'pairwise') {
+    key = pairwiseIdentityKey(key, peerMode ? { peer: challenge.peer } : { origin });
   }
   const pubkey = String(key.pubkey || '').toLowerCase();
   const identityId = fabricIdentityIdFromPubkeyHex(pubkey);
@@ -620,7 +681,9 @@ function signAssertion (params = {}, key) {
   if (peerMode) {
     sessionKey = compressedPubkey(params.sessionKey);
     if (!sessionKey) throw new TypeError('signAssertion: a peer sign-in needs a compressed sessionKey');
-    if (sessionKey.slice(2) === pubkey.slice(2)) throw new Error('signAssertion: the session key is the identity key');
+    if (sessionKey.slice(2) === pubkey.slice(2) || sessionKey.slice(2) === accountPubkey.slice(2)) {
+      throw new Error('signAssertion: the session key is the identity key');
+    }
   }
   const scope = peerMode ? peerCosignerScope(challenge.peer, hash) : cosignerScope(origin, hash);
 
@@ -660,7 +723,7 @@ function signAssertion (params = {}, key) {
     message,
     uri: encodeFabricUri(message),
     challengeHash: hash,
-    identity: { id: identityId, pubkey },
+    identity: { id: identityId, pubkey, mode },
     network,
     disclosed: disclose,
     expiresAt,
@@ -1140,7 +1203,11 @@ module.exports = {
   PASSPORT_SIGNERS,
   PASSPORT_DISCLOSURES,
   PASSPORT_MAX_PURPOSE_LENGTH,
+  PASSPORT_IDENTITY_MODES,
+  PASSPORT_PAIRWISE_TAG,
   normalizeOrigin,
+  pairwiseAudience,
+  pairwiseIdentityKey,
   createNonce,
   challengeHash,
   cosignerScope,

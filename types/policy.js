@@ -827,9 +827,17 @@ function normalizeHashlockSpec (raw) {
   const id = raw.id != null && String(raw.id).trim()
     ? String(raw.id).trim().slice(0, 128)
     : 'hashlock';
+  let preimageBytes = null;
+  if (raw.preimageBytes != null) {
+    preimageBytes = Number(raw.preimageBytes);
+    if (!Number.isInteger(preimageBytes) || preimageBytes < 1 || preimageBytes > 520) {
+      throw new Error('hashlock.preimageBytes must be an integer from 1 to 520');
+    }
+  }
   return {
     commitmentHex,
     pubkeyHex,
+    preimageBytes,
     after: normalizeLock(raw.after),
     id
   };
@@ -890,9 +898,13 @@ function normalizeExtraLeafSpecs (list) {
 
 /**
  * Hashlock tapscript: SHA256(preimage) == commitment [+ optional CHECKSIG].
+ * With `preimageBytes` the leaf first requires a preimage of exactly that
+ * length (`OP_SIZE <n> OP_EQUALVERIFY`), as payment HTLCs do (32 bytes) so the
+ * same hash can never be claimed with a preimage another system rejects.
  * @param {Object} opts
  * @param {string} opts.commitmentHex
  * @param {(string|null)} [opts.pubkeyHex]
+ * @param {(number|null)} [opts.preimageBytes]
  * @returns {Buffer}
  * @private
  */
@@ -902,11 +914,19 @@ function buildHashlockTapscript (opts = {}) {
     throw new Error('buildHashlockTapscript: commitmentHex must be 32-byte hex');
   }
   const commitment = Buffer.from(commitmentHex, 'hex');
+  const preimageBytes = opts.preimageBytes != null ? Number(opts.preimageBytes) : null;
+  if (preimageBytes != null && (!Number.isInteger(preimageBytes) || preimageBytes < 1 || preimageBytes > 520)) {
+    throw new Error('buildHashlockTapscript: preimageBytes must be an integer from 1 to 520');
+  }
+  const sizeCheck = preimageBytes != null
+    ? [script.OPS.OP_SIZE, script.number.encode(preimageBytes), script.OPS.OP_EQUALVERIFY]
+    : [];
   if (opts.pubkeyHex) {
     const pk = Buffer.from(String(opts.pubkeyHex).trim().toLowerCase(), 'hex');
     const x = toXOnly(pk);
     if (!x) throw new Error('buildHashlockTapscript: invalid pubkeyHex');
     return script.compile([
+      ...sizeCheck,
       script.OPS.OP_SHA256,
       commitment,
       script.OPS.OP_EQUALVERIFY,
@@ -915,6 +935,7 @@ function buildHashlockTapscript (opts = {}) {
     ]);
   }
   return script.compile([
+    ...sizeCheck,
     script.OPS.OP_SHA256,
     commitment,
     script.OPS.OP_EQUAL
@@ -940,10 +961,12 @@ function buildHashlockLeaf (opts = {}) {
     until: null,
     commitmentHex: spec.commitmentHex,
     pubkeyHex: spec.pubkeyHex,
+    preimageBytes: spec.preimageBytes,
     witnessShape: spec.pubkeyHex ? 'preimage+sig' : 'preimage',
     meta: {
       commitmentHex: spec.commitmentHex,
-      pubkeyHex: spec.pubkeyHex
+      pubkeyHex: spec.pubkeyHex,
+      preimageBytes: spec.preimageBytes
     }
   };
 }
@@ -1044,6 +1067,11 @@ function normalizeLeaf (raw = {}) {
   const kind = String((raw && raw.kind) || 'script').toLowerCase();
   if (kind === 'hashlock') {
     if (raw.commitmentHex || raw.runCommitmentHex || raw.paymentHashHex) {
+      // A public view keeps the size check in `meta`: rebuild it too.
+      const metaBytes = raw.meta && raw.meta.preimageBytes;
+      if (raw.preimageBytes == null && metaBytes != null) {
+        return buildHashlockLeaf(Object.assign({}, raw, { preimageBytes: metaBytes }));
+      }
       return buildHashlockLeaf(raw);
     }
     // Rehydrate from compiled hex (wallet UI round-trip).
@@ -1085,6 +1113,7 @@ function leafPublicView (l) {
     keys: l.keys,
     commitmentHex: l.commitmentHex || (l.meta && l.meta.commitmentHex) || null,
     pubkeyHex: l.pubkeyHex || (l.meta && l.meta.pubkeyHex) || null,
+    preimageBytes: l.preimageBytes != null ? l.preimageBytes : ((l.meta && l.meta.preimageBytes) != null ? l.meta.preimageBytes : null),
     witnessShape: l.witnessShape || null,
     meta: l.meta || null
   };
@@ -1638,6 +1667,7 @@ function prepareHashlockWithdrawalPsbt (opts = {}) {
           after: l.after,
           commitmentHex: l.commitmentHex,
           pubkeyHex: l.pubkeyHex,
+          preimageBytes: l.preimageBytes,
           witnessShape: l.witnessShape,
           meta: l.meta
         });
@@ -1691,8 +1721,8 @@ function prepareHashlockWithdrawalPsbt (opts = {}) {
     address: vaultAddress,
     leaves: publicLeaves || leaves.map(leafPublicView),
     signingNotes: witnessShape === 'preimage+sig'
-      ? 'Witness: <schnorr_sig> <preimage32> <script> <controlBlock>. Sign then finalizeHashlockPsbt.'
-      : 'Witness: <preimage32> <script> <controlBlock>. Call finalizeHashlockPsbt with preimage (no co-signer).'
+      ? 'Witness: [schnorr_sig] [preimage32] [script] [controlBlock]. Sign then finalizeHashlockPsbt.'
+      : 'Witness: [preimage32] [script] [controlBlock]. Call finalizeHashlockPsbt with preimage (no co-signer).'
   };
 }
 

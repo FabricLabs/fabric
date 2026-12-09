@@ -218,6 +218,39 @@ describe('executionProgramRunner / Machine fabric-execution', function () {
     assert.strictEqual(r.runCommitmentHex, Transaction.fromRun(r).txid);
   });
 
+  it('run commitment binds every stack item by type and value (Q2)', function () {
+    const Transaction = require('../types/transaction');
+    const txid = (stack) => Transaction.fromRun({ ok: true, accepts: true, programHash: 'aa'.repeat(32), stack, tip: stack[stack.length - 1] }).txid;
+    const tip = 'done';
+    assert.notStrictEqual(txid([{ pay: 'alice' }, tip]), txid([{ pay: 'mallory' }, tip]), 'objects differ');
+    assert.notStrictEqual(txid([1, tip]), txid(['1', tip]), 'number vs string');
+    assert.notStrictEqual(txid([[1, 2], tip]), txid(['1,2', tip]), 'array vs joined text');
+    assert.notStrictEqual(txid([Buffer.from('ff', 'hex'), tip]), txid(['ff', tip]), 'bytes vs hex text');
+    assert.strictEqual(txid([{ b: 1, a: 2 }, tip]), txid([{ a: 2, b: 1 }, tip]), 'canonical key order');
+  });
+
+  it('a Bitcoin Script run commits exactly as the earlier encoder did', function () {
+    const Transaction = require('../types/transaction');
+    // The encoder before typed stack items: String(item), bytes as hex, tip as-is.
+    const before = (ran) => new Transaction({
+      type: 'Run',
+      programHash: ran.programHash,
+      vm: {
+        ok: ran.ok === true,
+        accepts: ran.accepts === true,
+        stack: ran.stack.map((i) => (Buffer.isBuffer(i) ? i.toString('hex') : String(i))),
+        altstack: [],
+        error: null,
+        tip: ran.tip
+      }
+    }).txid;
+    const runs = [
+      { ok: true, accepts: true, programHash: 'aa'.repeat(32), scriptHex: '5151', stack: ['02', '0a'], tip: '0a' },
+      { ok: true, accepts: true, programHash: 'aa'.repeat(32), scriptHex: '51', stack: [Buffer.from('ab', 'hex'), 'odd'], tip: { height: 1 } }
+    ];
+    for (const ran of runs) assert.strictEqual(Transaction.fromRun(ran).txid, before(ran));
+  });
+
   it('content-addresses via Program.programHash', function () {
     const program = { version: 1, steps: [{ op: 'Push', value: 1 }] };
     const a = executionProgramFromHub(program).programHash;
@@ -880,6 +913,10 @@ describe('Fabric VM', function () {
     assert.strictEqual(honest.ok, true, honest.error);
     assert.strictEqual(honest.message.type, 'SIDECHAIN_STATE_PATCH');
     assert.deepStrictEqual(honest.stack, ['02']);
+    // Script stacks are bytes: the commitment is the same for hex and Buffer items.
+    const Transaction = require('../types/transaction');
+    const asBytes = Object.assign({}, honest.run, { stack: [Buffer.from('02', 'hex')], tip: Buffer.from('02', 'hex') });
+    assert.strictEqual(Transaction.fromRun(asBytes).txid, honest.runCommitmentHex);
     assert.strictEqual(honest.runCommitmentHex, honest.run.transaction.txid);
     const partial = Contract.proposeBlock({
       parent: parent,
@@ -887,21 +924,51 @@ describe('Fabric VM', function () {
       steps: 0
     });
     assert.strictEqual(partial.ok, false);
+    const claimedRun = crypto.createHash('sha256').update(JSON.stringify(['03'])).digest('hex');
     const forgedPatches = honest.patches.map((patch) => {
       if (patch.path === '/stack') return { op: patch.op, path: patch.path, value: ['03'] };
+      if (patch.path === '/runCommitmentHex') return { op: patch.op, path: patch.path, value: claimedRun };
       return patch;
     });
     const forged = { patches: forgedPatches };
     const verdict = Contract.verifyBlock({ parent: parent, block: forged });
     assert.strictEqual(verdict.ok, false);
-    const claimedRun = crypto.createHash('sha256').update(JSON.stringify(['03'])).digest('hex');
+    // Q1: the producer signed the forged block; only that key can be convicted.
+    const claim = Contract.signBlock({ parent, block: forged, programHash: honest.run.programHash }, producer.priv);
+    const unsigned = Contract.rejectBlock({ parent, block: forged, producer: publisher.xOnly, programHash: honest.run.programHash, claimedRunCommitmentHex: claimedRun, claim });
+    assert.strictEqual(unsigned.ok, false, 'a claim by one key cannot convict another');
+    const bare = Contract.rejectBlock({ parent, block: forged, producer: producer.xOnly, programHash: honest.run.programHash, claimedRunCommitmentHex: claimedRun });
+    assert.strictEqual(bare.ok, false, 'an unsigned block convicts no one');
+    assert.match(bare.reason, /not signed/);
+    const otherHash = Contract.rejectBlock({ parent, block: forged, producer: producer.xOnly, programHash: 'bb'.repeat(32), claimedRunCommitmentHex: claimedRun, claim });
+    assert.strictEqual(otherHash.ok, false, 'programHash is bound by the signature');
+    const falseStack = { patches: honest.patches.map((patch) => patch.path === '/stack' ? { op: patch.op, path: patch.path, value: ['03'] } : patch) };
+    const otherClaim = Contract.rejectBlock({
+      parent,
+      block: falseStack,
+      producer: producer.xOnly,
+      programHash: honest.run.programHash,
+      claimedRunCommitmentHex: claimedRun,
+      claim: Contract.signBlock({ parent, block: falseStack, programHash: honest.run.programHash }, producer.priv)
+    });
+    assert.strictEqual(otherClaim.ok, false, 'the claimed commitment must be the one on the block');
+    assert.match(otherClaim.reason, /own run commitment/);
+    // The signed programHash must be the replayed program's, not any label.
+    const label = 'cc'.repeat(32);
+    const labelled = Contract.rejectBlock({ parent, block: forged, producer: producer.xOnly, programHash: label, claimedRunCommitmentHex: claimedRun, claim: Contract.signBlock({ parent, block: forged, programHash: label }, producer.priv) });
+    assert.strictEqual(labelled.ok, false);
+    assert.match(labelled.reason, /parent program/);
+    // A false stack signed with the honest commitment is still a wrong run.
+    const sameCommit = Contract.rejectBlock({ parent, block: falseStack, producer: producer.xOnly, programHash: honest.run.programHash, claim: Contract.signBlock({ parent, block: falseStack, programHash: honest.run.programHash }, producer.priv) });
+    assert.strictEqual(sameCommit.ok, true, sameCommit.reason);
+    assert.strictEqual(sameCommit.evidence, 'wrong-run');
     const deposit = Bond.buildDeposit({
       network: 'regtest',
       providerPubkey: producer.pub,
       publisherPubkey: publisher.pub,
       withdrawAfter: 2000,
       amountSats: 30000,
-      merkleRootHex: honest.runCommitmentHex,
+      merkleRootHex: honest.run.programHash,
       answerHashHex: claimedRun
     });
     const funded = fundingFor(deposit.address);
@@ -909,8 +976,9 @@ describe('Fabric VM', function () {
     const fraud = Contract.rejectBlock({
       parent: parent,
       block: forged,
+      claim,
       producer: producer.xOnly,
-      programHash: honest.runCommitmentHex,
+      programHash: honest.run.programHash,
       claimedRunCommitmentHex: claimedRun,
       depositAddress: deposit.address,
       deposit: { txid: fundedTxid, vout: 0 }
@@ -920,8 +988,8 @@ describe('Fabric VM', function () {
     const proof = new Witness.FraudProof({
       kind: 'wrong-run',
       artifacts: {
-        contractBlock: { parent: parent, block: forged, producer: producer.xOnly },
-        programHash: honest.runCommitmentHex,
+        contractBlock: { parent: parent, block: forged, producer: producer.xOnly, claim },
+        programHash: honest.run.programHash,
         workerPubkey: producer.xOnly,
         claimedRunCommitmentHex: claimedRun,
         depositAddress: deposit.address,

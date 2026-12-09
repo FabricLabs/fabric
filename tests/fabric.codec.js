@@ -12,9 +12,32 @@ describe('@fabric/core/types/codec', function () {
       assert.strictEqual(Codec instanceof Function, true);
     });
 
-    it('can instantiate smoothly', async function () {
-      const codec = new Codec();
-      assert.ok(codec);
+    it('refuses to start without a key', function () {
+      assert.throws(() => new Codec(), /key .*is required/);
+      assert.throws(() => new Codec({ key: { seed: null } }), /key .*is required/);
+    });
+
+    it('takes a throwaway key only when asked (ephemeral)', function () {
+      const codec = new Codec({ ephemeral: true });
+      assert.strictEqual(codec.decode(codec.encode('x')), 'x');
+    });
+
+    it('uses a Key instance as given', function () {
+      const Key = require('../types/key');
+      const key = new Key({ xprv: playnet.key.xprv });
+      const codec = new Codec({ key });
+      assert.strictEqual(codec.key, key);
+    });
+
+    it('writes authenticated ciphertext that fails closed when altered', function () {
+      const codec = new Codec({ key: { xprv: playnet.key.xprv } });
+      const blob = codec.encode('Hello, world!');
+      assert.ok(blob.startsWith('fgcm1:'));
+      const parts = blob.split(':');
+      const ct = Buffer.from(parts[3], 'hex');
+      ct[0] ^= 1;
+      parts[3] = ct.toString('hex');
+      assert.strictEqual(codec.decode(parts.join(':')), null);
     });
 
     it('has the correct pubkey', async function () {

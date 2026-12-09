@@ -17,8 +17,7 @@ const DocumentBlobTransferBook = require('../types/documentBook').DocumentBlobTr
 const { MAX_DOCUMENT_BLOBS } = require('../constants');
 const Market = require('../services/market');
 const { DOCUMENT_L1_BATCH_BLOBS } = require('../constants');
-const { createBlobBatch, openBlobBatch } = require('../types/document');
-const { BLOB_QUOTE_TYPE, wrapBlobKey, unwrapBlobKey, createBlobQuote, isWellFormedBlobQuote, checkBlobQuote, paymentHashHexFromKey, advertiseSealedDocument, prepareSealedSale } = require('../types/document');
+const { wrapBlobKey, unwrapBlobKey, paymentHashHexFromKey } = require('../types/document');
 
 const H = (c) => String(c).repeat(32);
 
@@ -629,46 +628,6 @@ describe('DocumentBlobTransferBook', function () {
     assert.ok(last.buffer.equals(data));
   });
 
-  it('reassembles sealed transfers from each blob\'s own leaf', function () {
-    const Document = require('../types/document');
-    const doc = Document.seal(crypto.randomBytes(5000), { chunkBytes: 2048 });
-    const frames = doc.fileSendObjects();
-    assert.ok(frames.length > 1);
-    assert.notStrictEqual(frames[0].paymentHashHex, frames[1].paymentHashHex);
-    const ingestAll = (objs) => {
-      const book = new DocumentBlobTransferBook();
-      let last = null;
-      for (const obj of objs) {
-        last = book.ingest(DocumentBlobTransferBook.parseFrame(obj));
-        if (last.status === 'reject') break;
-      }
-      return last;
-    };
-    const perBlob = ingestAll(frames);
-    assert.strictEqual(perBlob.status, 'complete', perBlob.error);
-    assert.strictEqual(perBlob.merkleRootHex, doc.merkleRootHex);
-
-    // A whole-document sale: one payment hash on every leaf, IV outside the tree.
-    const pay = crypto.createHash('sha256').update('K').digest('hex');
-    const split = Document.split(crypto.randomBytes(5000), 2048, 'whole');
-    const root = Document.rootHexFromBlobHashes(split.blobs.map((b) => b.blobHashHex), { paymentHashHex: pay });
-    const whole = split.blobs.map((b) => ({
-      name: 'whole',
-      body: b.bytes.toString('base64'),
-      blobIndex: b.index,
-      blobTotal: b.total,
-      blobHashHex: b.blobHashHex,
-      merkleRootHex: root,
-      sealed: true,
-      paymentHashHex: pay,
-      iv: crypto.randomBytes(12).toString('base64')
-    }));
-    assert.strictEqual(ingestAll(whole).status, 'complete');
-
-    const swapped = frames.map((f, i) => (i === 1 ? Object.assign({}, f, { paymentHashHex: frames[0].paymentHashHex }) : f));
-    assert.strictEqual(ingestAll(swapped).error, 'merkle/root mismatch');
-  });
-
   it('offer book binds payment hash not raw blob hash', function () {
     const blobHashHex = 'ab'.repeat(32);
     const pay = Document.blobPaymentHash({ documentId: 'd', blobIndex: 0, blobHashHex });
@@ -1078,34 +1037,6 @@ describe('DocumentBlobTransferBook', function () {
 });
 
 describe('document L1 batches', function () {
-  it('wraps a range under one preimage and keeps wraps off the inventory item', function () {
-    const doc = Document.seal(crypto.randomBytes(5000), { chunkBytes: 2048, documentId: 'batch-doc' });
-    const blobs = doc.blobs.map((leaf) => ({
-      blobIndex: leaf.index,
-      blobHashHex: leaf.blobHashHex,
-      keyHex: doc.keyFor(leaf.index)
-    }));
-    const { batch, secretHex } = createBlobBatch({
-      documentId: 'batch-doc',
-      merkleRootHex: doc.merkleRootHex,
-      blobs,
-      amountSats: 716 * blobs.length
-    });
-    assert.strictEqual(batch.type, 'DocumentBlobBatch');
-    assert.strictEqual(batch.blobs.length, blobs.length);
-    const item = JSON.stringify(doc.inventoryItem({ rateSats: 716, documentId: 'batch-doc' }));
-    assert.strictEqual(item.includes('wrappedKeyHex'), false);
-    const opened = openBlobBatch({ batch, preimageHex: secretHex, blobIndex: 0 });
-    assert.strictEqual(opened.ok, true);
-    assert.strictEqual(opened.keyHex, doc.keyFor(0));
-    const lie = Object.assign({}, batch, {
-      blobs: batch.blobs.map((b, i) => i === 0 ? Object.assign({}, b, { wrappedKeyHex: crypto.randomBytes(32).toString('hex') }) : b)
-    });
-    const fraud = openBlobBatch({ batch: lie, preimageHex: secretHex, blobIndex: 0 });
-    assert.strictEqual(fraud.ok, false);
-    assert.strictEqual(fraud.fraud, true);
-  });
-
   it('packs a maximum file into 1025 batches of 128', function () {
     const batches = Math.ceil(MAX_DOCUMENT_BLOBS / DOCUMENT_L1_BATCH_BLOBS);
     assert.strictEqual(DOCUMENT_L1_BATCH_BLOBS, 128);
@@ -1134,23 +1065,6 @@ describe('document L1 batches', function () {
     assert.strictEqual(market._lockError(1008), null);
   });
 
-  it('batches consecutive blobs on mainnet without paying a per-buyer quote hash', function () {
-    const market = new Market({ budgetSats: 1, tickMs: 0, network: 'mainnet' });
-    assert.strictEqual(market.settings.quotes, false);
-    assert.strictEqual(market.settings.l1Batch, true);
-    const planned = {
-      plan: new Map([
-        [0, { sellerId: 'a', sealed: true }],
-        [1, { sellerId: 'a', sealed: true }],
-        [2, { sellerId: 'b', sealed: true }]
-      ])
-    };
-    const batches = market._l1BatchRows(planned);
-    assert.deepStrictEqual(batches.map((b) => [b.seller, b.start, b.end]), [
-      ['a', 0, 1],
-      ['b', 2, 2]
-    ]);
-  });
 });
 
 const rand = () => crypto.randomBytes(32).toString('hex');
@@ -1170,59 +1084,5 @@ describe('functions/documentSealedExchange (per-buyer blob quotes)', function ()
       assert.strictEqual(wrong.ok, false, JSON.stringify(over));
     }
     assert.strictEqual(unwrapBlobKey(Object.assign({ wrappedKeyHex: 'zz', secretHex }, base)).ok, false);
-  });
-
-  it('createBlobQuote commits SHA256(K_i) and pays to SHA256(s)', function () {
-    const keyHex = rand();
-    const { quote, secretHex } = createBlobQuote(Object.assign({ keyHex, amountSats: 716, expiresAt: 123 }, base));
-    assert.strictEqual(quote.type, BLOB_QUOTE_TYPE);
-    assert.strictEqual(quote.keyHashHex, paymentHashHexFromKey(keyHex));
-    assert.strictEqual(quote.paymentHashHex, paymentHashHexFromKey(secretHex));
-    assert.strictEqual(quote.amountSats, 716);
-    assert.strictEqual(quote.expiresAt, 123);
-    assert.ok(!JSON.stringify(quote).includes(keyHex));
-    assert.ok(!JSON.stringify(quote).includes(secretHex));
-    assert.ok(isWellFormedBlobQuote(quote));
-    const again = createBlobQuote(Object.assign({ keyHex }, base));
-    assert.notStrictEqual(again.quote.paymentHashHex, quote.paymentHashHex, 'a fresh secret per quote');
-  });
-
-  it('isWellFormedBlobQuote refuses quotes that would pay to SHA256(K_i)', function () {
-    const { quote } = createBlobQuote(Object.assign({ keyHex: rand() }, base));
-    assert.strictEqual(isWellFormedBlobQuote(Object.assign({}, quote, { paymentHashHex: quote.keyHashHex })), false);
-    assert.strictEqual(isWellFormedBlobQuote(Object.assign({}, quote, { blobIndex: -1 })), false);
-    assert.strictEqual(isWellFormedBlobQuote(Object.assign({}, quote, { documentId: '' })), false);
-    assert.strictEqual(isWellFormedBlobQuote(Object.assign({}, quote, { wrappedKeyHex: 'nope' })), false);
-    assert.strictEqual(isWellFormedBlobQuote(null), false);
-  });
-
-  it('checkBlobQuote unwraps K_i with the HTLC preimage', function () {
-    const keyHex = rand();
-    const { quote, secretHex } = createBlobQuote(Object.assign({ keyHex }, base));
-    assert.deepStrictEqual(checkBlobQuote({ quote, preimageHex: secretHex }), { ok: true, keyHex });
-    assert.deepStrictEqual(checkBlobQuote({ quote, preimageHex: secretHex, keyHashHex: quote.keyHashHex }), { ok: true, keyHex });
-    const wrongPre = checkBlobQuote({ quote, preimageHex: rand() });
-    assert.strictEqual(wrongPre.ok, false);
-    assert.ok(!wrongPre.fraud, 'a wrong preimage is not the seller\'s fault');
-  });
-
-  it('checkBlobQuote reports fraud: a lying wrap, or a key hash the document does not commit', function () {
-    const keyHex = rand();
-    const { quote, secretHex } = createBlobQuote(Object.assign({ keyHex }, base));
-    const lie = Object.assign({}, quote, { wrappedKeyHex: rand() });
-    const bad = checkBlobQuote({ quote: lie, preimageHex: secretHex });
-    assert.strictEqual(bad.ok, false);
-    assert.strictEqual(bad.fraud, true);
-    const committed = paymentHashHexFromKey(rand());
-    const swapped = checkBlobQuote({ quote, preimageHex: secretHex, keyHashHex: committed });
-    assert.strictEqual(swapped.ok, false);
-    assert.strictEqual(swapped.fraud, true);
-  });
-
-  it('advertiseSealedDocument no longer publishes plaintextSha256', function () {
-    const sale = prepareSealedSale(Buffer.alloc(3000, 4));
-    const adv = advertiseSealedDocument(sale, { documentId: 'd', rateSats: 10, chunkBytes: 1000 });
-    assert.ok(!('plaintextSha256' in adv));
-    for (const b of adv.itemBlobs) assert.ok(!('plaintextSha256' in b));
   });
 });

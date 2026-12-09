@@ -50,6 +50,29 @@ elsewhere. The same index on two networks gives unrelated keys. See
 
 The identity xpub is never sent. A sign-in proves only the identity pubkey.
 
+### One identity per site
+By default an assertion is signed with an identity derived for its audience,
+not with the account's identity key itself (`signAssertion`
+`identity: 'pairwise'`, `pairwiseIdentityKey`):
+
+    d = HMAC-SHA256(identity private key, "fabric/passport/pairwise/v1\n" + audience + "\n" + i)
+
+with `audience` `origin:<normalized origin>` for a site (v2) or
+`peer:<compressed pubkey>` for a peer (v3), and `i` the first counter giving
+a valid secp256k1 scalar (almost always 0). The same account gets the same
+key at one site on every visit and on every device holding the seed, and
+unrelated keys at different sites. Without the identity private key no one can
+tell two sites' keys belong to one account, or compute either from the
+other. One site reached at two origins sees two identities; sign in to it as a
+peer (v3) to be known by one.
+
+`identity: 'main'` signs with the account's identity key, the same everywhere.
+Use it only where being recognized by that key is the point, such as a Hub
+signing its own operator in (`POST /sessions/self`).
+
+Wallet and cosigner disclosures are unchanged: they share the account's keys,
+so disclosing either to two sites lets them link the user (see below).
+
 ## Lifetimes
 - A challenge lives 2 minutes by default (`PASSPORT_DEFAULT_TTL_MS`).
 - No frame may live longer than 3 minutes (`PASSPORT_MAX_TTL_MS`).
@@ -87,10 +110,10 @@ Signed by the identity key.
 | `challengeHash` | sha256 of the challenge frame bytes |
 | `issuedAt`, `expiresAt` | `expiresAt` is no later than the challenge's |
 | `network` | The network whose paths the signer used; equals the challenge's when it named one |
-| `pubkey` | The identity pubkey (compressed); must be the frame's author |
+| `pubkey` | The identity pubkey for this audience (compressed; pairwise unless the signer chose `main`); must be the frame's author |
 | `identityId` | Fabric id of `pubkey` |
 | `signer` | `passport`, `hub`, or `gooncitizen` |
-| `device` | When a delegate signs: the pubkey of the participant that asked |
+| `device` | When a delegate signs with its main identity (`identity: 'main'`): the pubkey of the participant that asked. Left empty for a pairwise answer, so sites cannot link sign-ins by it; the challenge hash binds the answer to the request |
 | `wallet` | Only when requested and agreed to: both account xpubs for the network (depth, parent fingerprint, and child number zeroed) and their watch descriptors, no key origins, `receive: 'segwit'` |
 | `cosigner` | Only when requested and agreed to: `{ pubkey, proof }` |
 
@@ -246,7 +269,7 @@ own routes (goon.vc) use it too.
 - **A spoofed `Host`**: origins are pinned, never derived from the request.
 - **A phishing page** gets an assertion for its own origin only; the browser,
   not the page, names the origin.
-- **Cross-site tracking through keys**: the identity xpub is never sent, and
+- **Linking accounts to one seed**: the identity xpub is never sent, and
   wallet or cosigner keys go only where the user agreed. Shared xpubs carry no
   depth, parent fingerprint, child number, or key origin, so two accounts
   can't be linked to one seed through them.
@@ -256,6 +279,18 @@ own routes (goon.vc) use it too.
   of its own rules.
 - **Server-held signing power**: a login is a session scoped to one site. A
   delegate signs with its own keys only, under grants its user made.
+
+- **Cross-site linking by identity**: each site or peer receives its own
+  identity `pubkey` and `identityId` (one identity per site, above), so two
+  sites, or a site and a Hub, can't match a user by key.
+
+### What this does not protect against
+- **Linking through disclosures**: the wallet xpubs and the cosigner key are
+  the account's own, so two sites that both receive one can tell it is the
+  same user. Share them only where needed, or use a different account per
+  site (the account switcher).
+- **A `main` sign-in**: an assertion signed with `identity: 'main'` carries
+  the account's identity key at every site that receives one.
 
 ## Peer sessions (v3)
 Signing in to a site (v2, above) ties a login to a web origin the relying

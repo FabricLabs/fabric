@@ -121,6 +121,15 @@ const GENERIC_PROTOCOL_BODY_TYPES = Object.freeze([
   'DOCUMENT_BLOB_BATCH',
   'DocumentBlobQuote',
   'DocumentBlobBatch',
+  'DOCUMENT_EXCHANGE',
+  'DOCUMENT_EXCHANGE_BLOB',
+  'DocumentExchange',
+  'DocumentExchangeBlob',
+  'DocumentExchangeOpen',
+  'DocumentExchangeTerms',
+  'DocumentExchangeFunded',
+  'DocumentExchangeReveal',
+  'DocumentExchangeAbort',
   'CONTRACT_PUBLISH',
   'CONTRACT_MESSAGE',
   'P2P_SESSION_OFFER',
@@ -282,7 +291,7 @@ function checkIssued (issuedAt, options = {}) {
  */
 function cleanLabel (label, max = DELEGATION_MAX_LABEL) {
   return String(label == null ? '' : label)
-    .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+    .replace(/\p{Cc}|[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, '')
     .trim()
     .slice(0, max);
 }
@@ -1476,13 +1485,15 @@ function notificationFor (read, context = {}) {
 
 /**
  * Answer a Passport challenge request: sign the assertion for the origin the
- * requester saw, naming the requester as `device`.
+ * requester saw. With `identity: 'main'` it names the requester as `device`;
+ * a pairwise answer leaves it out (see `signAssertion`).
  * @param {Object} read An `ok` passport-scope {@link readRequest} result.
  * @param {Object} params
  * @param {string} params.signer Passport signer label (`hub`, `gooncitizen`, `passport`).
  * @param {string} params.network
  * @param {Object} [params.wallet] To disclose `wallet`.
  * @param {Key} [params.cosignerKey] To disclose `cosigner`.
+ * @param {string} [params.identity] `pairwise` (default) or `main`; see `signAssertion`.
  * @param {number} [params.now]
  * @param {Key} key The identity key that answers.
  * @returns {Object}
@@ -1500,6 +1511,7 @@ function answerPassport (read, params = {}, key) {
     device: read.request.requester,
     sessionKey: read.request.sessionKey || undefined,
     clientNonce: read.request.clientNonce || undefined,
+    identity: params.identity,
     now: params.now
   }, key);
 }
@@ -1651,6 +1663,9 @@ const DEFAULT_MAX_FRAMES = 2000;
 /** @private */
 const DEFAULT_MAX_PENDING = 200;
 
+/** Pending requests one grant may hold at once. */
+const DEFAULT_MAX_PENDING_PER_GRANT = 20;
+
 /**
  * Key-value store kept in memory; the default when none is given.
  * @private
@@ -1691,6 +1706,7 @@ class Delegation extends EventEmitter {
    * @param {Function} [settings.now] Clock (ms).
    * @param {number} [settings.maxFrames=2000] Frames kept in the message store.
    * @param {number} [settings.maxPending=200] Pending requests kept.
+   * @param {number} [settings.maxPendingPerGrant=20] Pending requests one grant may hold.
    * @param {Function} [settings.networkOf] `(read) => network` for requests whose frame names none (federation withdrawals).
    */
   constructor (settings = {}) {
@@ -1699,7 +1715,7 @@ class Delegation extends EventEmitter {
     this.key = settings.key;
     this.store = settings.store || memoryStore();
     this.collection = settings.collection || 'delegations';
-    this.settings = Object.assign({ maxFrames: DEFAULT_MAX_FRAMES, maxPending: DEFAULT_MAX_PENDING }, settings);
+    this.settings = Object.assign({ maxFrames: DEFAULT_MAX_FRAMES, maxPending: DEFAULT_MAX_PENDING, maxPendingPerGrant: DEFAULT_MAX_PENDING_PER_GRANT }, settings);
     this._now = typeof settings.now === 'function' ? settings.now : () => Date.now();
     this._state = null;
     this._queue = Promise.resolve();
@@ -2053,7 +2069,10 @@ class Delegation extends EventEmitter {
       if (fields.answer) {
         const answered = delegation.readResult(made.message, this._opts());
         if (!answered.ok) throw new Error(answered.error);
-        if (!this._signers(state, 'given', item.grant).has(answered.result.answer.author)) {
+        // A sign-in is signed with the identity derived for its site or peer,
+        // which by design can't be traced to this participant's key; the result
+        // frame around it is what this participant signs.
+        if (read.scope !== 'passport' && !this._signers(state, 'given', item.grant).has(answered.result.answer.author)) {
           throw new Error('the answer must be signed by this participant\'s identity or granted cosigner key');
         }
         // The requester runs the same check; an answer it would refuse is never recorded.
@@ -2172,20 +2191,75 @@ class Delegation extends EventEmitter {
   /** @private */
   _receiveRequest (input, context) {
     return this._serial((state) => {
-      const read = delegation.readRequest(input, this._opts());
+      // Candidate intake time, not yet stored. A request that fails the
+      // window or names another participant must not move the watermark:
+      // a clock that jumps ahead and then returns would otherwise reject
+      // fresh requests for the rest of that jump.
+      const now = Math.max(this._now(), Number(state.inboxWatermark) || 0);
+      const read = delegation.readRequest(input, { now });
       if (!read.ok) return read;
       if (read.request.target.slice(2) !== this._x()) return { ok: false, error: 'the request is for another participant' };
+      state.inboxWatermark = now;
+      this._pruneInbox(state, now);
       if (state.inbox[read.hash]) return { ok: true, type: 'DELEGATION_REQUEST', hash: read.hash, duplicate: true, status: state.inbox[read.hash].status };
       const auth = delegation.authorize(read, this._grants(state, 'given'), { revoked: this._revokedSet(state), networkOf: this.settings.networkOf });
       if (!auth.ok) return auth;
-      const pendingCount = Object.values(state.inbox).filter((i) => i.status === 'pending').length;
-      if (pendingCount >= this.settings.maxPending) return { ok: false, error: 'too many pending requests' };
-      state.inbox[read.hash] = { hex: read.buffer.toString('hex'), status: 'pending', at: this._now(), grant: auth.grant.hash };
+      const pending = Object.values(state.inbox).filter((i) => i.status === 'pending');
+      if (pending.length >= this.settings.maxPending) return { ok: false, error: 'too many pending requests' };
+      if (pending.filter((i) => i.grant === auth.grant.hash).length >= this.settings.maxPendingPerGrant) {
+        return { ok: false, error: 'too many pending requests under this grant' };
+      }
+      const expiresAt = Number(read.request.expiresAt);
+      // Kept (for replay refusal) until it could no longer be accepted anyway.
+      const until = (Number.isFinite(expiresAt) ? expiresAt : now + DELEGATION_REQUEST_MAX_TTL_MS) + DELEGATION_CLOCK_SKEW_MS;
+      state.inbox[read.hash] = { hex: read.buffer.toString('hex'), status: 'pending', at: now, until, grant: auth.grant.hash };
       this._record(state, read.buffer, 'in');
       const notification = delegation.notificationFor(read, { label: (context && context.label) || this._labelFor(state, read.request.requester) });
       this.emit('request', { hash: read.hash, read, grant: auth.grant, notification });
       return { ok: true, type: 'DELEGATION_REQUEST', hash: read.hash, scope: read.scope, notification };
     });
+  }
+
+  /**
+   * Intake time: the wall clock, but never earlier than the latest intake
+   * time already used (persisted with the inbox as `inboxWatermark`).
+   * @private
+   */
+  _intakeNow (state) {
+    const prior = Number(state.inboxWatermark) || 0;
+    const now = Math.max(this._now(), prior);
+    state.inboxWatermark = now;
+    return now;
+  }
+
+  /**
+   * One deadline governs a request: `until`, its own expiry plus clock skew,
+   * the last moment intake (and so `/sign`) would still accept it. A pending
+   * request past it can no longer be decided: mark it `expired` so it stops
+   * holding a pending slot (per grant and overall). A decided request is kept
+   * until then too, for replay refusal; after it a replay is refused as
+   * expired anyway. Entries from before `until` was stored get the longest
+   * lifetime a request may have, counted from when it was received.
+   * @private
+   */
+  _pruneInbox (state, at) {
+    const now = at != null ? at : this._intakeNow(state);
+    for (const [hash, item] of Object.entries(state.inbox)) {
+      if (!item) continue;
+      // A row stored without `until`: a request may be issued up to one skew
+      // ahead of receipt and is accepted up to one skew past its expiry.
+      const until = Number.isFinite(item.until)
+        ? item.until
+        : (Number(item.at) || 0) + DELEGATION_REQUEST_MAX_TTL_MS + 2 * DELEGATION_CLOCK_SKEW_MS;
+      if (item.status === 'pending') {
+        if (until > now) continue;
+        item.status = 'expired';
+        this.emit('requestExpired', { hash });
+      }
+      if (until <= now) {
+        Reflect.deleteProperty(state.inbox, hash);
+      }
+    }
   }
 
   /** @private */
@@ -2197,11 +2271,14 @@ class Delegation extends EventEmitter {
       if (!out) return { ok: false, error: 'not a result for this participant\'s request' };
       const target = out.target ? delegation.xOnly(out.target) : null;
       if (target && read.author !== target) return { ok: false, error: 'the result is not from the participant asked' };
-      if (read.result.answer && !this._signers(state, 'received', out.grant, read.author).has(read.result.answer.author)) {
-        return { ok: false, error: 'the answer is not signed by the participant asked' };
-      }
       if (read.result.answer) {
         const asked = delegation.readRequest(Buffer.from(out.hex, 'hex'), Object.assign({}, this._opts(), { now: out.at }));
+        // A sign-in's assertion is signed by a per-site identity (see `_answer`);
+        // the result frame, already checked to come from the participant asked, binds it.
+        const scope = asked.ok ? asked.scope : null;
+        if (scope !== 'passport' && !this._signers(state, 'received', out.grant, read.author).has(read.result.answer.author)) {
+          return { ok: false, error: 'the answer is not signed by the participant asked' };
+        }
         const mismatch = asked.ok ? answerError(asked, read.result.answer.buffer) : `the request no longer reads: ${asked.error}`;
         if (mismatch) return { ok: false, error: mismatch };
       }

@@ -585,3 +585,23 @@ describe('scripts/report-credits lockfile paths', function () {
     assert.strictEqual(resolveLockPackageDir(root, 'node_modules/../../etc'), null);
   });
 });
+
+describe('@fabric/core/types/cli document storage', function () {
+  it('writes STATE when a document arrives whole, not at the next pong', function () {
+    const published = [];
+    const stored = [];
+    const host = {
+      documents: {},
+      _state: { content: { documents: {} } },
+      node: { state: { content: { documents: { doc: 'bytes' } } }, _storeReceivedDocument: (id, buf) => stored.push([id, buf.toString()]) },
+      fs: { publish: (name, body) => published.push([name, JSON.parse(body)]) },
+      _appendWarning: () => {},
+      _persistPeerState: CLI.prototype._persistPeerState
+    };
+    CLI.prototype._storeDocument.call(host, 'doc', Buffer.from('bytes'));
+    assert.strictEqual(host.documents.doc.toString(), 'bytes');
+    assert.strictEqual(host._state.content.documents.doc, Buffer.from('bytes').toString('hex'));
+    assert.deepStrictEqual(stored, [['doc', 'bytes']]);
+    assert.deepStrictEqual(published, [['STATE', host.node.state]]);
+  });
+});
