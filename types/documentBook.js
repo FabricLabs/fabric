@@ -2609,7 +2609,7 @@ const DOCUMENT_EXCHANGE_CLI_PACKS = Object.freeze(['documents', 'documents-marke
  * @returns {Array<object>} Catalog descriptors for document-exchange shell packs.
  */
 function listDocumentExchangeCliContracts () {
-  const { findCliContract } = require('./cli').contracts;
+  const { findCliContract } = require('../functions/cliContracts');
   return DOCUMENT_EXCHANGE_CLI_PACKS
     .map((id) => findCliContract(id))
     .filter(Boolean);
