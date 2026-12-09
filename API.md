@@ -713,18 +713,6 @@ each app; this is the shared list those catalogs can carry.</p>
 <dt><a href="#transaction">transaction</a></dt>
 <dd><p>State change inside the current Federation rules.</p>
 </dd>
-<dt><a href="#fabric_peer_handshake">fabric_peer_handshake</a></dt>
-<dd><p>Fabric <code>Peer</code> <code>P2P_SESSION_OFFER</code> / peering — not a BOLT12 string.</p>
-</dd>
-<dt><a href="#fabric_document_commerce">fabric_document_commerce</a></dt>
-<dd><p>Inventory <code>offerBtc</code> / document rate — market surface; may pair with a BOLT12 <code>bolt12</code> for LN pay.</p>
-</dd>
-<dt><a href="#lightning_bolt12_offer">lightning_bolt12_offer</a></dt>
-<dd><p>BOLT12 <code>offer</code> / <code>lno1…</code> — Lightning payment offer (Core Lightning <code>offer</code> RPC).</p>
-</dd>
-<dt><a href="#lightning_bolt12_invoice_request">lightning_bolt12_invoice_request</a></dt>
-<dd><p>BOLT12 <code>invoice_request</code> / <code>lnr1…</code> — payer-initiated flow (<code>invoicerequest</code> RPC).</p>
-</dd>
 </dl>
 
 ## Constants
@@ -837,18 +825,6 @@ Used by inventory HTLC refund spends.</p>
 <dt><a href="#TOKEN_CLOCK_SKEW_SECONDS">TOKEN_CLOCK_SKEW_SECONDS</a></dt>
 <dd><p>Clock skew allowed for a token&#39;s <code>iat</code>.</p>
 </dd>
-<dt><a href="#BOLT12_OFFER_PREFIX">BOLT12_OFFER_PREFIX</a></dt>
-<dd><p>BOLT12 offer encoding uses HRP <code>lno</code> → strings begin with <code>lno1</code> (bech32m).</p>
-</dd>
-<dt><a href="#BOLT12_INVOICE_REQUEST_PREFIX">BOLT12_INVOICE_REQUEST_PREFIX</a></dt>
-<dd><p>Invoice request (<code>invoice_request</code> in spec) — Core Lightning exposes <code>lnr1…</code> strings.</p>
-</dd>
-<dt><a href="#BOLT11_INVOICE_HRPS">BOLT11_INVOICE_HRPS</a> : <code>ReadonlyArray.&lt;string&gt;</code></dt>
-<dd><p>Common BOLT11 invoice HRPs (first segment before <code>1</code>). Not exhaustive; unknown <code>ln…1</code> may still be BOLT11.</p>
-</dd>
-<dt><a href="#FabricLightningMarketRole">FabricLightningMarketRole</a> : <code>Object</code></dt>
-<dd><p>Preferred name; same frozen object as <a href="#FabricLightningOfferRole">FabricLightningOfferRole</a>.</p>
-</dd>
 <dt><a href="#CLN_BOLT12_TLV">CLN_BOLT12_TLV</a></dt>
 <dd><p>TLV type numbers for BOLT #12 and Core Lightning <code>decode</code> fields (offer / invoice_request / invoice).</p>
 </dd>
@@ -921,7 +897,7 @@ Genesis stays fixed; stores + spend overlays are environment-local.</p>
 <dd><p>Decode an <code>fa1…</code> string. Returns <code>null</code> if HRP/spec mismatch or payload shape is wrong.</p>
 </dd>
 <dt><a href="#classifyPaymentEncodingString">classifyPaymentEncodingString(s)</a> ⇒ <code>string</code></dt>
-<dd><p>Classify a payment-related encoded string: Fabric <code>fa1…</code>, then Lightning <code>ln…</code> (see <a href="./lightningBolt12">./lightningBolt12</a>).</p>
+<dd><p>Classify a payment-related encoded string: Fabric <code>fa1…</code>, then Lightning <code>ln…</code> (see <code>functions/lightningBolt12</code>).</p>
 </dd>
 <dt><a href="#bitcoinHeaderHex">bitcoinHeaderHex(fields)</a> ⇒ <code>string</code></dt>
 <dd><p>80-byte Bitcoin header. <code>parent</code> and <code>merkleRoot</code> are display-order hex.
@@ -1160,6 +1136,13 @@ hashes to that blob hash, and yet it does not open. Anyone can run it.</p>
 <dd></dd>
 <dt><a href="#assertStepsAllowed">assertStepsAllowed(allowList, steps)</a> ⇒ <code>Object</code> | <code>Object</code></dt>
 <dd></dd>
+<dt><a href="#loadWorkerThreads">loadWorkerThreads()</a> ⇒ <code>object</code> | <code>null</code></dt>
+<dd><p>Node <code>worker_threads</code>, or null outside Node. Loaded through
+<code>module.require</code> with a variable name so browser bundlers (esbuild,
+webpack) do not follow it: their <code>worker_threads</code> polyfills use top-level
+await, which breaks <code>iife</code> bundles of anything that reaches this file
+(<code>types/service</code>). Also inlined into the isolate worker source.</p>
+</dd>
 <dt><a href="#commitmentKey">commitmentKey([opts])</a> ⇒ <code><a href="#Key">Key</a></code> | <code>Object</code> | <code>null</code></dt>
 <dd><p>Key for a run commitment. A Machine&#39;s generated key is not used unless the
 caller configured one. No key leaves the transaction unsigned.</p>
@@ -1414,15 +1397,6 @@ tag with its UTF-16 code units (big-endian).</p>
 </dd>
 <dt><a href="#signingKey">signingKey(key)</a> ⇒ <code><a href="#Key">Key</a></code> | <code>null</code></dt>
 <dd></dd>
-<dt><a href="#isBolt12OfferString">isBolt12OfferString(s)</a> ⇒ <code>boolean</code></dt>
-<dd></dd>
-<dt><a href="#isBolt12InvoiceRequestString">isBolt12InvoiceRequestString(s)</a> ⇒ <code>boolean</code></dt>
-<dd></dd>
-<dt><a href="#isLikelyBolt11InvoiceString">isLikelyBolt11InvoiceString(s)</a> ⇒ <code>boolean</code></dt>
-<dd></dd>
-<dt><a href="#classifyLightningEncodedString">classifyLightningEncodedString(s)</a> ⇒ <code><a href="#Bolt12Class">Bolt12Class</a></code> | <code>&#x27;empty&#x27;</code></dt>
-<dd><p>Classify a Lightning-encoded string for routing to <code>fetchInvoice</code>, <code>sendInvoice</code>, <code>pay</code>, etc.</p>
-</dd>
 <dt><a href="#classifyDecodedBolt12">classifyDecodedBolt12(decoded)</a> ⇒ <code>string</code></dt>
 <dd><p>Classify <strong><code>decode</code></strong> result from Core Lightning using its <strong><code>type</code></strong> field (wording varies slightly by version).</p>
 </dd>
@@ -1446,8 +1420,6 @@ tag with its UTF-16 code units (big-endian).</p>
 <dt><a href="#BitcoinRegtestCookieOpts">BitcoinRegtestCookieOpts</a> : <code>Object</code></dt>
 <dd><p>Options for <a href="#Bitcoin.buildRegtestCookiePathList">buildRegtestCookiePathList</a>.</p>
 </dd>
-<dt><a href="#Bolt12Class">Bolt12Class</a> : <code>&#x27;bolt12_offer&#x27;</code> | <code>&#x27;bolt12_invoice_request&#x27;</code> | <code>&#x27;bolt11_invoice&#x27;</code> | <code>&#x27;unknown&#x27;</code></dt>
-<dd></dd>
 </dl>
 
 <a name="module_functions/beaconNetworkGuard"></a>
@@ -9565,7 +9537,8 @@ Buyer side: pay a counterparty `amountSats` from our channel balance
 Swap on-chain coins into the counterparty's channel balance. This node
 offers the channel HTLC and can claim the on-chain output once the
 counterparty fulfills it. The counterparty holds the preimage and funds
-the on-chain HTLC (they are the refund key). Does not broadcast.
+the on-chain HTLC (they are the refund key). The body is null until
+confirmSwapIn verifies funding depth and publishes the offer.
 
 **Kind**: instance method of [<code>ChannelBook</code>](#ChannelBook)  
 
@@ -9983,7 +9956,8 @@ Buyer side: pay a counterparty `amountSats` from our channel balance
 Swap on-chain coins into the counterparty's channel balance. This node
 offers the channel HTLC and can claim the on-chain output once the
 counterparty fulfills it. The counterparty holds the preimage and funds
-the on-chain HTLC (they are the refund key). Does not broadcast.
+the on-chain HTLC (they are the refund key). The body is null until
+confirmSwapIn verifies funding depth and publishes the offer.
 
 **Kind**: instance method of [<code>ChannelBook</code>](#ChannelBook)  
 
@@ -16877,6 +16851,7 @@ HKDF-Expand: `T(1) ‖ T(2) ‖ …` with `T(i) = HMAC-Hash(PRK, T(i-1) ‖ info
 | settings.claimPubkey | <code>Buffer</code> \| <code>string</code> | 33-byte compressed key of the claimer (seller / deliverer) |
 | settings.refundPubkey | <code>Buffer</code> \| <code>string</code> | 33-byte compressed key of the refunder (buyer / initiator) |
 | settings.paymentHash | <code>Buffer</code> \| <code>string</code> | SHA256(preimage), 32 bytes |
+| [settings.minimumFundingSats] | <code>number</code> | Minimum value of a matching funding output. |
 | settings.refundLocktime | <code>number</code> | CLTV block height for the refund leaf |
 
 <a name="Htlc+paymentHashHex"></a>
@@ -20547,6 +20522,7 @@ names and the opcodes in <code>constants</code>.
     * [._actorsByName](#Peer+_actorsByName) : <code>Object.&lt;string, string&gt;</code>
     * [.pendingDocumentRequests](#Peer+pendingDocumentRequests)
     * [._authorizedSpanDeliveries](#Peer+_authorizedSpanDeliveries)
+    * [._authorizedDocumentKeyReveals](#Peer+_authorizedDocumentKeyReveals)
     * [._contractPatchAllowList](#Peer+_contractPatchAllowList)
     * [._contractGenesis](#Peer+_contractGenesis)
     * [.blobTransfers](#Peer+blobTransfers)
@@ -20657,6 +20633,7 @@ names and the opcodes in <code>constants</code>.
     * [.listPendingDocumentRequests()](#Peer+listPendingDocumentRequests) ⇒ <code>Array.&lt;object&gt;</code>
     * [.approveDocumentRequest(requestKey)](#Peer+approveDocumentRequest) ⇒ <code>Object</code>
     * [.authorizeSpanDelivery(opts)](#Peer+authorizeSpanDelivery) ⇒ <code>Object</code>
+    * [.authorizeDocumentKeyReveal(opts)](#Peer+authorizeDocumentKeyReveal) ⇒ <code>Object</code>
     * [.denyDocumentRequest(requestKey)](#Peer+denyDocumentRequest) ⇒ <code>Object</code>
     * [._buildPublishDocumentWireBuffers(documentId, body)](#Peer+_buildPublishDocumentWireBuffers) ⇒ <code>Array.&lt;Buffer&gt;</code>
     * [._announceLocalDocumentsToPeer(peerAddress)](#Peer+_announceLocalDocumentsToPeer)
@@ -20748,6 +20725,12 @@ Pending DOCUMENT_REQUEST entries when [Peer#settings.autoFulfillDocumentRequests
 
 ### peer.\_authorizedSpanDeliveries
 Priced library spans: `"documentId|blobIndex"` → settlement, after `authorizeSpanDelivery`.
+
+**Kind**: instance property of [<code>Peer</code>](#Peer)  
+<a name="Peer+_authorizedDocumentKeyReveals"></a>
+
+### peer.\_authorizedDocumentKeyReveals
+Priced spans bound to the paying connection, after `authorizeDocumentKeyReveal`.
 
 **Kind**: instance property of [<code>Peer</code>](#Peer)  
 <a name="Peer+_contractPatchAllowList"></a>
@@ -21912,6 +21895,23 @@ Plaintext span bytes stay on disk until this runs.
 | opts.blobIndex | <code>number</code> | 
 | [opts.settlementId] | <code>string</code> | 
 | [opts.txid] | <code>string</code> | 
+
+<a name="Peer+authorizeDocumentKeyReveal"></a>
+
+### peer.authorizeDocumentKeyReveal(opts) ⇒ <code>Object</code>
+Record that settlement for a disk span was verified for one paying connection.
+Another connection that knows the same hash does not receive the bytes.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>object</code> |  |
+| opts.documentId | <code>string</code> |  |
+| opts.contentHashHex | <code>string</code> | payment hash of the chunk |
+| [opts.peerAddress] | <code>string</code> | Paying connection (required for disk spans). |
+| [opts.settlementId] | <code>string</code> |  |
+| [opts.txid] | <code>string</code> |  |
 
 <a name="Peer+denyDocumentRequest"></a>
 
@@ -22608,6 +22608,7 @@ Parse an Object into a corresponding Fabric state.
     * [._actorsByName](#Peer+_actorsByName) : <code>Object.&lt;string, string&gt;</code>
     * [.pendingDocumentRequests](#Peer+pendingDocumentRequests)
     * [._authorizedSpanDeliveries](#Peer+_authorizedSpanDeliveries)
+    * [._authorizedDocumentKeyReveals](#Peer+_authorizedDocumentKeyReveals)
     * [._contractPatchAllowList](#Peer+_contractPatchAllowList)
     * [._contractGenesis](#Peer+_contractGenesis)
     * [.blobTransfers](#Peer+blobTransfers)
@@ -22718,6 +22719,7 @@ Parse an Object into a corresponding Fabric state.
     * [.listPendingDocumentRequests()](#Peer+listPendingDocumentRequests) ⇒ <code>Array.&lt;object&gt;</code>
     * [.approveDocumentRequest(requestKey)](#Peer+approveDocumentRequest) ⇒ <code>Object</code>
     * [.authorizeSpanDelivery(opts)](#Peer+authorizeSpanDelivery) ⇒ <code>Object</code>
+    * [.authorizeDocumentKeyReveal(opts)](#Peer+authorizeDocumentKeyReveal) ⇒ <code>Object</code>
     * [.denyDocumentRequest(requestKey)](#Peer+denyDocumentRequest) ⇒ <code>Object</code>
     * [._buildPublishDocumentWireBuffers(documentId, body)](#Peer+_buildPublishDocumentWireBuffers) ⇒ <code>Array.&lt;Buffer&gt;</code>
     * [._announceLocalDocumentsToPeer(peerAddress)](#Peer+_announceLocalDocumentsToPeer)
@@ -22809,6 +22811,12 @@ Pending DOCUMENT_REQUEST entries when [Peer#settings.autoFulfillDocumentRequests
 
 ### peer.\_authorizedSpanDeliveries
 Priced library spans: `"documentId|blobIndex"` → settlement, after `authorizeSpanDelivery`.
+
+**Kind**: instance property of [<code>Peer</code>](#Peer)  
+<a name="Peer+_authorizedDocumentKeyReveals"></a>
+
+### peer.\_authorizedDocumentKeyReveals
+Priced spans bound to the paying connection, after `authorizeDocumentKeyReveal`.
 
 **Kind**: instance property of [<code>Peer</code>](#Peer)  
 <a name="Peer+_contractPatchAllowList"></a>
@@ -23973,6 +23981,23 @@ Plaintext span bytes stay on disk until this runs.
 | opts.blobIndex | <code>number</code> | 
 | [opts.settlementId] | <code>string</code> | 
 | [opts.txid] | <code>string</code> | 
+
+<a name="Peer+authorizeDocumentKeyReveal"></a>
+
+### peer.authorizeDocumentKeyReveal(opts) ⇒ <code>Object</code>
+Record that settlement for a disk span was verified for one paying connection.
+Another connection that knows the same hash does not receive the bytes.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>object</code> |  |
+| opts.documentId | <code>string</code> |  |
+| opts.contentHashHex | <code>string</code> | payment hash of the chunk |
+| [opts.peerAddress] | <code>string</code> | Paying connection (required for disk spans). |
+| [opts.settlementId] | <code>string</code> |  |
+| [opts.txid] | <code>string</code> |  |
 
 <a name="Peer+denyDocumentRequest"></a>
 
@@ -25868,7 +25893,7 @@ keep the second, anything longer is refused.
 <a name="Store+ping"></a>
 
 ### resource.ping() ⇒ <code>Transaction</code>
-Return a signed entropy-stamped transaction. Append it when this store has a ledger.
+Return an unsigned entropy-stamped transaction. Append it when this store has a ledger.
 
 **Kind**: instance method of [<code>Resource</code>](#Resource)  
 <a name="Store+acceptEvent"></a>
@@ -28157,7 +28182,7 @@ keep the second, anything longer is refused.
 <a name="Store+ping"></a>
 
 ### store.ping() ⇒ <code>Transaction</code>
-Return a signed entropy-stamped transaction. Append it when this store has a ledger.
+Return an unsigned entropy-stamped transaction. Append it when this store has a ledger.
 
 **Kind**: instance method of [<code>Store</code>](#Store)  
 <a name="Store+acceptEvent"></a>
@@ -28528,7 +28553,7 @@ keep the second, anything longer is refused.
 <a name="Store+ping"></a>
 
 ### store.ping() ⇒ <code>Transaction</code>
-Return a signed entropy-stamped transaction. Append it when this store has a ledger.
+Return an unsigned entropy-stamped transaction. Append it when this store has a ledger.
 
 **Kind**: instance method of [<code>Store</code>](#Store)  
 <a name="Store+acceptEvent"></a>
@@ -32531,41 +32556,10 @@ Change the Contract: validators or execution rules.
 State change inside the current Federation rules.
 
 **Kind**: global variable  
-<a name="fabric_peer_handshake"></a>
-
-## fabric\_peer\_handshake
-Fabric `Peer` `P2P_SESSION_OFFER` / peering — not a BOLT12 string.
-
-**Kind**: global variable  
-<a name="fabric_document_commerce"></a>
-
-## fabric\_document\_commerce
-Inventory `offerBtc` / document rate — market surface; may pair with a BOLT12 `bolt12` for LN pay.
-
-**Kind**: global variable  
-<a name="lightning_bolt12_offer"></a>
-
-## lightning\_bolt12\_offer
-BOLT12 `offer` / `lno1…` — Lightning payment offer (Core Lightning `offer` RPC).
-
-**Kind**: global variable  
-<a name="lightning_bolt12_invoice_request"></a>
-
-## lightning\_bolt12\_invoice\_request
-BOLT12 `invoice_request` / `lnr1…` — payer-initiated flow (`invoicerequest` RPC).
-
-**Kind**: global variable  
 <a name="FabricRouteType"></a>
 
 ## FabricRouteType : <code>enum</code>
 Route / binding type (second byte). `0` = 32-byte document **content hash** (see L1 document exchange).
-
-**Kind**: global enum  
-**Read only**: true  
-<a name="FabricLightningOfferRole"></a>
-
-## FabricLightningOfferRole : <code>enum</code>
-How Fabric **markets** and related layers relate to Lightning (see `docs/FABRIC_LIGHTNING_OFFERS.md`).
 
 **Kind**: global enum  
 **Read only**: true  
@@ -32836,7 +32830,7 @@ keep the second, anything longer is refused.
 <a name="Store+ping"></a>
 
 ### store.ping() ⇒ <code>Transaction</code>
-Return a signed entropy-stamped transaction. Append it when this store has a ledger.
+Return an unsigned entropy-stamped transaction. Append it when this store has a ledger.
 
 **Kind**: instance method of [<code>Store</code>](#Store)  
 <a name="Store+acceptEvent"></a>
@@ -33235,30 +33229,6 @@ Default lifetime of a signed token (90 days); Hub clients refresh within 30.
 
 ## TOKEN\_CLOCK\_SKEW\_SECONDS
 Clock skew allowed for a token's `iat`.
-
-**Kind**: global constant  
-<a name="BOLT12_OFFER_PREFIX"></a>
-
-## BOLT12\_OFFER\_PREFIX
-BOLT12 offer encoding uses HRP `lno` → strings begin with `lno1` (bech32m).
-
-**Kind**: global constant  
-<a name="BOLT12_INVOICE_REQUEST_PREFIX"></a>
-
-## BOLT12\_INVOICE\_REQUEST\_PREFIX
-Invoice request (`invoice_request` in spec) — Core Lightning exposes `lnr1…` strings.
-
-**Kind**: global constant  
-<a name="BOLT11_INVOICE_HRPS"></a>
-
-## BOLT11\_INVOICE\_HRPS : <code>ReadonlyArray.&lt;string&gt;</code>
-Common BOLT11 invoice HRPs (first segment before `1`). Not exhaustive; unknown `ln…1` may still be BOLT11.
-
-**Kind**: global constant  
-<a name="FabricLightningMarketRole"></a>
-
-## FabricLightningMarketRole : <code>Object</code>
-Preferred name; same frozen object as [FabricLightningOfferRole](#FabricLightningOfferRole).
 
 **Kind**: global constant  
 <a name="CLN_BOLT12_TLV"></a>
@@ -33983,7 +33953,7 @@ Decode an `fa1…` string. Returns `null` if HRP/spec mismatch or payload shape 
 <a name="classifyPaymentEncodingString"></a>
 
 ## classifyPaymentEncodingString(s) ⇒ <code>string</code>
-Classify a payment-related encoded string: Fabric `fa1…`, then Lightning `ln…` (see [./lightningBolt12](./lightningBolt12)).
+Classify a payment-related encoded string: Fabric `fa1…`, then Lightning `ln…` (see `functions/lightningBolt12`).
 
 **Kind**: global function  
 
@@ -34971,6 +34941,16 @@ Read `primitives.opcodes` (or top-level `opcodes`) from a genesis / ARC / Progra
 | allowList | <code>Array.&lt;string&gt;</code> | 
 | steps | <code>Iterable.&lt;\*&gt;</code> | 
 
+<a name="loadWorkerThreads"></a>
+
+## loadWorkerThreads() ⇒ <code>object</code> \| <code>null</code>
+Node `worker_threads`, or null outside Node. Loaded through
+`module.require` with a variable name so browser bundlers (esbuild,
+webpack) do not follow it: their `worker_threads` polyfills use top-level
+await, which breaks `iife` bundles of anything that reaches this file
+(`types/service`). Also inlined into the isolate worker source.
+
+**Kind**: global function  
 <a name="commitmentKey"></a>
 
 ## commitmentKey([opts]) ⇒ [<code>Key</code>](#Key) \| <code>Object</code> \| <code>null</code>
@@ -36014,44 +35994,6 @@ The run's tip, committed like a stack item.
 | --- | --- |
 | key | [<code>Key</code>](#Key) \| <code>Object</code> | 
 
-<a name="isBolt12OfferString"></a>
-
-## isBolt12OfferString(s) ⇒ <code>boolean</code>
-**Kind**: global function  
-
-| Param | Type |
-| --- | --- |
-| s | <code>string</code> \| <code>null</code> \| <code>undefined</code> | 
-
-<a name="isBolt12InvoiceRequestString"></a>
-
-## isBolt12InvoiceRequestString(s) ⇒ <code>boolean</code>
-**Kind**: global function  
-
-| Param | Type |
-| --- | --- |
-| s | <code>string</code> \| <code>null</code> \| <code>undefined</code> | 
-
-<a name="isLikelyBolt11InvoiceString"></a>
-
-## isLikelyBolt11InvoiceString(s) ⇒ <code>boolean</code>
-**Kind**: global function  
-
-| Param | Type |
-| --- | --- |
-| s | <code>string</code> \| <code>null</code> \| <code>undefined</code> | 
-
-<a name="classifyLightningEncodedString"></a>
-
-## classifyLightningEncodedString(s) ⇒ [<code>Bolt12Class</code>](#Bolt12Class) \| <code>&#x27;empty&#x27;</code>
-Classify a Lightning-encoded string for routing to `fetchInvoice`, `sendInvoice`, `pay`, etc.
-
-**Kind**: global function  
-
-| Param | Type |
-| --- | --- |
-| s | <code>string</code> \| <code>null</code> \| <code>undefined</code> | 
-
 <a name="classifyDecodedBolt12"></a>
 
 ## classifyDecodedBolt12(decoded) ⇒ <code>string</code>
@@ -36132,7 +36074,3 @@ Options for [buildRegtestCookiePathList](#Bitcoin.buildRegtestCookiePathList).
 | [envCookieFile] | <code>string</code> | 
 | [settingsDatadir] | <code>string</code> | 
 
-<a name="Bolt12Class"></a>
-
-## Bolt12Class : <code>&#x27;bolt12\_offer&#x27;</code> \| <code>&#x27;bolt12\_invoice\_request&#x27;</code> \| <code>&#x27;bolt11\_invoice&#x27;</code> \| <code>&#x27;unknown&#x27;</code>
-**Kind**: global typedef  

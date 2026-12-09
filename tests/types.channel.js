@@ -796,27 +796,38 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
     const bare = new ChannelBook({ localPrivateKey: A.p.priv, network: 'regtest' });
     assert.throws(() => bare.confirmSwapIn(swap, fundedHex), /confirmations source/);
     assert.throws(() => A.book.confirmSwapIn(swap, fundOutput(swap.onchain, amount - 1)), /less than/);
+    const session = A.book.sessionFor(B.p.pub);
+    assert.strictEqual(session.busy, false);
     const shortThenFull = new bitcoin.Transaction();
     shortThenFull.version = 2;
     shortThenFull.addInput(crypto.randomBytes(32), 0);
     shortThenFull.addOutput(swap.onchain.output, BigInt(amount - 1));
     shortThenFull.addOutput(swap.onchain.output, BigInt(amount));
     assert.throws(() => A.book.confirmSwapIn(swap, shortThenFull.toHex()), /not confirmed/);
+    assert.strictEqual(session.busy, false);
+    const tx = bitcoin.Transaction.fromHex(fundedHex);
+    tx.outs.unshift({ script: swap.onchain.output, value: BigInt(amount - 1) });
+    const confirmed = A.book._confirmations;
+    A.book._confirmations = () => 0;
+    assert.throws(() => A.book.confirmSwapIn(swap, tx.toHex()), /not confirmed/);
+    assert.strictEqual(session.busy, false);
+    A.book._confirmations = confirmed;
     assert.throws(() => A.book.confirmSwapIn(swap, fundedHex), /not confirmed/);
-    A.book.setConfirmations(bitcoin.Transaction.fromHex(fundedHex).getId(), 1);
-    A.book.confirmSwapIn(swap, fundedHex);
+    A.book.setConfirmations(tx.getId(), 1);
+    A.book.confirmSwapIn(swap, tx.toHex());
     pump();
     const fulfill = caller.fulfillHtlc(caller.state.htlcs[0].id, preimage.toString('hex'));
     B.book.publish(fulfill, caller);
     pump();
     assert.strictEqual(caller.balances.localSats, before + amount);
     const claim = Htlc.signClaim(swap.onchain.prepareClaim({
-      fundedTxHex: fundedHex,
+      fundedTxHex: tx.toHex(),
       preimage,
       destinationAddress: A.p.address,
       feeSats: 500
     }), A.p.priv);
-    assert.strictEqual(spendsFunding(claim.txHex, fundedHex), true);
+    assert.strictEqual(spendsFunding(claim.txHex, tx.toHex()), true);
+    assert.strictEqual(bitcoin.Transaction.fromHex(claim.txHex).ins[0].index, 1);
   });
 
   it('rolls back an inline swap-in when funding is not confirmed', function () {
@@ -846,7 +857,7 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
       channelExpireAfter: 2000,
       refundLockHeight: 4000
     });
-    A.book.sessionFor(B.p.pub)._rollback();
+    assert.strictEqual(A.book.sessionFor(B.p.pub).state.pending, null);
     const unconfirmed = fundOutput(probe.onchain, amount);
     assert.throws(() => A.book.swapIn({
       counterparty: B.p.pub,

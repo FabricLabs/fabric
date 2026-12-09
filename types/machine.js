@@ -2128,16 +2128,12 @@ function verifyMessage (input) {
     messageText: body.object.script || ''
   });
   if (!inner.ok) throw new Error(inner.error || 'script failed');
-  if (inner.report && inner.report.op) return inner.report;
   const tip = inner.tip;
-  if (tip && typeof tip === 'object' && tip.op) return tip;
-  return {
-    op: 'OP_VERIFY_MESSAGE',
-    ok: true,
-    pubkeyOk: false,
-    signature: 'absent',
+  if (tip && typeof tip === 'object' && !Buffer.isBuffer(tip) && tip.op) return tip;
+  return Object.assign({ op: 'OP_VERIFY_MESSAGE', pubkeyOk: false, signature: 'absent' }, inner.report, {
+    ok: Buffer.isBuffer(tip) && castToBool(tip),
     tip
-  };
+  });
 }
 
 /**

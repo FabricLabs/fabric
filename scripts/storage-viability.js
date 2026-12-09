@@ -174,10 +174,8 @@ function printTable (headers, rows) {
 
 function breakEvenBytes (feerate) {
   if (!(feerate > 0)) return Infinity;
-  let bytes = 1;
-  const cap = (HTLC_MINIMUM_SATS * LIMIT_FACTOR) + LIMIT_FACTOR;
-  while (bytes < cap && embedSats(bytes, feerate, true) <= HTLC_MINIMUM_SATS) bytes += 1;
-  return bytes;
+  // The first byte in the first vbyte whose price exceeds the HTLC.
+  return Math.floor(HTLC_MINIMUM_SATS / feerate) * LIMIT_FACTOR + 1;
 }
 
 async function main () {
@@ -274,10 +272,12 @@ async function main () {
   const opReturnSats = embedSats(BITCOIN.opReturnPayload, focusFee, false);
   const opReturnLine = opReturnSats < HTLC_MINIMUM_SATS
     ? `an OP_RETURN is the cheaper public commitment (${opReturnSats} sats against a ${HTLC_MINIMUM_SATS} sat HTLC).`
-    : `an OP_RETURN costs ${opReturnSats} sats, more than a ${HTLC_MINIMUM_SATS} sat HTLC.`;
-  console.log(`- At or under ${BITCOIN.opReturnPayload} bytes, ${opReturnLine}`);
+    : opReturnSats === HTLC_MINIMUM_SATS
+      ? `an OP_RETURN and a single HTLC each cost ${opReturnSats} sats.`
+      : `an OP_RETURN costs ${opReturnSats} sats, more than a ${HTLC_MINIMUM_SATS} sat HTLC.`;
+  console.log(`- At ${BITCOIN.opReturnPayload} bytes, ${opReturnLine}`);
   console.log(`- At or under ${BITCOIN.maxScriptElement} bytes, one opcode element still fits. Witness-embedding it at ${focusFee} sat/vB is ${money(embedSats(BITCOIN.maxScriptElement, focusFee, true), price.usd)}, against one HTLC at ${money(HTLC_MINIMUM_SATS, price.usd)}.`);
-  console.log(`- Past about ${bytesLabel(breakEvenBytes(focusFee))} (witness fee equals 716 sats at ${focusFee} sat/vB), paying an HTLC to a seller is cheaper than writing the bytes into a witness. The seller keeps the file. The chain keeps the payment.`);
+  console.log(`- Past about ${bytesLabel(breakEvenBytes(focusFee))} (witness fee exceeds 716 sats at ${focusFee} sat/vB), paying an HTLC to a seller is cheaper than writing the bytes into a witness. The seller keeps the file. The chain keeps the payment.`);
   console.log(`- A 4× script object (${bytesLabel(PROPOSED.maxScript)}) costs ${money(fourScriptWitness, price.usd)} to embed in a witness and ${money(htlcSats(PROPOSED.maxScript), price.usd)} as one Fabric HTLC. One chunk (${bytesLabel(DOCUMENT_CHUNK_BYTES)}) embeds at ${money(chunkWitness, price.usd)} and settles at ${money(htlcSats(DOCUMENT_CHUNK_BYTES), price.usd)}.`);
   console.log('- That is the range Fabric is for: one chunk up through many chunks, where every full node should not have to store the plaintext. A hash on chain is enough.');
   console.log(`- Paying the HTLC twice (store, then retrieve) is still ${money(htlcSats(PROPOSED.maxScript) * 2, price.usd)} for a 4× script object, against ${money(fourScriptWitness, price.usd)} to embed it once. Retrieval from the chain is free only because every node already has the bytes.`);

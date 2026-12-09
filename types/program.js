@@ -781,6 +781,11 @@ class Program extends Circuit {
         if (parsed.ok && parsed.steps.length) {
           const split = programScriptBitcoin.splitFabricTail(parsed.steps);
           if (split.ok) {
+            // A Fabric opcode is not a script byte. Hashing only the Bitcoin
+            // prefix would make `OP_TRUE` and `OP_TRUE OP_VERIFY_MESSAGE` one program.
+            if (split.tail) {
+              return Hash256.compute('Fabric/OpcodeProgram/v1\0' + parsed.inline);
+            }
             const compiled = split.bitcoin.length ? compileSteps(split.bitcoin) : { hex: '' };
             return Hash256.compute(Buffer.from(compiled.hex, 'hex'));
           }
@@ -1965,9 +1970,10 @@ function resultObject (tip, script, program, trace, report) {
     ? report
     : (tip && typeof tip === 'object' && !Buffer.isBuffer(tip) ? tip : {});
   const top = Buffer.isBuffer(tip) ? tip.toString('hex') : null;
-  const ok = typeof check.ok === 'boolean'
-    ? check.ok
-    : (Buffer.isBuffer(tip) ? opcodes().castToBool(tip) : false);
+  // A byte on the stack is the result. A discarded check must not keep its `ok`.
+  const ok = Buffer.isBuffer(tip)
+    ? opcodes().castToBool(tip)
+    : !!(tip && tip.ok === true);
   return {
     programHash: program.programHash,
     runCommitmentHex: program.runCommitmentHex({

@@ -109,6 +109,25 @@ describe('Directory market tree', function () {
     assert.strictEqual(fs.existsSync(path.join(home, '.fabric', 'STATE.json')), false);
   });
 
+  it('commits copied bytes under a new root with an aliased parent', async function () {
+    const base = tempDir();
+    try {
+      const alias = path.join(base, 'alias');
+      fs.symlinkSync(base, alias);
+      const store = new Filesystem({ path: path.join(alias, 'new') });
+      await store.start();
+      const bytes = Buffer.alloc(150000, 99);
+      const name = 'source.bin';
+      fs.writeFileSync(path.join(base, name), bytes);
+      store.stage(path.join(base, name));
+      const sha = value => crypto.createHash('sha256').update(value).digest('hex');
+      assert.strictEqual(store.treeRoot().toString('hex'), sha(sha(name + ':' + sha(bytes))));
+      assert.throws(() => store.stage(base), /into itself/);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it('indexes a directory of files and refuses a symlink', function () {
     const dir = tempDir();
     fs.writeFileSync(path.join(dir, 'a.txt'), 'alpha');
@@ -200,7 +219,17 @@ describe('Peer publishLibrary', function () {
     const frames = [];
     peer.connections.buyer = { _writeFabric (buf) { frames.push(buf); return true; } };
     assert.strictEqual(peer._sendP2pFileSendToPeer(documentId, 'buyer', { blobIndex: 0 }), true);
-    assert.strictEqual(frames.length, 1);
+    span.rateSats = HTLC_MINIMUM_SATS;
+    assert.strictEqual(peer.sendDocumentFileToPeer(documentId, 'buyer', { blobIndex: 0 }), false);
+    const auth = peer.authorizeDocumentKeyReveal({
+      documentId, contentHashHex: span.blobs[0].contentHash, peerAddress: 'buyer', settlementId: 'settled'
+    });
+    assert.ok(auth.ok);
+    peer.connections.unpaid = peer.connections.buyer;
+    assert.strictEqual(peer.sendDocumentFileToPeer(documentId, 'unpaid', { blobIndex: 0 }), false);
+    assert.strictEqual(peer.sendDocumentFileToPeer(documentId, 'buyer', { blobIndex: 1 }), false);
+    assert.strictEqual(peer.sendDocumentFileToPeer(documentId, 'buyer', { blobIndex: 0 }), true);
+    assert.strictEqual(frames.length, 2);
     assert.strictEqual(peer._documentRequestNamesBlob(documentId, {}), false);
     assert.strictEqual(peer._documentRequestNamesBlob(documentId, { blobIndex: 0 }), true);
     assert.ok(readLibraryBlob(span, 0).equals(Buffer.from('hello fa')));

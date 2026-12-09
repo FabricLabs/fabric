@@ -1117,6 +1117,8 @@ class Peer extends Service {
     this.pendingDocumentRequests = Object.create(null);
     /** Priced library spans: `"documentId|blobIndex"` → settlement, after `authorizeSpanDelivery`. */
     this._authorizedSpanDeliveries = new Map();
+    /** Priced spans bound to the paying connection, after `authorizeDocumentKeyReveal`. */
+    this._authorizedDocumentKeyReveals = new Map();
     /** contractId → Set of lowercase compressed pubkeys allowed to apply state ops. */
     this._contractPatchAllowList = Object.create(null);
     /** contractId → original CONTRACT_PUBLISH body (ARC genesis for ingest). */
@@ -7051,6 +7053,49 @@ class Peer extends Service {
     return { ok: true, key };
   }
 
+  /**
+   * Record that settlement for a disk span was verified for one paying connection.
+   * Another connection that knows the same hash does not receive the bytes.
+   * @param {object} opts
+   * @param {string} opts.documentId
+   * @param {string} opts.contentHashHex payment hash of the chunk
+   * @param {string} [opts.peerAddress] Paying connection (required for disk spans).
+   * @param {string} [opts.settlementId]
+   * @param {string} [opts.txid]
+   * @returns {{ ok: boolean, error: (string|undefined), key: (string|undefined) }}
+   */
+  authorizeDocumentKeyReveal (opts = {}) {
+    const documentId = String(opts.documentId || '').trim();
+    const contentHashHex = String(opts.contentHashHex || opts.paymentHashHex || '').trim().toLowerCase();
+    if (!documentId) return { ok: false, error: 'documentId required' };
+    if (!/^[0-9a-f]{64}$/.test(contentHashHex)) {
+      return { ok: false, error: 'contentHashHex must be 64 hex chars' };
+    }
+    const settlementId = opts.settlementId != null ? String(opts.settlementId).trim() : '';
+    const txid = opts.txid != null ? String(opts.txid).trim() : '';
+    if (!settlementId && !txid) {
+      return { ok: false, error: 'settlementId or txid required to authorize key reveal' };
+    }
+    const span = this._documentSpan(documentId);
+    if (span && !opts.peerAddress) return { ok: false, error: 'peerAddress required for a span settlement' };
+    const key = span
+      ? JSON.stringify([documentId, contentHashHex, opts.peerAddress])
+      : `${documentId}|${contentHashHex}`;
+    this._authorizedDocumentKeyReveals.set(key, {
+      documentId,
+      contentHashHex,
+      peerAddress: opts.peerAddress || null,
+      settlementId: settlementId || null,
+      txid: txid || null,
+      authorizedAt: Date.now()
+    });
+    while (this._authorizedDocumentKeyReveals.size > 4096) {
+      this._authorizedDocumentKeyReveals.delete(this._authorizedDocumentKeyReveals.keys().next().value);
+    }
+    this.emit('documentKeyRevealAuthorized', this._authorizedDocumentKeyReveals.get(key));
+    return { ok: true, key };
+  }
+
   _spanDeliveryAuthorized (documentId, blobIndex) {
     return this._authorizedSpanDeliveries.has(`${String(documentId)}|${Math.round(Number(blobIndex))}`);
   }
@@ -7334,10 +7379,19 @@ class Peer extends Service {
     const blobs = Array.isArray(span.blobs) ? span.blobs : [];
     const priced = Math.floor(Number(span.rateSats) || 0) > 0;
     const force = opts.forceReveal === true && this.settings.allowForceDocumentKeyReveal === true;
+    const blobAuthorized = (blob) => {
+      if (this._spanDeliveryAuthorized(documentId, blob.index)) return true;
+      const hash = String(blob.contentHash || blob.contentHashHex || '').toLowerCase();
+      return hash.length === 64 && this._authorizedDocumentKeyReveals.has(JSON.stringify([documentId, hash, peerAddress]));
+    };
+    if (priced && !force && only != null) {
+      const asked = blobs.find((blob) => blob && blob.index === only);
+      if (!Number.isSafeInteger(opts.blobIndex) || !asked || !blobAuthorized(asked)) return false;
+    }
     let wrote = 0;
     for (let i = 0; i < blobs.length; i++) {
       if (only != null && blobs[i].index !== only) continue;
-      if (priced && !force && !this._spanDeliveryAuthorized(documentId, blobs[i].index)) {
+      if (priced && !force && !blobAuthorized(blobs[i])) {
         this.emit('warning', `[FABRIC:PEER] priced span ${documentId} blob ${blobs[i].index} needs settlement before delivery`);
         continue;
       }
