@@ -178,15 +178,17 @@ function breakEvenBytes (feerate) {
   // Compared through embedSats so a feerate that does not divide evenly
   // cannot land on a size that still costs exactly 716 sats.
   if (embedSats(1, feerate, true) > HTLC_MINIMUM_SATS) return 1;
+  const max = Number.MAX_SAFE_INTEGER;
   let lo = 1;
   let hi = LIMIT_FACTOR;
   while (embedSats(hi, feerate, true) <= HTLC_MINIMUM_SATS) {
-    if (hi > Number.MAX_SAFE_INTEGER / 2) return Infinity;
+    if (hi >= max) return embedSats(max, feerate, true) > HTLC_MINIMUM_SATS ? max : Infinity;
     lo = hi;
-    hi *= 2;
+    const next = hi * 2;
+    hi = next > max ? max : next;
   }
   while (lo + 1 < hi) {
-    const mid = Math.floor((lo + hi) / 2);
+    const mid = lo + Math.floor((hi - lo) / 2);
     if (embedSats(mid, feerate, true) > HTLC_MINIMUM_SATS) hi = mid;
     else lo = mid;
   }

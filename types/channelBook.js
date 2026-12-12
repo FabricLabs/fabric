@@ -333,14 +333,16 @@ add (session, aliases = []) {
    * @param {object|object[]} body
    * @param {ChannelSession} [session]
    */
-  publish (body, session = null) {
+  publish (body, session = null, opts = {}) {
     if (!body) return;
-    if (Array.isArray(body)) { for (const b of body) this.publish(b, session); return; }
+    if (Array.isArray(body)) { for (const b of body) this.publish(b, session, opts); return; }
     const send = () => { if (this._publish) this._publish(body, session); };
     if (this._persist && session) {
       const persisted = this._persist(session, body);
       if (persisted && typeof persisted.then === 'function') {
-        persisted.then(send, (e) => { if (this.listenerCount('error')) this.emit('error', e); });
+        const done = persisted.then(send);
+        if (opts.wait) return done;
+        done.then(null, (e) => { if (this.listenerCount('error')) this.emit('error', e); });
         return;
       }
     }
@@ -735,15 +737,24 @@ open (opts = {}) {
     if (opts.fundedTxHex) {
       const session = this._openSession(prepared.counterparty);
       const hadPending = !!(session.state && session.state.pending);
-      try {
-        this.confirmSwapIn(prepared, opts.fundedTxHex);
-      } catch (err) {
+      const undo = () => {
         // Roll back only a proposal this call created. One that was already
         // pending stays, and a failed check must not leave this swap's offer up.
         if (!hadPending && session.state && session.state.pending) {
           session._rollback();
           prepared.body = null;
         }
+      };
+      try {
+        const confirmed = this.confirmSwapIn(prepared, opts.fundedTxHex);
+        if (confirmed && typeof confirmed.then === 'function') {
+          return confirmed.then(() => prepared, (err) => {
+            undo();
+            throw err;
+          });
+        }
+      } catch (err) {
+        undo();
         throw err;
       }
     }
@@ -796,12 +807,21 @@ open (opts = {}) {
       throw new Error('ChannelBook: swap funding is not confirmed');
     }
     if (session !== pending.session) throw new Error('ChannelBook: prepared channel changed');
-    if (pending.contractClock != null) Actor.assertContractClock({ machineClock: pending.contractClock, channelNumber: session.number + 1 });
+    if (pending.contractClock != null) {
+      const channelNumber = prepared.body && prepared.body.number != null
+        ? prepared.body.number
+        : session.number + 1;
+      Actor.assertContractClock({ machineClock: pending.contractClock, channelNumber });
+    }
     if (!prepared.body) prepared.body = session.offerHtlc(pending.offer);
-    this.publish(prepared.body, session);
-    this._preparedSwapIns.delete(prepared);
-    if (session.state.outbox) session.state.outbox.hold = false;
-    return prepared;
+    const finish = () => {
+      this._preparedSwapIns.delete(prepared);
+      if (session.state.outbox) session.state.outbox.hold = false;
+      return prepared;
+    };
+    const published = this.publish(prepared.body, session, { wait: true });
+    if (published && typeof published.then === 'function') return published.then(finish);
+    return finish();
   }
 
   /**

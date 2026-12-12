@@ -115,9 +115,16 @@ describe('@services/bitcoin bitcoind cookie / datadir paths', function () {
     const past = new Date(Date.now() - 60000);
     fs.utimesSync(f, past, past);
     try {
-      assert.strictEqual(await Bitcoin.readFreshRpcCookieCredentials(f, Date.now()), null);
+      const since = Date.now();
+      assert.strictEqual(await Bitcoin.readFreshRpcCookieCredentials(f, since), null);
+      const recent = new Date(since - 1000);
+      fs.utimesSync(f, recent, recent);
+      assert.strictEqual(await Bitcoin.readFreshRpcCookieCredentials(f, since), null);
+      const snap = await Bitcoin.snapshotRpcCookie(f);
+      fs.utimesSync(f, new Date(), new Date());
+      assert.strictEqual(await Bitcoin.readFreshRpcCookieCredentials(f, since, snap), null);
       fs.writeFileSync(f, 'newuser:newpass', 'utf8');
-      const creds = await Bitcoin.readFreshRpcCookieCredentials(f, Date.now() - 5000);
+      const creds = await Bitcoin.readFreshRpcCookieCredentials(f, since - 5000, snap);
       assert.deepStrictEqual(creds, { username: 'newuser', password: 'newpass' });
     } finally {
       try { fs.unlinkSync(f); } catch { /* ignore */ }

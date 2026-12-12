@@ -2028,6 +2028,15 @@ class ChannelSession {
     const row = { id, amountSats: amount, paymentHashHex, blobHashHex: htlc.blobHashHex || null, direction: 'offered', expireAfter: heightLock(htlc.expireAfter), forwardOf: htlc.forwardOf || null };
     const htlcs = this._state.htlcs.concat([row]);
     this._checkHtlcPolicy(row, htlcs, this._state.localSats - amount, 'local');
+    const s = this._state;
+    const fee = s.feerate ? this._feeFor(s.feerate, htlcs.length) : s.feeSats;
+    if (!s.feerate && htlcs.length > s.htlcs.length && fee < Channel.commitmentFeeSats(s.policy.minFeerate, htlcs.length)) {
+      throw new Error(`commitment fee ${fee} below ${s.policy.minFeerate} sat/vB for ${htlcs.length} HTLCs (raise it with updateFee)`);
+    }
+    const delta = fee - s.feeSats;
+    const localAfter = s.localSats - amount - (this.isFunder ? delta : 0);
+    const remoteAfter = s.remoteSats - (this.isFunder ? 0 : delta);
+    if (localAfter < 0 || remoteAfter < 0) throw new Error('funder cannot cover the fee');
     return row;
   }
 
