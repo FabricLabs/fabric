@@ -250,6 +250,7 @@ function readDiscovery (documentField, key) {
   const priv = privateOf(key);
   if (!priv) return { ok: false, sealed: true };
   const opened = openDiscovery({ token: documentField.slice(DISCOVERY_PREFIX.length), privateKey: priv });
+  if (opened.error === 'invalid discovery blobIndex') return opened;
   if (!opened.ok) return { ok: false, sealed: true };
   return opened;
 }
@@ -1044,6 +1045,7 @@ static readBid (message, opts = {}) {
   let blobIndex = f.blobIndex;
   let replyPubkey = null;
   if (discovered) {
+    if (discovered.error) return no(discovered.error);
     if (discovered.ok) {
       documentId = documentIdOf(discovered.documentId);
       if (!documentId) return no('invalid document id');
@@ -1055,7 +1057,7 @@ static readBid (message, opts = {}) {
         blobHashHex = hex64(discovered.blobHashHex);
         if (!blobHashHex) return no('invalid chunk hash pin');
       } else blobHashHex = null;
-      if (f.blobIndex != null && discovered.blobIndex != null && Number(f.blobIndex) !== Number(discovered.blobIndex)) {
+      if (f.blobIndex !== discovered.blobIndex) {
         return no('chunk index does not match the sealed bid');
       }
       blobIndex = discovered.blobIndex;
@@ -1179,6 +1181,7 @@ static readAsk (message, opts = {}) {
   let blobHashHex;
   let blobIndex = f.blobIndex;
   if (discovered) {
+    if (discovered.error) return no(discovered.error);
     if (discovered.ok) {
       documentId = documentIdOf(discovered.documentId);
       if (!documentId) return no('invalid document id');
@@ -1186,7 +1189,7 @@ static readAsk (message, opts = {}) {
       if (discovered.merkleRootHex && !merkleRootHex) return no('names no merkleRoot');
       blobHashHex = discovered.blobHashHex ? hex64(discovered.blobHashHex) : null;
       if (discovered.blobHashHex && !blobHashHex) return no('names no blobHash');
-      if (f.blobIndex != null && discovered.blobIndex != null && Number(f.blobIndex) !== Number(discovered.blobIndex)) {
+      if (f.blobIndex !== discovered.blobIndex) {
         return no('chunk index does not match the sealed ask');
       }
       blobIndex = discovered.blobIndex;
@@ -2609,7 +2612,7 @@ const DOCUMENT_EXCHANGE_CLI_PACKS = Object.freeze(['documents', 'documents-marke
  * @returns {Array<object>} Catalog descriptors for document-exchange shell packs.
  */
 function listDocumentExchangeCliContracts () {
-  const { findCliContract } = require('./cli').contracts;
+  const { findCliContract } = require('../functions/cliContracts');
   return DOCUMENT_EXCHANGE_CLI_PACKS
     .map((id) => findCliContract(id))
     .filter(Boolean);

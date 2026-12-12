@@ -98,6 +98,7 @@ class ChannelBook extends Book {
     // `confirmations: fn(txid)` (sync) or `true` to gate funding on the
     // host-fed cache (`setConfirmations`); omitted = funder-side trust only.
     this._confirmationCache = new Map();
+    this._preparedSwapIns = new WeakMap();
     this._confirmations = typeof opts.confirmations === 'function'
       ? opts.confirmations
       : (opts.confirmations === true ? (txid) => this._confirmationCache.get(String(txid)) || 0 : null);
@@ -675,21 +676,19 @@ open (opts = {}) {
         channelNumber: session.number + 1
       });
     }
-    const body = session.offerHtlc({
-      amountSats,
-      paymentHashHex,
-      expireAfter: channelExpire
-    });
+    const offer = { amountSats, paymentHashHex, expireAfter: channelExpire };
+    if (opts.publish === false) session.assertHtlcOffer(offer);
     const onchain = new Htlc({
       network: this.network,
+      minimumFundingSats: opts.publish === false ? amountSats : 0,
       claimPubkey: opts.claimPubkey,
       refundPubkey: opts.refundPubkey,
       paymentHash: paymentHashHex,
       refundLocktime: refundLockHeight
     });
-    if (session.state.outbox) session.state.outbox.hold = opts.publish === false;
-    if (opts.publish !== false) this.publish(body, session);
-    return {
+    // A swap-in stays off the session until confirmSwapIn has seen funding.
+    const body = opts.publish === false ? null : session.offerHtlc(offer);
+    const swap = {
       counterparty: String(opts.counterparty || ''),
       body,
       htlc: {
@@ -700,13 +699,17 @@ open (opts = {}) {
       },
       onchain
     };
+    if (body) this.publish(body, session);
+    else this._preparedSwapIns.set(swap, { offer, session, output: Buffer.from(onchain.output), contractClock: opts.contractClock });
+    return swap;
   }
 
   /**
    * Swap on-chain coins into the counterparty's channel balance. This node
    * offers the channel HTLC and can claim the on-chain output once the
    * counterparty fulfills it. The counterparty holds the preimage and funds
-   * the on-chain HTLC (they are the refund key). Does not broadcast.
+   * the on-chain HTLC (they are the refund key). The body is null until
+   * confirmSwapIn verifies funding depth and publishes the offer.
    * @param {Object} opts
    * @param {string} opts.counterparty compressed pubkey
    * @param {number} opts.amountSats
@@ -714,7 +717,7 @@ open (opts = {}) {
    * @param {number} opts.channelExpireAfter
    * @param {number} opts.refundLockHeight
    * @param {number} [opts.contractClock] Machine step this channel state must equal
-   * @returns {{ body: Object, htlc: { address: string, amountSats: number, paymentHashHex: string, refundLockHeight: number }, onchain: Htlc }}
+   * @returns {{ body: (Object|null), htlc: { address: string, amountSats: number, paymentHashHex: string, refundLockHeight: number }, onchain: Htlc }}
    */
   swapIn (opts = {}) {
     const counterparty = String(opts.counterparty || '').trim().toLowerCase();
@@ -730,14 +733,17 @@ open (opts = {}) {
       publish: false
     });
     if (opts.fundedTxHex) {
+      const session = this._openSession(prepared.counterparty);
+      const hadPending = !!(session.state && session.state.pending);
       try {
         this.confirmSwapIn(prepared, opts.fundedTxHex);
       } catch (err) {
-        // The offer is already on the local session. A failed check must not
-        // leave that proposal pending, or the channel stays busy and the
-        // caller never received the descriptor to retry.
-        const session = this._openSession(prepared.counterparty);
-        if (session.state && session.state.pending) session._rollback();
+        // Roll back only a proposal this call created. One that was already
+        // pending stays, and a failed check must not leave this swap's offer up.
+        if (!hadPending && session.state && session.state.pending) {
+          session._rollback();
+          prepared.body = null;
+        }
         throw err;
       }
     }
@@ -750,15 +756,17 @@ open (opts = {}) {
    * source reports that txid confirmed. A parsed hex is not enough: the
    * counterparty already knows the preimage, so the channel update waits
    * for that payment to be seen.
-   * @param {Object} prepared result of {@link ChannelBook#swapIn}
+   * @param {Object} prepared the original descriptor object returned by {@link ChannelBook#swapIn}. A copy, or a descriptor restored after restart, is not prepared.
    * @param {string} fundedTxHex
    * @returns {Object} the same descriptor
    */
   confirmSwapIn (prepared, fundedTxHex) {
-    if (!prepared || !prepared.htlc || !prepared.body) throw new Error('ChannelBook: swap is not prepared');
+    if (!prepared || !prepared.htlc || !prepared.onchain) throw new Error('ChannelBook: swap is not prepared');
     if (!this._confirmations) {
       throw new Error('ChannelBook: swap-in needs a confirmations source (confirmations option)');
     }
+    const pending = this._preparedSwapIns.get(prepared);
+    if (!pending) throw new Error('ChannelBook: swap is not prepared');
     const bitcoin = require('bitcoinjs-lib');
     let tx;
     try {
@@ -766,8 +774,8 @@ open (opts = {}) {
     } catch (_) {
       throw new Error('ChannelBook: funding transaction is not hex');
     }
-    const want = Buffer.from(prepared.onchain.output);
-    const amountSats = prepared.htlc.amountSats;
+    const want = pending.output;
+    const amountSats = pending.offer.amountSats;
     let paid = -1;
     let matched = false;
     for (let i = 0; i < tx.outs.length; i++) {
@@ -782,12 +790,16 @@ open (opts = {}) {
     }
     if (!matched) throw new Error('ChannelBook: funding tx does not pay the on-chain HTLC');
     if (paid < 0) throw new Error('ChannelBook: funding tx pays less than amountSats');
-    const depth = Number(this._confirmations(tx.getId()));
-    if (!Number.isSafeInteger(depth) || depth < 1) {
-      throw new Error('ChannelBook: funding tx is not confirmed');
-    }
     const session = this._openSession(prepared.counterparty);
+    const depth = Number(this._confirmations(tx.getId()));
+    if (!Number.isFinite(depth) || depth < session.minFundingConfirmations) {
+      throw new Error('ChannelBook: swap funding is not confirmed');
+    }
+    if (session !== pending.session) throw new Error('ChannelBook: prepared channel changed');
+    if (pending.contractClock != null) Actor.assertContractClock({ machineClock: pending.contractClock, channelNumber: session.number + 1 });
+    if (!prepared.body) prepared.body = session.offerHtlc(pending.offer);
     this.publish(prepared.body, session);
+    this._preparedSwapIns.delete(prepared);
     if (session.state.outbox) session.state.outbox.hold = false;
     return prepared;
   }

@@ -98,7 +98,7 @@ function xOnlyOf (pubkey33) {
 function fundedOutput (opts) {
   const network = networkForFabricName(opts.networkName);
   const tx = bitcoin.Transaction.fromHex(String(opts.fundedTxHex || '').trim());
-  const vout = Htlc.findVout(tx, opts.paymentAddress, network);
+  const vout = Htlc.findVout(tx, opts.paymentAddress, network, opts.minimumFundingSats);
   if (vout < 0) throw new Error('Funding tx has no output matching paymentAddress.');
   const out = tx.outs[vout];
   const inputSats = Number(out.value);
@@ -139,6 +139,7 @@ class Htlc {
    * @param {Buffer|string} settings.claimPubkey 33-byte compressed key of the claimer (seller / deliverer)
    * @param {Buffer|string} settings.refundPubkey 33-byte compressed key of the refunder (buyer / initiator)
    * @param {Buffer|string} settings.paymentHash SHA256(preimage), 32 bytes
+   * @param {number} [settings.minimumFundingSats] Minimum value of a matching funding output.
    * @param {number} settings.refundLocktime CLTV block height for the refund leaf
    */
   constructor (settings = {}) {
@@ -163,6 +164,8 @@ class Htlc {
       internalPubkeyHex: TAPROOT_INTERNAL_NUMS.toString('hex')
     });
 
+    this.minimumFundingSats = settings.minimumFundingSats ?? 0;
+    if (!Number.isSafeInteger(this.minimumFundingSats) || this.minimumFundingSats < 0) throw new Error('Invalid minimumFundingSats.');
     this.networkName = String(networkName || '');
     this.network = networkForFabricName(this.networkName);
     this.claimPubkeyHex = claimPubkeyHex;
@@ -198,7 +201,7 @@ class Htlc {
    * @returns {number} the output paying this HTLC, or -1
    */
   findVout (tx) {
-    return Htlc.findVout(tx, this.address, this.network);
+    return Htlc.findVout(tx, this.address, this.network, this.minimumFundingSats);
   }
 
   /**
@@ -234,6 +237,7 @@ class Htlc {
   _spendBase () {
     return {
       networkName: this.networkName,
+      minimumFundingSats: this.minimumFundingSats,
       paymentAddress: this.address,
       claimScript: this.claimScript,
       refundScript: this.refundScript
@@ -330,13 +334,13 @@ class Htlc {
    * @param {Object} network bitcoinjs network
    * @returns {number} -1 when absent
    */
-  static findVout (tx, paymentAddress, network) {
+  static findVout (tx, paymentAddress, network, minimumFundingSats = 0) {
     const addr = String(paymentAddress || '').trim();
     if (!addr) return -1;
     const want = Buffer.from(bitcoin.address.toOutputScript(addr, network));
     for (let i = 0; i < tx.outs.length; i++) {
       const sc = tx.outs[i].script;
-      if (sc && Buffer.from(sc).equals(want)) return i;
+      if (sc && Buffer.from(sc).equals(want) && tx.outs[i].value >= minimumFundingSats) return i;
     }
     return -1;
   }

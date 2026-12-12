@@ -246,7 +246,7 @@ describe('L1 document exchange expectations', function () {
         'cliDocumentExchange should sync local doc with rateSats'
       );
       // Slash commands are registered via CLI contracts (not inline _registerCommand).
-      const contractsSrc = fs.readFileSync(path.join(__dirname, '../types/cli.js'), 'utf8');
+      const contractsSrc = fs.readFileSync(path.join(__dirname, '../functions/cliContracts.js'), 'utf8');
       assert.ok(/approve:\s*'_handleApproveCommand'/.test(contractsSrc), 'CLI contract should register approve');
       assert.ok(/pending:\s*'_handlePendingDocumentRequests'/.test(contractsSrc), 'CLI contract should register pending');
       assert.ok(/buy:\s*'_handleBuyCommand'/.test(contractsSrc), 'CLI contract should register buy');

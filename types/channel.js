@@ -2007,13 +2007,14 @@ class ChannelSession {
   }
 
   /**
-   * Offer an HTLC (pay for one chunk): moves `amountSats` from our balance
-   * into a pending HTLC and returns the `ChannelCommitment` proposal.
-   * `expireAfter − tip` must be at least {@link Channel.minHtlcExpiryDelta}.
+   * The checks {@link ChannelSession#offerHtlc} runs before it proposes.
+   * Does not change the session, so a swap-in can refuse an amount the
+   * channel cannot hold before it hands out a funding address.
    * @param {object} htlc `{ id?, amountSats, paymentHashHex, blobHashHex?, expireAfter, forwardOf? }`
-   * @returns {object}
+   * @returns {object} the HTLC row that would be proposed
+   * @private
    */
-  offerHtlc (htlc = {}) {
+  assertHtlcOffer (htlc = {}) {
     if (this._state.status !== 'open') throw new Error(`offerHtlc: channel ${this._state.status}`);
     if (this.busy) throw new Error('offerHtlc: channel busy (previous update not yet revoked)');
     const amount = Math.floor(Number(htlc.amountSats) || 0);
@@ -2027,7 +2028,20 @@ class ChannelSession {
     const row = { id, amountSats: amount, paymentHashHex, blobHashHex: htlc.blobHashHex || null, direction: 'offered', expireAfter: heightLock(htlc.expireAfter), forwardOf: htlc.forwardOf || null };
     const htlcs = this._state.htlcs.concat([row]);
     this._checkHtlcPolicy(row, htlcs, this._state.localSats - amount, 'local');
-    return this._propose(htlcs, { localSats: this._state.localSats - amount, remoteSats: this._state.remoteSats }, { extra: { htlc: Object.assign({}, row) }, intent: { kind: 'offer', htlc: Object.assign({}, row) } });
+    return row;
+  }
+
+  /**
+   * Offer an HTLC (pay for one chunk): moves `amountSats` from our balance
+   * into a pending HTLC and returns the `ChannelCommitment` proposal.
+   * `expireAfter − tip` must be at least {@link Channel.minHtlcExpiryDelta}.
+   * @param {object} htlc `{ id?, amountSats, paymentHashHex, blobHashHex?, expireAfter, forwardOf? }`
+   * @returns {object}
+   */
+  offerHtlc (htlc = {}) {
+    const row = this.assertHtlcOffer(htlc);
+    const htlcs = this._state.htlcs.concat([row]);
+    return this._propose(htlcs, { localSats: this._state.localSats - row.amountSats, remoteSats: this._state.remoteSats }, { extra: { htlc: Object.assign({}, row) }, intent: { kind: 'offer', htlc: Object.assign({}, row) } });
   }
 
   /**
