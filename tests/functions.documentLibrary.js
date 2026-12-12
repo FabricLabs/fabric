@@ -122,7 +122,7 @@ describe('Directory market tree', function () {
       store.stage(path.join(base, name));
       const sha = value => crypto.createHash('sha256').update(value).digest('hex');
       assert.strictEqual(store.treeRoot().toString('hex'), sha(sha(name + ':' + sha(bytes))));
-      assert.throws(() => store.stage(base), /into itself/);
+      assert.throws(() => store.stage(base), /contains this filesystem/);
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
     }
@@ -229,6 +229,10 @@ describe('Peer publishLibrary', function () {
     assert.strictEqual(peer.sendDocumentFileToPeer(documentId, 'unpaid', { blobIndex: 0 }), false);
     assert.strictEqual(peer.sendDocumentFileToPeer(documentId, 'buyer', { blobIndex: 1 }), false);
     assert.strictEqual(peer.sendDocumentFileToPeer(documentId, 'buyer', { blobIndex: 0 }), true);
+    const paid = peer.connections.buyer;
+    peer.connections.buyer = { _writeFabric () { return true; } };
+    assert.strictEqual(peer.sendDocumentFileToPeer(documentId, 'buyer', { blobIndex: 0 }), false);
+    peer.connections.buyer = paid;
     assert.strictEqual(frames.length, 2);
     assert.strictEqual(peer._documentRequestNamesBlob(documentId, {}), false);
     assert.strictEqual(peer._documentRequestNamesBlob(documentId, { blobIndex: 0 }), true);

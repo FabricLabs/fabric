@@ -3119,6 +3119,13 @@ class Peer extends Service {
 
     delete this.connections[target];
     delete this.peers[target];
+    if (this._authorizedDocumentKeyReveals) {
+      for (const [key, row] of this._authorizedDocumentKeyReveals) {
+        if (row && (row.connection === socket || row.peerAddress === target)) {
+          this._authorizedDocumentKeyReveals.delete(key);
+        }
+      }
+    }
     if (this._addressToId) delete this._addressToId[target];
     this._unregisterSocketActor(target);
     this._prunePeerBandwidthMaps();
@@ -7055,7 +7062,9 @@ class Peer extends Service {
 
   /**
    * Record that settlement for a disk span was verified for one paying connection.
-   * Another connection that knows the same hash does not receive the bytes.
+   * The grant is that connection object. A later connection at the same address
+   * does not receive the bytes. A span also authorized with
+   * {@link Peer#authorizeSpanDelivery} can still be read by any connection.
    * @param {object} opts
    * @param {string} opts.documentId
    * @param {string} opts.contentHashHex payment hash of the chunk
@@ -7077,7 +7086,9 @@ class Peer extends Service {
       return { ok: false, error: 'settlementId or txid required to authorize key reveal' };
     }
     const span = this._documentSpan(documentId);
+    const connection = opts.peerAddress ? this.connections[opts.peerAddress] : null;
     if (span && !opts.peerAddress) return { ok: false, error: 'peerAddress required for a span settlement' };
+    if (span && !connection) return { ok: false, error: 'paying connection is not open' };
     const key = span
       ? JSON.stringify([documentId, contentHashHex, opts.peerAddress])
       : `${documentId}|${contentHashHex}`;
@@ -7085,6 +7096,7 @@ class Peer extends Service {
       documentId,
       contentHashHex,
       peerAddress: opts.peerAddress || null,
+      connection: connection || null,
       settlementId: settlementId || null,
       txid: txid || null,
       authorizedAt: Date.now()
@@ -7098,6 +7110,36 @@ class Peer extends Service {
 
   _spanDeliveryAuthorized (documentId, blobIndex) {
     return this._authorizedSpanDeliveries.has(`${String(documentId)}|${Math.round(Number(blobIndex))}`);
+  }
+
+  /**
+   * A key-reveal grant for this blob on the connection currently at `peerAddress`.
+   * @param {string} documentId
+   * @param {object} blob
+   * @param {string} peerAddress
+   * @returns {boolean}
+   * @private
+   */
+  _spanRevealAuthorized (documentId, blob, peerAddress) {
+    const hash = String((blob && (blob.contentHash || blob.contentHashHex)) || '').toLowerCase();
+    if (hash.length !== 64) return false;
+    const row = this._authorizedDocumentKeyReveals.get(JSON.stringify([documentId, hash, peerAddress]));
+    const live = peerAddress && this.connections[peerAddress];
+    return !!(row && live && row.connection === live);
+  }
+
+  /**
+   * Priced span bytes go out after a blob settlement or a grant for this connection.
+   * @param {string} documentId
+   * @param {object} blob
+   * @param {string} peerAddress
+   * @returns {boolean}
+   * @private
+   */
+  _spanBlobAuthorized (documentId, blob, peerAddress) {
+    if (!blob) return false;
+    if (this._spanDeliveryAuthorized(documentId, blob.index)) return true;
+    return this._spanRevealAuthorized(documentId, blob, peerAddress);
   }
 
   /**
@@ -7379,11 +7421,7 @@ class Peer extends Service {
     const blobs = Array.isArray(span.blobs) ? span.blobs : [];
     const priced = Math.floor(Number(span.rateSats) || 0) > 0;
     const force = opts.forceReveal === true && this.settings.allowForceDocumentKeyReveal === true;
-    const blobAuthorized = (blob) => {
-      if (this._spanDeliveryAuthorized(documentId, blob.index)) return true;
-      const hash = String(blob.contentHash || blob.contentHashHex || '').toLowerCase();
-      return hash.length === 64 && this._authorizedDocumentKeyReveals.has(JSON.stringify([documentId, hash, peerAddress]));
-    };
+    const blobAuthorized = (blob) => this._spanBlobAuthorized(documentId, blob, peerAddress);
     if (priced && !force && only != null) {
       const asked = blobs.find((blob) => blob && blob.index === only);
       if (!Number.isSafeInteger(opts.blobIndex) || !asked || !blobAuthorized(asked)) return false;
@@ -7759,8 +7797,11 @@ class Peer extends Service {
     if (parsed.routeId) sendOpts.routeId = String(parsed.routeId);
     const span = this._documentSpan(docId);
     const spanIndex = parsed.blobIndex != null ? Math.round(Number(parsed.blobIndex)) : null;
+    const asked = span && spanIndex != null && Array.isArray(span.blobs)
+      ? span.blobs.find((blob) => blob && blob.index === spanIndex)
+      : null;
     if (span && Math.floor(Number(span.rateSats) || 0) > 0 &&
-        (spanIndex == null || !this._spanDeliveryAuthorized(docId, spanIndex))) {
+        (spanIndex == null || !this._spanBlobAuthorized(docId, asked, origin && origin.name))) {
       if (!pendingKey) {
         const pending = this._queuePendingDocumentRequest(docId, origin, parsed);
         pendingKey = pending.key;

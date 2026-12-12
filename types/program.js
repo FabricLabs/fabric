@@ -1970,10 +1970,11 @@ function resultObject (tip, script, program, trace, report) {
     ? report
     : (tip && typeof tip === 'object' && !Buffer.isBuffer(tip) ? tip : {});
   const top = Buffer.isBuffer(tip) ? tip.toString('hex') : null;
-  // A byte on the stack is the result. A discarded check must not keep its `ok`.
-  const ok = Buffer.isBuffer(tip)
+  const tipOk = Buffer.isBuffer(tip)
     ? opcodes().castToBool(tip)
     : !!(tip && tip.ok === true);
+  // A failed verification report stays false. Otherwise ok follows the stack tip.
+  const ok = check.ok === false ? false : tipOk;
   return {
     programHash: program.programHash,
     runCommitmentHex: program.runCommitmentHex({

@@ -109,6 +109,21 @@ describe('@services/bitcoin bitcoind cookie / datadir paths', function () {
     assert.strictEqual(Bitcoin.parentDirNameForCookieProbe('/foo/bar/regtest/.cookie'), 'regtest');
   });
 
+  it('readFreshRpcCookieCredentials ignores a cookie left by the previous process', async function () {
+    const f = path.join(os.tmpdir(), `fabric-cookie-fresh-${process.pid}.cookie`);
+    fs.writeFileSync(f, 'olduser:oldpass', 'utf8');
+    const past = new Date(Date.now() - 60000);
+    fs.utimesSync(f, past, past);
+    try {
+      assert.strictEqual(await Bitcoin.readFreshRpcCookieCredentials(f, Date.now()), null);
+      fs.writeFileSync(f, 'newuser:newpass', 'utf8');
+      const creds = await Bitcoin.readFreshRpcCookieCredentials(f, Date.now() - 5000);
+      assert.deepStrictEqual(creds, { username: 'newuser', password: 'newpass' });
+    } finally {
+      try { fs.unlinkSync(f); } catch { /* ignore */ }
+    }
+  });
+
   it('tryReadRpcCookieFileCredentials reads user:password from a .cookie file', async function () {
     const f = path.join(os.tmpdir(), `fabric-cookie-test-${process.pid}.cookie`);
     fs.writeFileSync(f, 'rpcuser:rpcpass', 'utf8');

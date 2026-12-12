@@ -1822,6 +1822,7 @@ function isolateOnMessage (message, post) {
  * await, which breaks `iife` bundles of anything that reaches this file
  * (`types/service`). Also inlined into the isolate worker source.
  * @returns {object|null}
+ * @private
  */
 function loadWorkerThreads () {
   if (typeof module === 'undefined' || !module || typeof module.require !== 'function') return null;
@@ -2130,8 +2131,12 @@ function verifyMessage (input) {
   if (!inner.ok) throw new Error(inner.error || 'script failed');
   const tip = inner.tip;
   if (tip && typeof tip === 'object' && !Buffer.isBuffer(tip) && tip.op) return tip;
-  return Object.assign({ op: 'OP_VERIFY_MESSAGE', pubkeyOk: false, signature: 'absent' }, inner.report, {
-    ok: Buffer.isBuffer(tip) && castToBool(tip),
+  const tipOk = Buffer.isBuffer(tip) && castToBool(tip);
+  const report = inner.report && typeof inner.report === 'object' ? inner.report : null;
+  // A failed check stays failed. A script with no report follows the stack tip.
+  const ok = report && report.ok === false ? false : tipOk;
+  return Object.assign({ op: 'OP_VERIFY_MESSAGE', pubkeyOk: false, signature: 'absent' }, report, {
+    ok,
     tip
   });
 }

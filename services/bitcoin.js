@@ -330,6 +330,41 @@ class Bitcoin extends Service {
   }
 
   /**
+   * Cookie credentials only when the file was written at or after `sinceMs`.
+   * bitcoind replaces `.cookie` on every start; a file left from the previous
+   * process authenticates as "incorrect password" for the whole startup wait.
+   * A read that races the rewrite returns null so the caller polls again.
+   * @param {string} cookiePath
+   * @param {number} sinceMs
+   * @returns {Promise<{ username: string, password: string }|null>}
+   */
+  static async readFreshRpcCookieCredentials (cookiePath, sinceMs) {
+    if (typeof cookiePath !== 'string' || !cookiePath.trim()) return null;
+    const p = path.normalize(cookiePath.trim());
+    if (p.includes('\0') || p.length > BITCOIN_COOKIE_PATH_MAX_LEN) return null;
+    const since = Number(sinceMs);
+    if (!Number.isFinite(since)) return Bitcoin.tryReadRpcCookieFileCredentials(p);
+    let before;
+    try {
+      before = await fs.promises.stat(p);
+    } catch {
+      return null;
+    }
+    // Two seconds of slack for coarse timestamps. Older than the spawn is the previous process.
+    if (before.mtimeMs + 2000 < since) return null;
+    const creds = await Bitcoin.tryReadRpcCookieFileCredentials(p);
+    if (!creds) return null;
+    let after;
+    try {
+      after = await fs.promises.stat(p);
+    } catch {
+      return null;
+    }
+    if (after.mtimeMs !== before.mtimeMs || after.size !== before.size) return null;
+    return creds;
+  }
+
+  /**
    * `.cookie` path under a resolved bitcoind datadir root for the given Fabric network.
    * @param {string} datadirRoot Absolute or project-relative resolved datadir (Core {@code -datadir} value).
    * @param {string} network
@@ -3318,8 +3353,9 @@ class Bitcoin extends Service {
         params.push(...this.settings.bitcoinExtraParams);
       }
 
-      // Spawn process
+      // Spawn process. Cookie files from the previous process are older than this.
       if (this.settings.debug) this.emit('debug', '[FABRIC:BITCOIN] Spawning bitcoind process...');
+      const spawnedAt = Date.now();
       const child = children.spawn('bitcoind', params);
 
       // Store the child process reference
@@ -3433,11 +3469,11 @@ class Bitcoin extends Service {
           throw new Error(`[FABRIC:BITCOIN] Invalid or unsafe datadir for cookie auth: ${datadir}`);
         }
         const cookiePath = Bitcoin.cookiePathForBitcoind(datadirRoot, this.settings.network);
-        const cookieTimeoutMs = 15000;
+        const cookieTimeoutMs = 60000;
         const cookiePollMs = 100;
         const cookieDeadline = Date.now() + cookieTimeoutMs;
         while (Date.now() < cookieDeadline) {
-          const creds = await Bitcoin.tryReadRpcCookieFileCredentials(cookiePath);
+          const creds = await Bitcoin.readFreshRpcCookieCredentials(cookiePath, spawnedAt);
           if (creds) {
             this.settings.username = creds.username;
             this.settings.password = creds.password;

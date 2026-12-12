@@ -777,6 +777,14 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
     }), /use open/);
     const caller = B.book.sessionFor(A.p.pub);
     const before = caller.balances.localSats;
+    assert.throws(() => A.book.swapIn({
+      counterparty: B.p.pub,
+      amountSats: 25000,
+      paymentHashHex,
+      channelExpireAfter: 2000,
+      refundLockHeight: 4000
+    }), /insufficient local balance/);
+    assert.strictEqual(A.book.sessionFor(B.p.pub).busy, false);
     const swap = A.book.swapIn({
       counterparty: B.p.pub,
       amountSats: amount,
@@ -814,6 +822,10 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
     A.book._confirmations = confirmed;
     assert.throws(() => A.book.confirmSwapIn(swap, fundedHex), /not confirmed/);
     A.book.setConfirmations(tx.getId(), 1);
+    A.book._persist = () => { throw new Error('disk'); };
+    assert.throws(() => A.book.confirmSwapIn(swap, tx.toHex()), /disk/);
+    assert.strictEqual(A.book.sessionFor(B.p.pub).busy, true);
+    A.book._persist = null;
     A.book.confirmSwapIn(swap, tx.toHex());
     pump();
     const fulfill = caller.fulfillHtlc(caller.state.htlcs[0].id, preimage.toString('hex'));

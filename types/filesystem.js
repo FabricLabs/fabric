@@ -685,7 +685,7 @@ class Filesystem extends Store {
       const from = fs.realpathSync(resolved);
       const relative = path.relative(from, path.resolve(this.path, rel));
       if (stat.isDirectory() && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) {
-        throw new Error('cannot copy a directory into itself');
+        throw new Error('refusing to copy a directory that contains this filesystem');
       }
       this._copyRaw(resolved, rel);
     }

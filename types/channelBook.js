@@ -677,6 +677,7 @@ open (opts = {}) {
       });
     }
     const offer = { amountSats, paymentHashHex, expireAfter: channelExpire };
+    if (opts.publish === false) session.assertHtlcOffer(offer);
     const onchain = new Htlc({
       network: this.network,
       minimumFundingSats: opts.publish === false ? amountSats : 0,
@@ -732,13 +733,17 @@ open (opts = {}) {
       publish: false
     });
     if (opts.fundedTxHex) {
+      const session = this._openSession(prepared.counterparty);
+      const hadPending = !!(session.state && session.state.pending);
       try {
         this.confirmSwapIn(prepared, opts.fundedTxHex);
       } catch (err) {
-        // A failed check must not leave a proposal pending, or the channel
-        // stays busy and the caller never received the descriptor to retry.
-        const session = this._openSession(prepared.counterparty);
-        if (session.state && session.state.pending) session._rollback();
+        // Roll back only a proposal this call created. One that was already
+        // pending stays, and a failed check must not leave this swap's offer up.
+        if (!hadPending && session.state && session.state.pending) {
+          session._rollback();
+          prepared.body = null;
+        }
         throw err;
       }
     }
@@ -751,7 +756,7 @@ open (opts = {}) {
    * source reports that txid confirmed. A parsed hex is not enough: the
    * counterparty already knows the preimage, so the channel update waits
    * for that payment to be seen.
-   * @param {Object} prepared result of {@link ChannelBook#swapIn}
+   * @param {Object} prepared the original descriptor object returned by {@link ChannelBook#swapIn}. A copy, or a descriptor restored after restart, is not prepared.
    * @param {string} fundedTxHex
    * @returns {Object} the same descriptor
    */
@@ -792,9 +797,9 @@ open (opts = {}) {
     }
     if (session !== pending.session) throw new Error('ChannelBook: prepared channel changed');
     if (pending.contractClock != null) Actor.assertContractClock({ machineClock: pending.contractClock, channelNumber: session.number + 1 });
-    prepared.body = session.offerHtlc(pending.offer);
-    this._preparedSwapIns.delete(prepared);
+    if (!prepared.body) prepared.body = session.offerHtlc(pending.offer);
     this.publish(prepared.body, session);
+    this._preparedSwapIns.delete(prepared);
     if (session.state.outbox) session.state.outbox.hold = false;
     return prepared;
   }

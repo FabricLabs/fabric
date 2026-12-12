@@ -1136,13 +1136,6 @@ hashes to that blob hash, and yet it does not open. Anyone can run it.</p>
 <dd></dd>
 <dt><a href="#assertStepsAllowed">assertStepsAllowed(allowList, steps)</a> ⇒ <code>Object</code> | <code>Object</code></dt>
 <dd></dd>
-<dt><a href="#loadWorkerThreads">loadWorkerThreads()</a> ⇒ <code>object</code> | <code>null</code></dt>
-<dd><p>Node <code>worker_threads</code>, or null outside Node. Loaded through
-<code>module.require</code> with a variable name so browser bundlers (esbuild,
-webpack) do not follow it: their <code>worker_threads</code> polyfills use top-level
-await, which breaks <code>iife</code> bundles of anything that reaches this file
-(<code>types/service</code>). Also inlined into the isolate worker source.</p>
-</dd>
 <dt><a href="#commitmentKey">commitmentKey([opts])</a> ⇒ <code><a href="#Key">Key</a></code> | <code>Object</code> | <code>null</code></dt>
 <dd><p>Key for a run commitment. A Machine&#39;s generated key is not used unless the
 caller configured one. No key leaves the transaction unsigned.</p>
@@ -9566,7 +9559,7 @@ for that payment to be seen.
 
 | Param | Type | Description |
 | --- | --- | --- |
-| prepared | <code>Object</code> | result of [swapIn](#ChannelBook+swapIn) |
+| prepared | <code>Object</code> | the original descriptor object returned by [swapIn](#ChannelBook+swapIn). A copy, or a descriptor restored after restart, is not prepared. |
 | fundedTxHex | <code>string</code> |  |
 
 <a name="ChannelBook+swapOut"></a>
@@ -9985,7 +9978,7 @@ for that payment to be seen.
 
 | Param | Type | Description |
 | --- | --- | --- |
-| prepared | <code>Object</code> | result of [swapIn](#ChannelBook+swapIn) |
+| prepared | <code>Object</code> | the original descriptor object returned by [swapIn](#ChannelBook+swapIn). A copy, or a descriptor restored after restart, is not prepared. |
 | fundedTxHex | <code>string</code> |  |
 
 <a name="ChannelBook+swapOut"></a>
@@ -21900,7 +21893,9 @@ Plaintext span bytes stay on disk until this runs.
 
 ### peer.authorizeDocumentKeyReveal(opts) ⇒ <code>Object</code>
 Record that settlement for a disk span was verified for one paying connection.
-Another connection that knows the same hash does not receive the bytes.
+The grant is that connection object. A later connection at the same address
+does not receive the bytes. A span also authorized with
+[authorizeSpanDelivery](#Peer+authorizeSpanDelivery) can still be read by any connection.
 
 **Kind**: instance method of [<code>Peer</code>](#Peer)  
 
@@ -23986,7 +23981,9 @@ Plaintext span bytes stay on disk until this runs.
 
 ### peer.authorizeDocumentKeyReveal(opts) ⇒ <code>Object</code>
 Record that settlement for a disk span was verified for one paying connection.
-Another connection that knows the same hash does not receive the bytes.
+The grant is that connection object. A later connection at the same address
+does not receive the bytes. A span also authorized with
+[authorizeSpanDelivery](#Peer+authorizeSpanDelivery) can still be read by any connection.
 
 **Kind**: instance method of [<code>Peer</code>](#Peer)  
 
@@ -29714,6 +29711,7 @@ Manages interaction with the Bitcoin network.
         * [.resolveBitcoinDatadirForLocalAccess(datadir)](#Bitcoin.resolveBitcoinDatadirForLocalAccess) ⇒ <code>string</code> \| <code>null</code>
         * [.resolveBitcoinCookieFileForLocalRead(filePath)](#Bitcoin.resolveBitcoinCookieFileForLocalRead) ⇒ <code>string</code> \| <code>null</code>
         * [.tryReadRpcCookieFileCredentials(cookiePath)](#Bitcoin.tryReadRpcCookieFileCredentials) ⇒ <code>Promise.&lt;({username: string, password: string}\|null)&gt;</code>
+        * [.readFreshRpcCookieCredentials(cookiePath, sinceMs)](#Bitcoin.readFreshRpcCookieCredentials) ⇒ <code>Promise.&lt;({username: string, password: string}\|null)&gt;</code>
         * [.cookiePathForBitcoind(datadirRoot, network)](#Bitcoin.cookiePathForBitcoind) ⇒ <code>string</code>
         * [.cookiePathForChainSubtree(datadirRoot, chainSubdir)](#Bitcoin.cookiePathForChainSubtree) ⇒ <code>string</code>
         * [.defaultStoresRelativeDirsForProbe(network, [constraints])](#Bitcoin.defaultStoresRelativeDirsForProbe) ⇒ <code>Array.&lt;string&gt;</code>
@@ -30479,6 +30477,21 @@ Read Bitcoin Core {@code .cookie} (user:password) using async I/O. Path must alr
 | Param | Type |
 | --- | --- |
 | cookiePath | <code>string</code> | 
+
+<a name="Bitcoin.readFreshRpcCookieCredentials"></a>
+
+### Bitcoin.readFreshRpcCookieCredentials(cookiePath, sinceMs) ⇒ <code>Promise.&lt;({username: string, password: string}\|null)&gt;</code>
+Cookie credentials only when the file was written at or after `sinceMs`.
+bitcoind replaces `.cookie` on every start; a file left from the previous
+process authenticates as "incorrect password" for the whole startup wait.
+A read that races the rewrite returns null so the caller polls again.
+
+**Kind**: static method of [<code>Bitcoin</code>](#Bitcoin)  
+
+| Param | Type |
+| --- | --- |
+| cookiePath | <code>string</code> | 
+| sinceMs | <code>number</code> | 
 
 <a name="Bitcoin.cookiePathForBitcoind"></a>
 
@@ -34941,16 +34954,6 @@ Read `primitives.opcodes` (or top-level `opcodes`) from a genesis / ARC / Progra
 | allowList | <code>Array.&lt;string&gt;</code> | 
 | steps | <code>Iterable.&lt;\*&gt;</code> | 
 
-<a name="loadWorkerThreads"></a>
-
-## loadWorkerThreads() ⇒ <code>object</code> \| <code>null</code>
-Node `worker_threads`, or null outside Node. Loaded through
-`module.require` with a variable name so browser bundlers (esbuild,
-webpack) do not follow it: their `worker_threads` polyfills use top-level
-await, which breaks `iife` bundles of anything that reaches this file
-(`types/service`). Also inlined into the isolate worker source.
-
-**Kind**: global function  
 <a name="commitmentKey"></a>
 
 ## commitmentKey([opts]) ⇒ [<code>Key</code>](#Key) \| <code>Object</code> \| <code>null</code>
