@@ -1031,3 +1031,21 @@ describe('@fabric/core functions/documentRevisions', function () {
     assert.strictEqual(revisions.parseDocumentContractFrame(unrelated.toBuffer()).ok, false);
   });
 });
+
+describe('discovery seals', function () {
+  it('refuses a blob index past the document cap', function () {
+    const { signerFromPriv32 } = require('../types/htlc');
+    const { MAX_DOCUMENT_BLOBS } = require('../constants');
+    const sender = crypto.randomBytes(32);
+    const recipient = Buffer.from(signerFromPriv32(crypto.randomBytes(32)).publicKey).toString('hex');
+    const sealed = Document.sealDiscovery({
+      senderPrivateKey: sender,
+      recipientPubkey: recipient,
+      documentId: 'doc-1',
+      blobIndex: MAX_DOCUMENT_BLOBS
+    });
+    const opened = Document.openDiscovery({ token: sealed.token, privateKey: sender });
+    assert.strictEqual(opened.ok, false);
+    assert.match(opened.error, /blobIndex/);
+  });
+});

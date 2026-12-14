@@ -336,9 +336,9 @@ class Bitcoin extends Service {
    * @returns {Promise<{ mtimeMs: number, size: number, hash: string }|null>}
    */
   static async snapshotRpcCookie (cookiePath) {
-    if (typeof cookiePath !== 'string' || !cookiePath.trim()) return null;
-    const p = path.normalize(cookiePath.trim());
-    if (p.includes('\0') || p.length > BITCOIN_COOKIE_PATH_MAX_LEN) return null;
+    const rawPath = typeof cookiePath === 'string' ? cookiePath : '';
+    if (!rawPath.trim() || rawPath.includes('\0') || rawPath.length > BITCOIN_COOKIE_PATH_MAX_LEN) return null;
+    const p = path.normalize(rawPath.trim());
     let stat;
     try {
       stat = await fs.promises.stat(p);
@@ -371,9 +371,9 @@ class Bitcoin extends Service {
    * @returns {Promise<{ username: string, password: string }|null>}
    */
   static async readFreshRpcCookieCredentials (cookiePath, sinceMs, previous) {
-    if (typeof cookiePath !== 'string' || !cookiePath.trim()) return null;
-    const p = path.normalize(cookiePath.trim());
-    if (p.includes('\0') || p.length > BITCOIN_COOKIE_PATH_MAX_LEN) return null;
+    const rawPath = typeof cookiePath === 'string' ? cookiePath : '';
+    if (!rawPath.trim() || rawPath.includes('\0') || rawPath.length > BITCOIN_COOKIE_PATH_MAX_LEN) return null;
+    const p = path.normalize(rawPath.trim());
     const since = Number(sinceMs);
     if (!Number.isFinite(since)) return Bitcoin.tryReadRpcCookieFileCredentials(p);
     let before;

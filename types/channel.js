@@ -2030,6 +2030,9 @@ class ChannelSession {
     this._checkHtlcPolicy(row, htlcs, this._state.localSats - amount, 'local');
     const s = this._state;
     const fee = s.feerate ? this._feeFor(s.feerate, htlcs.length) : s.feeSats;
+    if (fee > s.policy.maxCommitFeeSats && fee !== s.feeSats) {
+      throw new Error(`commitment fee ${fee} above maxCommitFeeSats ${s.policy.maxCommitFeeSats}`);
+    }
     if (!s.feerate && htlcs.length > s.htlcs.length && fee < Channel.commitmentFeeSats(s.policy.minFeerate, htlcs.length)) {
       throw new Error(`commitment fee ${fee} below ${s.policy.minFeerate} sat/vB for ${htlcs.length} HTLCs (raise it with updateFee)`);
     }
@@ -2185,9 +2188,11 @@ class ChannelSession {
    * abandon our unanswered proposal (lost a simultaneous-proposal
    * tie-break): restore the last countersigned state and queue the intent for
    * {@link ChannelSession#repropose}.
+   * @param {Object} [opts]
+   * @param {boolean} [opts.replay=true] queue the abandoned intent for {@link ChannelSession#repropose}
    * @private
    */
-  _rollback () {
+  _rollback (opts = {}) {
     const s = this._state;
     const r = s.rollback;
     if (!r || !s.pending) throw new Error('rollback: no proposal to roll back');
@@ -2204,7 +2209,7 @@ class ChannelSession {
     s.remoteSig = s.lastSigned && s.lastSigned.number === r.number ? s.lastSigned.sig : null;
     this._localCommitment = this._buildLocal(s.htlcs, s.number, r, r.feeSats);
     this._rememberLocal(this._localCommitment);
-    if (s.intent) s.rolledBack.push(s.intent);
+    if (s.intent && opts.replay !== false) s.rolledBack.push(s.intent);
     s.rollback = null;
     s.intent = null;
     s.outbox.update = null;

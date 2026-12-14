@@ -741,7 +741,7 @@ open (opts = {}) {
         // Roll back only a proposal this call created. One that was already
         // pending stays, and a failed check must not leave this swap's offer up.
         if (!hadPending && session.state && session.state.pending) {
-          session._rollback();
+          session._rollback({ replay: false });
           prepared.body = null;
         }
       };

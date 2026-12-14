@@ -238,4 +238,35 @@ describe('Peer publishLibrary', function () {
     assert.strictEqual(peer._documentRequestNamesBlob(documentId, { blobIndex: 0 }), true);
     assert.ok(readLibraryBlob(span, 0).equals(Buffer.from('hello fa')));
   });
+
+  it('drops a key-reveal grant when that connection closes', function () {
+    const dir = tempDir();
+    const file = path.join(dir, 'note.txt');
+    fs.writeFileSync(file, 'hello fabric market');
+    const library = indexPath(file, { directoryName: 'note', chunkBytes: 8, rateSats: HTLC_MINIMUM_SATS });
+    const peer = new Peer(offlinePeerSettings());
+    peer.publishLibrary(library);
+    const documentId = library.directory.children[0].documentId;
+    const span = peer._documentSpan(documentId);
+    const hash = 'cd'.repeat(32);
+    assert.strictEqual(peer.authorizeDocumentKeyReveal({ documentId, contentHashHex: 'zz' }).ok, false);
+    assert.strictEqual(peer.authorizeDocumentKeyReveal({ documentId, contentHashHex: hash }).ok, false);
+    for (let i = 0; i < 4096; i++) {
+      assert.strictEqual(peer.authorizeDocumentKeyReveal({
+        documentId: 'extra-' + i,
+        contentHashHex: hash,
+        settlementId: 's'
+      }).ok, true);
+    }
+    const socket = { _writeFabric () { return true; } };
+    peer.connections.buyer = socket;
+    assert.ok(peer.authorizeDocumentKeyReveal({
+      documentId, contentHashHex: span.blobs[0].contentHash, peerAddress: 'buyer', settlementId: 'settled'
+    }).ok);
+    assert.strictEqual(peer._authorizedDocumentKeyReveals.size, 4096);
+    peer._destroyFabric(socket, 'buyer');
+    assert.strictEqual(peer._authorizedDocumentKeyReveals.has(JSON.stringify([
+      documentId, String(span.blobs[0].contentHash).toLowerCase(), 'buyer'
+    ])), false);
+  });
 });
