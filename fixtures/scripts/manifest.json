@@ -1,0 +1,240 @@
+{
+  "description": "Common Bitcoin programs as .script fixtures. input, when present, is the scriptSig run ahead of the program, the way Bitcoin runs a spend. completed means the script did not abort. accepts means it left a true value on the stack. An empty signature makes OP_CHECKSIG push false.",
+  "programs": [
+    {
+      "id": "op-true",
+      "file": "op-true.script",
+      "summary": "OP_TRUE leaves the true byte. Anyone-can-spend shape.",
+      "asm": "OP_1",
+      "completed": true,
+      "accepts": true,
+      "top": "01"
+    },
+    {
+      "id": "op-false",
+      "file": "op-false.script",
+      "summary": "OP_FALSE is OP_0, the empty vector, which is false.",
+      "asm": "OP_0",
+      "completed": true,
+      "accepts": false,
+      "top": ""
+    },
+    {
+      "id": "verify-true",
+      "file": "verify-true.script",
+      "summary": "OP_VERIFY consumes a true value and leaves the stack empty, so the script does not accept.",
+      "asm": "OP_1 OP_VERIFY",
+      "completed": true,
+      "accepts": false,
+      "top": null
+    },
+    {
+      "id": "verify-false",
+      "file": "verify-false.script",
+      "summary": "OP_VERIFY of false aborts the script.",
+      "asm": "OP_0 OP_VERIFY",
+      "completed": false,
+      "accepts": false,
+      "top": null
+    },
+    {
+      "id": "one-equals-true",
+      "file": "one-equals-true.script",
+      "summary": "Script number 1 and OP_TRUE are the same byte.",
+      "asm": "OP_1 OP_1 OP_EQUAL",
+      "completed": true,
+      "accepts": true,
+      "top": "01"
+    },
+    {
+      "id": "zero-equals-false",
+      "file": "zero-equals-false.script",
+      "summary": "Script number 0 and OP_FALSE are both the empty vector.",
+      "asm": "OP_0 OP_0 OP_EQUAL",
+      "completed": true,
+      "accepts": true,
+      "top": "01"
+    },
+    {
+      "id": "equal-mismatch",
+      "file": "equal-mismatch.script",
+      "summary": "OP_EQUAL of 1 and 2 pushes false and does not abort.",
+      "asm": "OP_1 OP_2 OP_EQUAL",
+      "completed": true,
+      "accepts": false,
+      "top": ""
+    },
+    {
+      "id": "equalverify-ok",
+      "file": "equalverify-ok.script",
+      "summary": "OP_EQUALVERIFY of equal values, then a true left on the stack.",
+      "asm": "OP_1 OP_1 OP_EQUALVERIFY OP_1",
+      "completed": true,
+      "accepts": true,
+      "top": "01"
+    },
+    {
+      "id": "equalverify-fail",
+      "file": "equalverify-fail.script",
+      "summary": "OP_EQUALVERIFY aborts when the values differ.",
+      "asm": "OP_1 OP_2 OP_EQUALVERIFY",
+      "completed": false,
+      "accepts": false,
+      "top": null
+    },
+    {
+      "id": "sha256-abc",
+      "file": "sha256-abc.script",
+      "summary": "SHA256 hashlock opened by the preimage abc.",
+      "asm": "616263 OP_SHA256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad OP_EQUAL",
+      "completed": true,
+      "accepts": true,
+      "top": "01"
+    },
+    {
+      "id": "sha256-mismatch",
+      "file": "sha256-mismatch.script",
+      "summary": "SHA256 hashlock rejects a different preimage.",
+      "asm": "616264 OP_SHA256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad OP_EQUAL",
+      "completed": true,
+      "accepts": false,
+      "top": ""
+    },
+    {
+      "id": "hash160-pubkey",
+      "file": "hash160-pubkey.script",
+      "summary": "HASH160 of a compressed pubkey matches the P2PKH hash.",
+      "asm": "022e3cfdaef1e09b1619c023200fd099b481b9e9e4eafaa41d1f2ef5d87c49b3b5 OP_HASH160 8a0aa2dda7fa093fd8f10ff87305942135be44b7 OP_EQUAL",
+      "completed": true,
+      "accepts": true,
+      "top": "01"
+    },
+    {
+      "id": "negative-zero",
+      "file": "negative-zero.script",
+      "summary": "The byte 0x80 is negative zero, so OP_IF takes the else branch.",
+      "asm": "80 OP_IF OP_1 OP_ELSE OP_2 OP_ENDIF",
+      "completed": true,
+      "accepts": true,
+      "top": "02"
+    },
+    {
+      "id": "zero-byte",
+      "file": "zero-byte.script",
+      "summary": "A single 0x00 byte is false, so OP_IF takes the else branch.",
+      "asm": "00 OP_IF OP_1 OP_ELSE OP_2 OP_ENDIF",
+      "completed": true,
+      "accepts": true,
+      "top": "02"
+    },
+    {
+      "id": "negative-one",
+      "file": "negative-one.script",
+      "summary": "OP_1NEGATE (0x81) is true, so OP_IF takes the first branch.",
+      "asm": "OP_1NEGATE OP_IF OP_1 OP_ELSE OP_2 OP_ENDIF",
+      "completed": true,
+      "accepts": true,
+      "top": "01"
+    },
+    {
+      "id": "if-taken",
+      "file": "if-taken.script",
+      "summary": "OP_IF of true executes the first branch.",
+      "asm": "OP_1 OP_IF OP_1 OP_ELSE OP_2 OP_ENDIF",
+      "completed": true,
+      "accepts": true,
+      "top": "01"
+    },
+    {
+      "id": "if-untaken",
+      "file": "if-untaken.script",
+      "summary": "OP_IF of false executes the else branch.",
+      "asm": "OP_0 OP_IF OP_1 OP_ELSE OP_2 OP_ENDIF",
+      "completed": true,
+      "accepts": true,
+      "top": "02"
+    },
+    {
+      "id": "nested-if",
+      "file": "nested-if.script",
+      "summary": "Outer true, inner false, so the inner else runs.",
+      "asm": "OP_1 OP_IF OP_0 OP_IF OP_1 OP_ELSE OP_2 OP_ENDIF OP_ELSE OP_3 OP_ENDIF",
+      "completed": true,
+      "accepts": true,
+      "top": "02"
+    },
+    {
+      "id": "dup-drop",
+      "file": "dup-drop.script",
+      "summary": "OP_DUP then OP_DROP restores the original item.",
+      "asm": "OP_1 OP_DUP OP_DROP OP_1 OP_EQUAL",
+      "completed": true,
+      "accepts": true,
+      "top": "01"
+    },
+    {
+      "id": "p2pk-empty-sig",
+      "file": "p2pk.script",
+      "summary": "P2PK with an empty signature. OP_CHECKSIG pushes false and does not abort.",
+      "input": ["OP_FALSE"],
+      "asm": "022e3cfdaef1e09b1619c023200fd099b481b9e9e4eafaa41d1f2ef5d87c49b3b5 OP_CHECKSIG",
+      "completed": true,
+      "accepts": false,
+      "top": ""
+    },
+    {
+      "id": "p2pk-bad-sig",
+      "file": "p2pk.script",
+      "summary": "P2PK with a 64-byte signature that does not verify. The script still completes and leaves false.",
+      "input": ["OP_PUSH 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"],
+      "asm": "022e3cfdaef1e09b1619c023200fd099b481b9e9e4eafaa41d1f2ef5d87c49b3b5 OP_CHECKSIG",
+      "completed": true,
+      "accepts": false,
+      "top": ""
+    },
+    {
+      "id": "p2pkh-empty-sig",
+      "file": "p2pkh.script",
+      "summary": "P2PKH scriptPubKey. The pubkey hash matches, then an empty signature makes OP_CHECKSIG push false.",
+      "input": [
+        "OP_FALSE",
+        "OP_PUSH 022e3cfdaef1e09b1619c023200fd099b481b9e9e4eafaa41d1f2ef5d87c49b3b5"
+      ],
+      "asm": "OP_DUP OP_HASH160 8a0aa2dda7fa093fd8f10ff87305942135be44b7 OP_EQUALVERIFY OP_CHECKSIG",
+      "completed": true,
+      "accepts": false,
+      "top": ""
+    },
+    {
+      "id": "p2pkh-bad-hash",
+      "file": "p2pkh-bad-hash.script",
+      "summary": "P2PKH rejects a pubkey whose HASH160 is not the one in the program.",
+      "input": [
+        "OP_FALSE",
+        "OP_PUSH 022e3cfdaef1e09b1619c023200fd099b481b9e9e4eafaa41d1f2ef5d87c49b3b5"
+      ],
+      "asm": "OP_DUP OP_HASH160 0000000000000000000000000000000000000000 OP_EQUALVERIFY OP_CHECKSIG",
+      "completed": false,
+      "accepts": false,
+      "top": null
+    },
+    {
+      "id": "htlc-claim",
+      "file": "htlc-claim.script",
+      "summary": "Hashlock claim branch: the preimage opens SHA256, then a true is left on the stack.",
+      "asm": "OP_1 OP_IF 616263 OP_SHA256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad OP_EQUALVERIFY OP_1 OP_ELSE OP_0 OP_ENDIF",
+      "completed": true,
+      "accepts": true,
+      "top": "01"
+    },
+    {
+      "id": "htlc-refund",
+      "file": "htlc-refund.script",
+      "summary": "Refund branch of an IF/ELSE script. The else arm leaves true.",
+      "asm": "OP_0 OP_IF OP_0 OP_ELSE OP_1 OP_ENDIF",
+      "completed": true,
+      "accepts": true,
+      "top": "01"
+    }
+  ]
+}

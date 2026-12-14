@@ -105,7 +105,7 @@ describe('@fabric/core Peer gossip / peering / integrity edges', function () {
       const author = new Key();
       for (let i = 0; i < 3; i++) {
         const object = {
-          host: `10.4.4.${i}`,
+          host: `198.51.100.${i}`,
           port: 7777,
           transport: 'fabric',
           peeringHop: 5
@@ -143,7 +143,7 @@ describe('@fabric/core Peer gossip / peering / integrity edges', function () {
       const peer = offlinePeer({ peering: { maxCandidates: 8 } });
       peer.relayFrom = function () {};
       const author = new Key();
-      const object = { host: '10.1.1.1', port: 1111, transport: 'fabric' };
+      const object = { host: '198.51.100.11', port: 1111, transport: 'fabric' };
       for (let i = 0; i < 3; i++) {
         const wire = Message.fromVector(['P2P_PEERING_OFFER', JSON.stringify({
           ...object,
@@ -157,7 +157,7 @@ describe('@fabric/core Peer gossip / peering / integrity edges', function () {
         );
       }
       assert.strictEqual(peer.candidates.length, 1);
-      assert.strictEqual(peer.candidates[0].host, '10.1.1.1');
+      assert.strictEqual(peer.candidates[0].host, '198.51.100.11');
     });
 
     it('ignores offers missing host or port for candidate queue', function () {

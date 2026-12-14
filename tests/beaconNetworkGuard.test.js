@@ -11,8 +11,8 @@ const {
   resetBeaconNetworkStores,
   ensureBeaconNetworkBinding,
   hasBeaconOrSidechainData
-} = require('../functions/beaconNetworkGuard');
-const { SIDECHAIN_STATE_PATH } = require('../functions/sidechainState');
+} = require('../types/beacon').networkGuard;
+const { SIDECHAIN_STATE_PATH } = require('../types/chain').sidechain;
 
 function memoryFs (seed = {}) {
   const data = Object.assign(Object.create(null), seed);

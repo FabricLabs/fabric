@@ -42,8 +42,8 @@ function sha256Hex (buf) {
 }
 
 /**
- * @classdesc Local registry of {@link ChannelSession}s for a host (Hub,
- * GoonCitizen, Passport): looks a channel up by counterparty, routes inbound
+ * @classdesc Local registry of {@link ChannelSession}s. Looks a channel up by
+ * counterparty, routes inbound
  * `Channel*` `CONTRACT_MESSAGE` bodies to the right session, forwards
  * multi-hop HTLCs, ticks sessions on new chain tips, and returns the bodies
  * and on-chain actions the host must handle. Shape expected by the market
@@ -105,6 +105,12 @@ class ChannelBook extends Book {
     this._publish = typeof opts.publish === 'function' ? opts.publish : null;
     this._persist = typeof opts.persist === 'function' ? opts.persist : null;
     this._preimageFor = typeof opts.preimageFor === 'function' ? opts.preimageFor : null;
+    // Where our balance is paid on a counterparty's commitment for channels
+    // we accept: a string, or `({ remotePubkey, channelId, capacitySats }) → string`.
+    // Never taken from the opener's message.
+    this._payoutAddress = typeof opts.payoutAddress === 'function'
+      ? opts.payoutAddress
+      : (opts.payoutAddress ? () => String(opts.payoutAddress) : null);
     this.policy = Object.assign({}, opts.policy || {});
     this.feerate = Math.max(1, Math.floor(Number(opts.feerate) || 1));
     this.forwardPolicy = Object.assign({ feeSats: 1, cltvDelta: CHANNEL_DEFAULTS.minCltvDelta }, opts.forwardPolicy || {});
@@ -245,12 +251,16 @@ class ChannelBook extends Book {
    * @private
    */
   _autoFulfil (session) {
-    const ready = !session.busy && session.status === 'open';
+    // A preimage released while the counterparty holds an unrevoked
+    // tie-break alternate could be kept with the HTLC dropped (P3): then
+    // only learn preimages (so the watchdog can still claim on chain).
+    const blocked = session.hasUnrevokedAlternate();
+    const ready = !blocked && !session.busy && session.status === 'open';
     for (const h of session.state.htlcs) {
       if (h.direction !== 'received') continue;
       const pre = session.preimageFor(h.paymentHashHex) || this.preimageFor(h.paymentHashHex, h);
       if (!pre) continue;
-      if (!session.canFulfil(h)) { session.learnPreimage(h.paymentHashHex, pre); continue; }
+      if (blocked || !session.canFulfil(h)) { session.learnPreimage(h.paymentHashHex, pre); continue; }
       if (!ready) continue;
       try {
         const body = session.fulfillHtlc(h.id, pre);
@@ -323,14 +333,16 @@ add (session, aliases = []) {
    * @param {object|object[]} body
    * @param {ChannelSession} [session]
    */
-  publish (body, session = null) {
+  publish (body, session = null, opts = {}) {
     if (!body) return;
-    if (Array.isArray(body)) { for (const b of body) this.publish(b, session); return; }
+    if (Array.isArray(body)) { for (const b of body) this.publish(b, session, opts); return; }
     const send = () => { if (this._publish) this._publish(body, session); };
     if (this._persist && session) {
       const persisted = this._persist(session, body);
       if (persisted && typeof persisted.then === 'function') {
-        persisted.then(send, (e) => { if (this.listenerCount('error')) this.emit('error', e); });
+        const done = persisted.then(send);
+        if (opts.wait) return done;
+        done.then(null, (e) => { if (this.listenerCount('error')) this.emit('error', e); });
         return;
       }
     }
@@ -397,6 +409,14 @@ open (opts = {}) {
     if (funder && this.peers.get(funder)) return null;
       if (!this._confirmations) throw new Error('ChannelBook: inbound ChannelOpen needs a confirmations source (confirmations option)');
       if (!f.fundingTxid) throw new Error('ChannelBook: inbound ChannelOpen without a funding outpoint');
+      let payout = null;
+      try {
+        payout = this._payoutAddress ? this._payoutAddress({ remotePubkey: String(f.localPubkey || ''), channelId: String(body.channelId || ''), capacitySats: f.capacitySats }) : null;
+      } catch (_) { payout = null; }
+      if (!payout) {
+        this.emit('warning', 'ChannelBook: inbound ChannelOpen refused — no payoutAddress configured');
+        return null;
+      }
       const funding = Channel.buildFunding({ network: f.network, localPubkey: this.localPubkey, remotePubkey: f.localPubkey, expireAfter: f.expireAfter, capacitySats: f.capacitySats, toSelfDelay: f.toSelfDelay, funder: f.funder === f.localPubkey ? 'remote' : 'local', fundingTxid: f.fundingTxid, fundingVout: f.fundingVout });
       session = new ChannelSession(Object.assign({
         funding,
@@ -404,7 +424,7 @@ open (opts = {}) {
         localPrivateKey: this.localPrivateKey,
         localSats: Number(body.remoteSats) || 0,
         remoteSats: Number(body.localSats) || 0,
-        localAddress: body.remoteAddress,
+        localAddress: String(payout),
         remoteAddress: body.localAddress,
         feeSats: body.feeSats,
         feerate: body.feerate,
@@ -413,7 +433,6 @@ open (opts = {}) {
       if (session.channelId !== String(body.channelId)) return null;
       fresh = true;
     }
-    const wasBusy = session.busy;
     const settledBefore = session.state.settled.length;
     // Validate first: a fresh session is registered only once its opening
     // body verified, so a malformed `ChannelOpen` cannot park a dead entry
@@ -431,7 +450,10 @@ open (opts = {}) {
     // A received HTLC becomes irrevocably committed once the round that
     // added it has completed on both sides (`busy` cleared).
     if (!session.busy) {
-      if (wasBusy) {
+      // Announced once final: every earlier state revoked and no unrevoked
+      // tie-break alternate (checked on every idle ingest, not only at the
+      // end of a round, so a cleared alternate releases them).
+      if (!session.hasUnrevokedAlternate()) {
         for (const h of session.state.htlcs) {
           const key = `${session.channelId}:${h.id}`;
           if (h.direction !== 'received' || this._announced.has(key)) continue;
@@ -455,7 +477,7 @@ open (opts = {}) {
   _announceTransfers (session) {
     const s = session.state;
     for (const t of s.transfers || []) {
-      if (t.direction !== 'received' || s.remoteRevokedThrough < t.number - 1) continue;
+      if (t.direction !== 'received' || !session.isFinal(t.number)) continue;
       const key = `transfer:${session.channelId}:${t.number}`;
       if (this._announced.has(key)) continue;
       this._announced.add(key);
@@ -526,6 +548,28 @@ open (opts = {}) {
     this.credits.set(key, row);
     this.emit('creditExtended', Object.assign({ session }, row));
     return { ok: true, channelId: session.channelId, outstandingSats: owed + amount };
+  }
+
+  /**
+   * Seller side: drop a credit that was extended but never served (the
+   * exchange it was for failed before delivery). Only a row nothing has been
+   * paid on is released. Takes the same request as {@link ChannelBook#extendCredit},
+   * so hosts wire `sealedBlobCreditRelease: (r) => book.releaseCredit(r)`.
+   * @param {object} opts `{ counterparty, pubkeyHex?, ref }` (or `buyer`, `buyerPubkey`)
+   * @returns {{ ok: boolean, error: (string|undefined) }}
+   */
+  releaseCredit (opts = {}) {
+    const session = this._sessionOf(opts.counterparty || opts.buyer, opts.pubkeyHex || opts.buyerPubkey || null);
+    if (!session) return { ok: false, error: 'no channel with that buyer' };
+    const ref = creditRef(opts.ref);
+    if (!ref) return { ok: false, error: 'credit ref required' };
+    const key = `${session.channelId}|${ref}`;
+    const row = this.credits.get(key);
+    if (!row) return { ok: false, error: 'no such credit' };
+    if (row.settledAt || row.paidSats > 0) return { ok: false, error: 'credit already paid on' };
+    this.credits.delete(key);
+    this.emit('creditReleased', Object.assign({ session }, row));
+    return { ok: true };
   }
 
   /**
@@ -635,6 +679,7 @@ open (opts = {}) {
       });
     }
     const offer = { amountSats, paymentHashHex, expireAfter: channelExpire };
+    if (opts.publish === false) session.assertHtlcOffer(offer);
     const onchain = new Htlc({
       network: this.network,
       minimumFundingSats: opts.publish === false ? amountSats : 0,
@@ -643,6 +688,7 @@ open (opts = {}) {
       paymentHash: paymentHashHex,
       refundLocktime: refundLockHeight
     });
+    // A swap-in stays off the session until confirmSwapIn has seen funding.
     const body = opts.publish === false ? null : session.offerHtlc(offer);
     const swap = {
       counterparty: String(opts.counterparty || ''),
@@ -688,19 +734,48 @@ open (opts = {}) {
       refundPubkey: counterparty,
       publish: false
     });
-    if (opts.fundedTxHex) this.confirmSwapIn(prepared, opts.fundedTxHex);
+    if (opts.fundedTxHex) {
+      const session = this._openSession(prepared.counterparty);
+      const hadPending = !!(session.state && session.state.pending);
+      const undo = () => {
+        // Roll back only a proposal this call created. One that was already
+        // pending stays, and a failed check must not leave this swap's offer up.
+        if (!hadPending && session.state && session.state.pending) {
+          session._rollback({ replay: false });
+          prepared.body = null;
+        }
+      };
+      try {
+        const confirmed = this.confirmSwapIn(prepared, opts.fundedTxHex);
+        if (confirmed && typeof confirmed.then === 'function') {
+          return confirmed.then(() => prepared, (err) => {
+            undo();
+            throw err;
+          });
+        }
+      } catch (err) {
+        undo();
+        throw err;
+      }
+    }
     return prepared;
   }
 
   /**
    * Publish the channel HTLC for a prepared swap-in once the funding
-   * transaction pays the on-chain output. The counterparty already knows
-   * the preimage, so the channel update waits for that payment.
-   * @param {Object} prepared result of {@link ChannelBook#swapIn}
+   * transaction pays the on-chain output and the book's `confirmations`
+   * source reports that txid confirmed. A parsed hex is not enough: the
+   * counterparty already knows the preimage, so the channel update waits
+   * for that payment to be seen.
+   * @param {Object} prepared the original descriptor object returned by {@link ChannelBook#swapIn}. A copy, or a descriptor restored after restart, is not prepared.
    * @param {string} fundedTxHex
    * @returns {Object} the same descriptor
    */
   confirmSwapIn (prepared, fundedTxHex) {
+    if (!prepared || !prepared.htlc || !prepared.onchain) throw new Error('ChannelBook: swap is not prepared');
+    if (!this._confirmations) {
+      throw new Error('ChannelBook: swap-in needs a confirmations source (confirmations option)');
+    }
     const pending = this._preparedSwapIns.get(prepared);
     if (!pending) throw new Error('ChannelBook: swap is not prepared');
     const bitcoin = require('bitcoinjs-lib');
@@ -711,27 +786,42 @@ open (opts = {}) {
       throw new Error('ChannelBook: funding transaction is not hex');
     }
     const want = pending.output;
+    const amountSats = pending.offer.amountSats;
     let paid = -1;
+    let matched = false;
     for (let i = 0; i < tx.outs.length; i++) {
       const script = tx.outs[i].script;
-      if (script && Buffer.from(script).equals(want)) {
-        paid = Number(tx.outs[i].value);
-        if (Number.isSafeInteger(paid) && paid >= pending.offer.amountSats) break;
+      if (!script || !Buffer.from(script).equals(want)) continue;
+      matched = true;
+      const value = Number(tx.outs[i].value);
+      if (Number.isSafeInteger(value) && value >= amountSats) {
+        paid = value;
+        break;
       }
     }
-    if (paid < 0) throw new Error('ChannelBook: funding tx does not pay the on-chain HTLC');
-    if (!Number.isSafeInteger(paid) || paid < pending.offer.amountSats) {
-      throw new Error('ChannelBook: funding tx pays less than amountSats');
-    }
+    if (!matched) throw new Error('ChannelBook: funding tx does not pay the on-chain HTLC');
+    if (paid < 0) throw new Error('ChannelBook: funding tx pays less than amountSats');
     const session = this._openSession(prepared.counterparty);
-    const depth = this._confirmations && Number(this._confirmations(tx.getId()));
-    if (!Number.isFinite(depth) || depth < session.minFundingConfirmations) throw new Error('ChannelBook: swap funding is not confirmed');
+    const depth = Number(this._confirmations(tx.getId()));
+    if (!Number.isFinite(depth) || depth < session.minFundingConfirmations) {
+      throw new Error('ChannelBook: swap funding is not confirmed');
+    }
     if (session !== pending.session) throw new Error('ChannelBook: prepared channel changed');
-    if (pending.contractClock != null) Actor.assertContractClock({ machineClock: pending.contractClock, channelNumber: session.number + 1 });
-    prepared.body = session.offerHtlc(pending.offer);
-    this._preparedSwapIns.delete(prepared);
-    this.publish(prepared.body, session);
-    return prepared;
+    if (pending.contractClock != null) {
+      const channelNumber = prepared.body && prepared.body.number != null
+        ? prepared.body.number
+        : session.number + 1;
+      Actor.assertContractClock({ machineClock: pending.contractClock, channelNumber });
+    }
+    if (!prepared.body) prepared.body = session.offerHtlc(pending.offer);
+    const finish = () => {
+      this._preparedSwapIns.delete(prepared);
+      if (session.state.outbox) session.state.outbox.hold = false;
+      return prepared;
+    };
+    const published = this.publish(prepared.body, session, { wait: true });
+    if (published && typeof published.then === 'function') return published.then(finish);
+    return finish();
   }
 
   /**
@@ -836,7 +926,7 @@ open (opts = {}) {
     const up = upstream.state.htlcs.find((h) => h.id === String(upstreamHtlcId) && h.direction === 'received');
     if (!up) throw new Error('forward: upstream HTLC not received on that channel');
     const ls = upstream.state.lastSigned;
-    if (upstream.busy || !ls || !ls.htlcs.some((h) => h.id === up.id)) throw new Error('forward: upstream HTLC not irrevocably committed yet');
+    if (upstream.busy || upstream.hasUnrevokedAlternate() || !ls || !ls.htlcs.some((h) => h.id === up.id)) throw new Error('forward: upstream HTLC not irrevocably committed yet');
     const cltvDelta = Math.max(Math.floor(Number(p.cltvDelta) || 0), Channel.minForwardCltvDelta(downstream));
     const fwd = Object.assign({}, p, { cltvDelta });
     const down = { amountSats: up.amountSats - Math.floor(Number(p.feeSats) || 0), expireAfter: { type: 'cltv', height: expireHeight(up) - cltvDelta }, paymentHashHex: up.paymentHashHex };
@@ -990,7 +1080,14 @@ open (opts = {}) {
     const record = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
     const data = record(snapshot);
     for (const snap of list(data.sessions)) {
-      try { this.add(ChannelSession.import(snap, this.localPrivateKey, this._sessionDeps())); } catch (_) { /* skip foreign / duplicate */ }
+      try {
+        this.add(ChannelSession.import(snap, this.localPrivateKey, this._sessionDeps()));
+      } catch (err) {
+        // An old HTLC claim script cannot be rebuilt. Skipping the session
+        // would drop its revocations on the next export. The caller has to
+        // settle that channel on the version that signed it.
+        if (err && /old claim script/.test(String(err.message))) throw err;
+      }
     }
     for (const [alias, id] of Object.entries(record(data.peers))) if (this.has(id)) this.peers.set(alias, id);
     for (const [k, v] of Object.entries(record(data.forwards))) this.forwards.set(k, v);

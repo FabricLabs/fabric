@@ -7,7 +7,7 @@ const {
   lockTimeoutMinutesToMs,
   DEFAULT_LOCK_TIMEOUT_MINUTES,
   MAX_LOCK_TIMEOUT_MINUTES
-} = require('../functions/identityLock');
+} = require('../types/key').lock;
 
 function fakeClock () {
   let now = 1_000_000;

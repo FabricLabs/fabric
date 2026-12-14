@@ -3,8 +3,8 @@
 const Service = require('./service');
 
 /**
- * Dead stub. Page composition lives in `@fabric/http` (`types/component.js`,
- * `functions/compose.js`). This module stays out of the published package.
+ * Dead stub. Page composition is not part of this package.
+ * This module stays out of the published package.
  */
 class Component extends Service {
   constructor (config) {

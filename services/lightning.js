@@ -208,6 +208,59 @@ class Lightning extends Service {
     }
   }
 
+  /**
+   * Peer settings for the document exchange `lightning` rail, backed by
+   * this node: `lightningInvoice` (seller: an invoice locked to the
+   * exchange preimage), `lightningPay` (buyer: pay the invoice in the signed
+   * terms) and `lightningInvoiceStatus` (seller: is it paid?). Spread into
+   * the Peer: `new Peer({ ...lightning.documentExchangeHooks() })`. No Fabric
+   * channel is involved; funds move only on the Lightning Network.
+   * @param {Object} [opts]
+   * @param {number} [opts.payTimeoutMs=60000]
+   * @returns {Object} `{ lightningInvoice, lightningPay, lightningInvoiceStatus }`
+   */
+  documentExchangeHooks (opts = {}) {
+    return Lightning.documentExchangeHooks(this, opts);
+  }
+
+  /**
+   * {@link Lightning#documentExchangeHooks} for any node with the same
+   * methods (`createInvoice`, `pay`, optional `callRpc`).
+   * @param {Object} node
+   * @param {Object} [opts]
+   * @param {number} [opts.payTimeoutMs=60000]
+   * @returns {Object} `{ lightningInvoice, lightningPay, lightningInvoiceStatus }`
+   */
+  static documentExchangeHooks (node, opts = {}) {
+    if (!node || typeof node.createInvoice !== 'function' || typeof node.pay !== 'function') {
+      throw new Error('documentExchangeHooks needs a node with createInvoice and pay');
+    }
+    const payTimeoutMs = Number(opts.payTimeoutMs) > 0 ? Number(opts.payTimeoutMs) : 60000;
+    return {
+      async lightningInvoice (request) {
+        const out = await node.createInvoice(request.amountMsat, request.label, request.description, {
+          preimage: request.preimageHex,
+          expiry: request.expirySeconds
+        });
+        if (!out || String(out.paymentHash || '').toLowerCase() !== request.paymentHashHex) {
+          throw new Error('the node issued an invoice for another payment hash');
+        }
+        return { bolt11: out.bolt11 };
+      },
+      async lightningPay (request) {
+        return node.pay(request.invoice, payTimeoutMs);
+      },
+      async lightningInvoiceStatus (request) {
+        if (typeof node.callRpc !== 'function') return { paid: false };
+        const out = await node.callRpc('listinvoices', { payment_hash: request.paymentHashHex });
+        const row = out && Array.isArray(out.invoices) ? out.invoices[0] : null;
+        if (!row || row.status !== 'paid') return { paid: false };
+        const received = Number(row.amount_received_msat != null ? row.amount_received_msat : row.amount_msat);
+        return { paid: received >= request.amountMsat };
+      }
+    };
+  }
+
   static plugin (state) {
     const lightning = new Lightning(state);
     const plugin = new LightningPlugin(state);
@@ -1142,95 +1195,18 @@ Lightning.DOCS = Object.freeze({
 
 Lightning.redactSensitiveCommandArg = redactSensitiveCommandArg;
 
-/** BOLT12 offer encoding uses HRP `lno` → strings begin with `lno1` (bech32m). */
-const BOLT12_OFFER_PREFIX = 'lno1';
-
-/** Invoice request (`invoice_request` in spec) — Core Lightning exposes `lnr1…` strings. */
-const BOLT12_INVOICE_REQUEST_PREFIX = 'lnr1';
-
-/**
- * Common BOLT11 invoice HRPs (first segment before `1`). Not exhaustive; unknown `ln…1` may still be BOLT11.
- * @type {ReadonlyArray<string>}
- */
-const BOLT11_INVOICE_HRPS = Object.freeze([
-  'lnbc', 'lntb', 'lnbcrt', 'lntbs', 'lnbs', 'lntbsc', 'lnsb', 'lnbsc', 'lntb4', 'lnbc4'
-]);
-
-/**
- * @typedef {'bolt12_offer'|'bolt12_invoice_request'|'bolt11_invoice'|'unknown'} Bolt12Class
- */
-
-function normalizeBolt12ScanString (s) {
-  let t = String(s ?? '').trim();
-  if (!t) return '';
-  t = t.replace(/\+\s*/g, '');
-  return t;
-}
-
-/**
- * @param {string|null|undefined} s
- * @returns {boolean}
- */
-function isBolt12OfferString (s) {
-  const low = normalizeBolt12ScanString(s).toLowerCase();
-  return low.startsWith(BOLT12_OFFER_PREFIX);
-}
-
-/**
- * @param {string|null|undefined} s
- * @returns {boolean}
- */
-function isBolt12InvoiceRequestString (s) {
-  const low = normalizeBolt12ScanString(s).toLowerCase();
-  return low.startsWith(BOLT12_INVOICE_REQUEST_PREFIX);
-}
-
-/**
- * @param {string|null|undefined} s
- * @returns {boolean}
- */
-function isLikelyBolt11InvoiceString (s) {
-  const t = String(s || '').trim().toLowerCase();
-  if (!t.includes('1')) return false;
-  return BOLT11_INVOICE_HRPS.some((hrp) => t.startsWith(`${hrp}1`));
-}
-
-/**
- * Classify a Lightning-encoded string for routing to `fetchInvoice`, `sendInvoice`, `pay`, etc.
- * @param {string|null|undefined} s
- * @returns {Bolt12Class|'empty'}
- */
-function classifyLightningEncodedString (s) {
-  const t = normalizeBolt12ScanString(s);
-  if (!t) return 'empty';
-  const low = t.toLowerCase();
-  if (low.startsWith(BOLT12_OFFER_PREFIX)) return 'bolt12_offer';
-  if (low.startsWith(BOLT12_INVOICE_REQUEST_PREFIX)) return 'bolt12_invoice_request';
-  if (isLikelyBolt11InvoiceString(low)) return 'bolt11_invoice';
-  return 'unknown';
-}
-
-/**
- * How Fabric **markets** and related layers relate to Lightning (see `docs/FABRIC_LIGHTNING_OFFERS.md`).
- * @readonly
- * @enum {string}
- */
-const FabricLightningOfferRole = Object.freeze({
-  /** Fabric `Peer` `P2P_SESSION_OFFER` / peering — not a BOLT12 string. */
-  fabric_peer_handshake: 'fabric_peer_handshake',
-  /** Inventory `offerBtc` / document rate — market surface; may pair with a BOLT12 `bolt12` for LN pay. */
-  fabric_document_commerce: 'fabric_document_commerce',
-  /** BOLT12 `offer` / `lno1…` — Lightning payment offer (Core Lightning `offer` RPC). */
-  lightning_bolt12_offer: 'lightning_bolt12_offer',
-  /** BOLT12 `invoice_request` / `lnr1…` — payer-initiated flow (`invoicerequest` RPC). */
-  lightning_bolt12_invoice_request: 'lightning_bolt12_invoice_request'
-});
-
-/**
- * Preferred name; same frozen object as {@link FabricLightningOfferRole}.
- * @type {Object}
- */
-const FabricLightningMarketRole = FabricLightningOfferRole;
+const {
+  BOLT12_OFFER_PREFIX,
+  BOLT12_INVOICE_REQUEST_PREFIX,
+  BOLT11_INVOICE_HRPS,
+  FabricLightningMarketRole,
+  FabricLightningOfferRole,
+  classifyLightningEncodedString,
+  isBolt12OfferString,
+  isBolt12InvoiceRequestString,
+  isLikelyBolt11InvoiceString,
+  normalizeBolt12ScanString
+} = require('../functions/lightningBolt12');
 
 /**
  * BOLT #12 semantic helpers for interpreting **`Lightning#decodeLightning`** (`decode` RPC) JSON from Core Lightning.
@@ -1403,5 +1379,7 @@ Lightning.Bolt12Semantics = {
   summarizeBolt12RecurrenceFromDecode
 };
 Lightning.FabricPayment = require('../types/bech32').Payment;
+/** BOLT11 codec ({@link Bech32}.Invoice): `decode`, `encode`. */
+Lightning.Bolt11 = require('../types/bech32').Invoice;
 
 module.exports = Lightning;

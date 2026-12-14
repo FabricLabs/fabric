@@ -896,7 +896,7 @@ describe('Peer P2P_FORWARD onion', function () {
   });
 
   it('peeled CONTRACT_MESSAGE / PROPOSAL / BitcoinBlock do not mesh-relay under last hop', function () {
-    const { buildContractProposalPayload } = require('../functions/contractProposal');
+    const { buildContractProposalPayload } = require('../types/contract').proposal;
     const destKey = new Key();
     const relayKey = new Key();
     const author = new Key();

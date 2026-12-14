@@ -7,8 +7,8 @@ type. Distributed runs use:
 |-------|------|
 | **`Program` + `Machine`** | Executable artifact + runner (`docs/PROGRAM.md`) |
 | **`Contract` / `Federation`** | Shared coordination + k-of-n Schnorr policy, optional BLS12-381 witnesses |
-| **`Chain` + `Block`** | Consensus ledgers (`pow` \| `federation` \| `gossip`) — `docs/CHAIN.md` |
-| **`functions/` helpers** | Canonical JSON, Beacon epoch signing, program manifest, **sidechain document** |
+| **`Chain` + `Block`** | Consensus ledgers (`pow` \| `federation` \| `gossip`) and the sidechain. Bitcoin blocks and transactions are the standard encoding — `docs/CHAIN.md` |
+| **`functions/` helpers** | Canonical JSON, Beacon epoch signing, program manifest |
 
 Hub’s longer narrative (Beacon, delegation, signing rounds): hub.fabric.pub
 `docs/DISTRIBUTED_CONTRACT_EXECUTION.md`. HTTP binder:
@@ -23,23 +23,26 @@ Hub’s longer narrative (Beacon, delegation, signing rounds): hub.fabric.pub
 | `fabricCanonicalJson` | Deterministic digests (Actor / sidechain / Program) |
 | `Beacon` | Epoch commitment strings + federation witness verify (Schnorr, or BLS when `signatureScheme` is `bls`) |
 | `bls` | BLS12-381 sign / verify / aggregate and federation bundles |
-| `contractStateSigning` | Contract-namespace tip Schnorr (`ContractStateTip`); same witness shape as Beacon |
+| `Contract.stateSigning` | Contract-namespace tip Schnorr (`ContractStateTip`); same witness shape as Beacon |
 | `Policy` (`types/policy`) | Failover ladder → P2TR (`policy.address` / `toTaprootContract`); `after`/`until` decay + migrate; off-chain `when` predicates for tier activation |
 | `Contract.issueCapability` / `verifyCapability` | Token issue/verify for `OP_CONTRACT_READ` / `OP_CONTRACT_SIGN` |
 | `fabricProgramManifest` | Manifest v1 (`programId` / `programHash` / allowed types / optional `sidechainPolicy`) |
-| **`sidechainState`** | Sealed JSON document: digests, RFC6902 patches, path policy, journal, snapshots, Beacon tip restore, contract namespace seals |
+| **`Chain.sidechain`** | JSON encoding of a Chain: digests, RFC6902 fold, path policy, journal, snapshots, Beacon tip restore, contract namespace seals |
 
-Deprecated thin re-export (one release): `types/distributedExecution.js` → the first three helpers only (not the document APIs).
+## Shared mutual state
 
-## Shared mutual state (sidechain document)
-
-A **sidechain document** is a logical JSON value `{ version, clock, content }`
-advanced by RFC6902 patches under optional path policy, authorized by federation
-(or operator policy), and sealed into L1-tied Beacon epoch digests
-(`payload.sidechain: { clock, stateDigest }`) with full snapshots for reorg rewind.
+A sidechain is a `Chain`. Its blocks and transactions are the state. Fabric
+transitions ride on those blocks as `data.patches`. `chain.document()` folds
+them into `{ version, clock, content }` for callers that want JSON.
+`chain.toBitcoin()` is the standard encoding. `Chain.sidechain` implements the
+JSON fold, the path policy, and the journal. It is not a second chain.
 
 ```js
-const sidechainState = require('@fabric/core/functions/sidechainState');
+const Chain = require('@fabric/core/types/chain');
+const chain = new Chain({ network: 'regtest' });
+chain.apply([{ op: 'add', path: '/app/n', value: 1 }]);
+chain.encode('bitcoin');
+chain.encode('json');
 ```
 
 | Concern | API |
@@ -90,7 +93,7 @@ Accepted `CONTRACT_PUBLISH` ids reuse the **same** document helpers under
 
 `SIDECHAIN_STATE_PATCH` uses the **same opcode / type name** across Peer, Beacon,
 and HTTP. Core prefers **typed fields** (`basisClock`, `basisDigest`,
-`catalogCanonical`, optional `patchesCanonical`) via `messageBodyCodec` /
+`catalogCanonical`, optional `patchesCanonical`) via `Message` body codecs /
 `functions/documentRegistrySidechain`. **RFC6902 JSON patch arrays are an
 `@fabric/http` edge transform** (`messageBodyJsonBridge`) of those fields — not
 the core/simulator primary API. Multi-op sequences round-trip through

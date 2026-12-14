@@ -174,8 +174,25 @@ function printTable (headers, rows) {
 
 function breakEvenBytes (feerate) {
   if (!(feerate > 0)) return Infinity;
-  // The first byte in the first vbyte whose price exceeds the HTLC.
-  return Math.floor(HTLC_MINIMUM_SATS / feerate) * LIMIT_FACTOR + 1;
+  // Smallest witness byte count whose embed fee exceeds the HTLC minimum.
+  // Compared through embedSats so a feerate that does not divide evenly
+  // cannot land on a size that still costs exactly 716 sats.
+  if (embedSats(1, feerate, true) > HTLC_MINIMUM_SATS) return 1;
+  const max = Number.MAX_SAFE_INTEGER;
+  let lo = 1;
+  let hi = LIMIT_FACTOR;
+  while (embedSats(hi, feerate, true) <= HTLC_MINIMUM_SATS) {
+    if (hi >= max) return embedSats(max, feerate, true) > HTLC_MINIMUM_SATS ? max : Infinity;
+    lo = hi;
+    const next = hi * 2;
+    hi = next > max ? max : next;
+  }
+  while (lo + 1 < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (embedSats(mid, feerate, true) > HTLC_MINIMUM_SATS) hi = mid;
+    else lo = mid;
+  }
+  return hi;
 }
 
 async function main () {

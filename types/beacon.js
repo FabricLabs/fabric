@@ -141,6 +141,12 @@ class Beacon extends Actor {
     this._pendingEpochRounds = new Map();
     this._cancelledEpochRounds = new Map();
     this._drainingRounds = false;
+    this._registryProposals = new Map();
+    this._registryState = {
+      version: 1,
+      clock: 0,
+      content: { namespaces: {} }
+    };
     this._state = {
       content: {
         clock: 0,
@@ -308,6 +314,10 @@ class Beacon extends Actor {
       } catch (err) {
         this.emit('warning', '[BEACON] contracts snapshot failed:', err && err.message ? err.message : err);
       }
+    }
+    if (!out.contracts) {
+      const registrySnap = this._registryContractsSnapshot();
+      if (registrySnap) out.contracts = registrySnap;
     }
     if (this._federationValidators.length) {
       return Beacon.canonicalEpochForFederation(out);
@@ -1506,6 +1516,217 @@ class Beacon extends Actor {
   }
 
   /**
+   * Accepted namespaces. A protocol rule is a namespace whose interfaces include
+   * {@link Beacon.PROTOCOL_RULE_INTERFACE}.
+   * @returns {{ namespaces: Object }}
+   */
+  registry () {
+    const namespaces = (this._registryState.content && this._registryState.content.namespaces) || {};
+    return { namespaces: JSON.parse(JSON.stringify(namespaces)) };
+  }
+
+  /**
+   * Epoch contracts snapshot of the registry, or null while it is empty.
+   * @returns {object|null}
+   * @private
+   */
+  _registryContractsSnapshot () {
+    const namespaces = Object.keys(this.registry().namespaces);
+    if (!namespaces.length) return null;
+    const digest = Chain.sidechain.stateDigest(this._registryState);
+    return {
+      clock: Number(this._registryState.clock) || 0,
+      stateDigest: digest,
+      merkleRoot: digest,
+      kind: 'FabricRegistry',
+      acceptedCount: namespaces.length
+    };
+  }
+
+  _registryPolicy () {
+    return { allowedPathPrefixes: ['/namespaces', '/members', '/epochs'], maxOps: 32 };
+  }
+
+  /**
+   * @param {object[]} patches
+   * @returns {string}
+   * @private
+   */
+  _registrySigningString (patches) {
+    return fabricCanonicalJson({
+      version: 1,
+      kind: 'FabricRegistry',
+      patches: jsonSafe(patches)
+    });
+  }
+
+  /**
+   * Accept a public Application namespace into the registry.
+   * With no signers the patch applies immediately. With signers it waits for k signatures.
+   * @param {object} entry
+   * @param {string} entry.id
+   * @param {string} entry.digest
+   * @param {string[]} [entry.interfaces]
+   * @param {number} entry.height
+   * @returns {object}
+   */
+  acceptNamespace (entry) {
+    return this._acceptNamespace(entry);
+  }
+
+  /**
+   * Accept a protocol rule. It is a namespace with interface <code>protocol.rule</code>.
+   * @param {object} entry
+   * @param {string} entry.id
+   * @param {string} entry.digest
+   * @param {string[]} [entry.interfaces]
+   * @param {number} entry.height
+   * @returns {object}
+   */
+  acceptRule (entry) {
+    const listed = Array.isArray(entry && entry.interfaces) ? entry.interfaces.map((item) => String(item)) : [];
+    if (!listed.includes(Beacon.PROTOCOL_RULE_INTERFACE)) listed.push(Beacon.PROTOCOL_RULE_INTERFACE);
+    return this.acceptNamespace(Object.assign({}, entry, { interfaces: listed }));
+  }
+
+  /**
+   * @param {object} entry
+   * @returns {object}
+   * @private
+   */
+  _acceptNamespace (entry) {
+    if (!entry || typeof entry !== 'object') return { ok: false, error: 'entry required' };
+    const id = String(entry.id || '').trim();
+    if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(id)) return { ok: false, error: 'id required' };
+    const digest = String(entry.digest || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(digest)) return { ok: false, error: 'digest required' };
+    const height = Number(entry.height);
+    if (!Number.isFinite(height)) return { ok: false, error: 'height required' };
+    const value = {
+      digest: digest,
+      height: height,
+      interfaces: Array.isArray(entry.interfaces) ? entry.interfaces.map((item) => String(item)) : []
+    };
+    const namespaces = this._registryState.content.namespaces;
+    const patches = [{
+      op: namespaces[id] ? 'replace' : 'add',
+      path: '/namespaces/' + id,
+      value: value
+    }];
+    return this._proposeRegistry(patches);
+  }
+
+  /**
+   * @param {object[]} patches
+   * @returns {object}
+   * @private
+   */
+  _proposeRegistry (patches) {
+    const signing = this._registrySigningString(patches);
+    const id = crypto.createHash('sha256').update(Buffer.from(signing, 'utf8')).digest('hex');
+    if (!this._federationValidators.length) {
+      const applied = this._applyRegistryPatches(patches);
+      if (!applied.ok) return applied;
+      return { ok: true, applied: true, id, registry: this.registry() };
+    }
+    this._registryProposals.set(id, {
+      id,
+      patches,
+      signing,
+      signatures: {},
+      threshold: this._federationThreshold,
+      validators: this._federationValidators.slice()
+    });
+    return { ok: true, applied: false, id, signing };
+  }
+
+  /**
+   * Sign a pending registry proposal with this Beacon's key.
+   * @param {string} id proposal id
+   * @returns {object}
+   */
+  signRegistry (id) {
+    const proposal = this._registryProposals.get(String(id || ''));
+    if (!proposal) return { ok: false, error: 'unknown registry proposal' };
+    if (!this.key || !this.key.private) return { ok: false, error: 'Beacon has no signing key' };
+    const pk = this._compressedPubkeyHex();
+    if (!pk || !this._isFederationValidator(pk)) {
+      return { ok: false, error: 'local key is not a federation validator' };
+    }
+    let sig;
+    try {
+      sig = this.key.signSchnorr(Buffer.from(proposal.signing, 'utf8'), Beacon.FEDERATION_WITNESS_TAG);
+    } catch (err) {
+      return { ok: false, error: err && err.message ? err.message : 'sign failed' };
+    }
+    const hex = Buffer.isBuffer(sig) ? sig.toString('hex') : Buffer.from(sig).toString('hex');
+    return this.submitRegistrySignature(proposal.id, pk, hex);
+  }
+
+  /**
+   * Add one validator signature to a registry proposal. The patch applies at k.
+   * @param {string} id
+   * @param {string} pubkey
+   * @param {string} signatureHex
+   * @returns {object}
+   */
+  submitRegistrySignature (id, pubkey, signatureHex) {
+    const proposal = this._registryProposals.get(String(id || ''));
+    if (!proposal) return { ok: false, error: 'unknown registry proposal' };
+    const member = Federation.findValidatorEntry(proposal.validators, pubkey);
+    if (!member) return { ok: false, error: 'not a federation validator' };
+    const msg = Buffer.from(proposal.signing, 'utf8');
+    const witness = { version: 1, signatures: {} };
+    witness.signatures[member] = String(signatureHex || '');
+    const validSig = Beacon.verifyFederationWitnessOnMessage(
+      msg,
+      witness,
+      [member],
+      1,
+      'schnorr',
+      Beacon.FEDERATION_WITNESS_TAG
+    );
+    if (!validSig) return { ok: false, error: 'invalid signature' };
+    proposal.signatures[member] = witness.signatures[member];
+    let valid = 0;
+    for (const validator of proposal.validators) {
+      const sig = proposal.signatures[validator];
+      if (!sig) continue;
+      const one = { version: 1, signatures: {} };
+      one.signatures[validator] = sig;
+      if (Beacon.verifyFederationWitnessOnMessage(msg, one, [validator], 1, 'schnorr', Beacon.FEDERATION_WITNESS_TAG)) {
+        valid += 1;
+      }
+    }
+    if (valid < proposal.threshold) {
+      return {
+        ok: true,
+        applied: false,
+        id: proposal.id,
+        signatures: valid,
+        threshold: proposal.threshold,
+        registry: this.registry()
+      };
+    }
+    const applied = this._applyRegistryPatches(proposal.patches);
+    if (!applied.ok) return applied;
+    this._registryProposals.delete(proposal.id);
+    return { ok: true, applied: true, id: proposal.id, registry: this.registry() };
+  }
+
+  /**
+   * @param {object[]} patches
+   * @returns {object}
+   * @private
+   */
+  _applyRegistryPatches (patches) {
+    const applied = Chain.sidechain.applyPatchesToState(this._registryState, patches, this._registryPolicy());
+    if (!applied.ok) return applied;
+    this._registryState = applied.state;
+    return { ok: true };
+  }
+
+  /**
    * Stop mining and block following, drain queued blocks, and persist the epoch chain.
    * @returns {Promise<Beacon>}
    */
@@ -1525,6 +1746,7 @@ class Beacon extends Actor {
   }
 }
 
+Beacon.PROTOCOL_RULE_INTERFACE = 'protocol.rule';
 Beacon.BEACON_CHAIN_PATH = BEACON_CHAIN_PATH;
 Beacon.SATS_PER_BTC = SATS_PER_BTC;
 
@@ -1612,7 +1834,7 @@ function beaconContractDefinition (opts = {}) {
     },
     spendPolicy,
     sidechainPolicy: {
-      allowedPathPrefixes: ['/registry', '/members', '/epochs'],
+      allowedPathPrefixes: ['/namespaces', '/members', '/epochs'],
       maxOps: 32
     }
   };
@@ -1991,3 +2213,315 @@ function tryAggregateEpochWitness (_round) {
 })();
 Beacon.musig2EpochAggregateStatus = beacon_musig.musig2EpochAggregateStatus;
 Beacon.tryAggregateEpochWitness = beacon_musig.tryAggregateEpochWitness;
+
+const beaconNetworkGuard = (function () {
+
+/**
+ * Bind Beacon / Hub L1-tied stores to a Bitcoin network name.
+ *
+ * Prevents silently sealing regtest tip hashes (or spending addresses) after
+ * FABRIC_BITCOIN_NETWORK flips to signet/mainnet without clearing stores.
+ *
+ * @module functions/beaconNetworkGuard
+ */
+
+const BEACON_NETWORK_PATH = 'beacon/NETWORK';
+const BEACON_CHAIN_PATH = 'beacon/CHAIN';
+const PENDING_EPOCH_ROUNDS_PATH = 'beacon/PENDING_EPOCH_ROUNDS';
+const {
+  SIDECHAIN_STATE_PATH,
+  SIDECHAIN_SNAPSHOTS_PATH,
+  SIDECHAIN_JOURNAL_PATH
+} = require('./chain').sidechain;
+
+const KNOWN_NETWORKS = Object.freeze([
+  'regtest',
+  'signet',
+  'testnet',
+  'mainnet'
+]);
+
+/**
+ * Normalize Bitcoin network labels used by Hub / Core.
+ * @param {*} name
+ * @returns {string|null}
+ */
+function normalizeBitcoinNetwork (name) {
+  const raw = String(name || '').trim().toLowerCase();
+  if (!raw) return null;
+  if (raw === 'bitcoin') return 'mainnet';
+  if (raw === 'testnet3') return 'testnet';
+  return raw;
+}
+
+function isKnownBitcoinNetwork (name) {
+  const n = normalizeBitcoinNetwork(name);
+  return !!(n && KNOWN_NETWORKS.includes(n));
+}
+
+/**
+ * @param {object|null} fs Filesystem-like { readFile }
+ * @returns {{ network: string, boundAt: string, schemaVersion: number }|null}
+ */
+function readNetworkBinding (fs) {
+  if (!fs || typeof fs.readFile !== 'function') return null;
+  try {
+    const raw = fs.readFile(BEACON_NETWORK_PATH);
+    if (raw == null) return null;
+    const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const network = normalizeBitcoinNetwork(parsed.network);
+    if (!network) return null;
+    return {
+      network,
+      boundAt: parsed.boundAt ? String(parsed.boundAt) : null,
+      schemaVersion: Number(parsed.schemaVersion) || 1
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * @param {object} fs { publish? | writeFile }
+ * @param {string} network
+ * @returns {object} binding written
+ */
+async function writeNetworkBinding (fs, network) {
+  const net = normalizeBitcoinNetwork(network);
+  if (!net) throw new Error('bitcoin network required to bind Beacon stores');
+  if (!isKnownBitcoinNetwork(net)) {
+    throw new Error(`unknown bitcoin network "${network}" (expected one of ${KNOWN_NETWORKS.join(', ')})`);
+  }
+  if (!fs) throw new Error('filesystem required');
+  const binding = {
+    schemaVersion: 1,
+    network: net,
+    boundAt: new Date().toISOString()
+  };
+  const payload = JSON.stringify(binding, null, 2);
+  if (typeof fs.publish === 'function') {
+    await fs.publish(BEACON_NETWORK_PATH, payload);
+  } else if (typeof fs.writeFile === 'function') {
+    fs.writeFile(BEACON_NETWORK_PATH, payload);
+  } else {
+    throw new Error('filesystem publish/writeFile required');
+  }
+  return binding;
+}
+
+/**
+ * True when path has non-empty content (Beacon/sidechain already used).
+ * @param {object|null} fs
+ * @param {string} path
+ * @returns {boolean}
+ */
+function _pathHasContent (fs, path) {
+  if (!fs || typeof fs.readFile !== 'function') return false;
+  try {
+    const raw = fs.readFile(path);
+    if (raw == null) return false;
+    const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
+    if (!String(text).trim()) return false;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object') {
+        if (Array.isArray(parsed.messages) && parsed.messages.length === 0) return false;
+        if (parsed.content && Object.keys(parsed.content).length === 0 && !(parsed.clock > 0)) {
+          // Initialized empty sidechain with clock 0 is unused — do not require reset.
+          return false;
+        }
+      }
+    } catch (_) { /* non-json still counts as content */ }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * @param {object|null} fs
+ * @returns {boolean}
+ */
+function hasBeaconOrSidechainData (fs) {
+  return _pathHasContent(fs, BEACON_CHAIN_PATH)
+    || _pathHasContent(fs, PENDING_EPOCH_ROUNDS_PATH)
+    || _pathHasContent(fs, SIDECHAIN_SNAPSHOTS_PATH)
+    || _pathHasContent(fs, SIDECHAIN_JOURNAL_PATH)
+    || _pathHasContent(fs, SIDECHAIN_STATE_PATH);
+}
+
+/**
+ * Assert live Bitcoin network matches bound Beacon stores.
+ *
+ * @param {object|null} fs
+ * @param {string} liveNetwork
+ * @param {Object} [opts]
+ * @param {boolean} [opts.allowReset]
+ * @param {boolean} [opts.envAllowReset]
+ * @returns {Object}
+ */
+function assertBeaconNetworkCompatible (fs, liveNetwork, opts = {}) {
+  const live = normalizeBitcoinNetwork(liveNetwork);
+  if (!live || !isKnownBitcoinNetwork(live)) {
+    return {
+      ok: false,
+      code: 'NETWORK_UNKNOWN',
+      message: 'Bitcoin network unavailable or unknown; cannot start Beacon safely',
+      stored: null,
+      live: live || null
+    };
+  }
+
+  const binding = readNetworkBinding(fs);
+  void opts;
+
+  if (!binding) {
+    // First run or pre-guard stores: if data exists without binding, require
+    // explicit bind-as-live OR reset (operator must acknowledge network).
+    if (hasBeaconOrSidechainData(fs)) {
+      return {
+        ok: false,
+        code: 'NETWORK_UNBOUND',
+        message: 'Beacon/sidechain stores exist without beacon/NETWORK binding. '
+          + 'Set FABRIC_BEACON_RESET_NETWORK=1 to clear L1-tied stores and rebind, '
+          + 'or migrate with an explicit bind after verifying the chain tip.',
+        stored: null,
+        live,
+        needsBind: true,
+        canReset: true
+      };
+    }
+    return { ok: true, code: 'NETWORK_FRESH', stored: null, live, needsBind: true };
+  }
+
+  if (binding.network === live) {
+    return { ok: true, code: 'NETWORK_OK', stored: binding.network, live };
+  }
+
+  return {
+    ok: false,
+    code: 'NETWORK_MISMATCH',
+    message: `Beacon stores bound to bitcoin network "${binding.network}" but Hub is on "${live}". `
+      + 'Clear L1-tied stores (FABRIC_BEACON_RESET_NETWORK=1) before promoting regtest → signet/mainnet.',
+    stored: binding.network,
+    live,
+    canReset: true
+  };
+}
+
+/**
+ * Clear L1-tied Beacon + Hub sidechain tip artifacts (not application documents).
+ * @param {object} fs { publish? | writeFile, unlink? | delete? }
+ * @param {Object} [opts]
+ * @param {boolean} [opts.includeSidechainState]
+ * @returns {{ cleared: string[] }}
+ */
+async function resetBeaconNetworkStores (fs, opts = {}) {
+  if (!fs) throw new Error('filesystem required');
+  const paths = [
+    BEACON_CHAIN_PATH,
+    PENDING_EPOCH_ROUNDS_PATH,
+    SIDECHAIN_SNAPSHOTS_PATH,
+    SIDECHAIN_JOURNAL_PATH
+  ];
+  if (opts.includeSidechainState !== false) {
+    paths.push(SIDECHAIN_STATE_PATH);
+  }
+
+  const cleared = [];
+  const emptyJson = '{}';
+
+  async function clearPath (path) {
+    if (typeof fs.unlink === 'function') {
+      try {
+        fs.unlink(path);
+        cleared.push(path);
+        return;
+      } catch (_) { /* fall through */ }
+    }
+    if (typeof fs.delete === 'function') {
+      try {
+        fs.delete(path);
+        cleared.push(path);
+        return;
+      } catch (_) { /* fall through */ }
+    }
+    if (typeof fs.publish === 'function') {
+      await fs.publish(path, JSON.stringify(path === BEACON_CHAIN_PATH ? { messages: [], merkle: null } : {}, null, 2));
+      cleared.push(path);
+      return;
+    }
+    if (typeof fs.writeFile === 'function') {
+      const body = path === BEACON_CHAIN_PATH
+        ? JSON.stringify({ messages: [], merkle: null })
+        : emptyJson;
+      fs.writeFile(path, body);
+      cleared.push(path);
+    }
+  }
+
+  for (const path of paths) {
+    await clearPath(path);
+  }
+  return { cleared };
+}
+
+/**
+ * Run guard for Hub startBeacon: reset if allowed, else fail closed.
+ *
+ * @param {object|null} fs
+ * @param {string} liveNetwork
+ * @param {Object} [opts]
+ * @param {boolean} [opts.allowReset]
+ * @returns {Promise<Object>}
+ */
+async function ensureBeaconNetworkBinding (fs, liveNetwork, opts = {}) {
+  const allowReset = opts.allowReset === true
+    || process.env.FABRIC_BEACON_RESET_NETWORK === '1'
+    || process.env.FABRIC_BEACON_RESET_NETWORK === 'true';
+
+  let check = assertBeaconNetworkCompatible(fs, liveNetwork, { allowReset });
+
+  if (check.ok && check.needsBind) {
+    const binding = await writeNetworkBinding(fs, liveNetwork);
+    return { ok: true, binding, check };
+  }
+
+  if (check.ok) {
+    return { ok: true, binding: readNetworkBinding(fs), check };
+  }
+
+  if ((check.code === 'NETWORK_MISMATCH' || check.code === 'NETWORK_UNBOUND') && allowReset) {
+    const reset = await resetBeaconNetworkStores(fs, {
+      includeSidechainState: opts.includeSidechainState !== false
+    });
+    const binding = await writeNetworkBinding(fs, liveNetwork);
+    check = assertBeaconNetworkCompatible(fs, liveNetwork, { allowReset: false });
+    return { ok: true, binding, check, reset };
+  }
+
+  return {
+    ok: false,
+    check,
+    error: check.message || 'Beacon network guard failed'
+  };
+}
+
+return {
+  BEACON_NETWORK_PATH,
+  BEACON_CHAIN_PATH,
+  PENDING_EPOCH_ROUNDS_PATH,
+  normalizeBitcoinNetwork,
+  isKnownBitcoinNetwork,
+  readNetworkBinding,
+  writeNetworkBinding,
+  hasBeaconOrSidechainData,
+  assertBeaconNetworkCompatible,
+  resetBeaconNetworkStores,
+  ensureBeaconNetworkBinding
+};
+
+})();
+Beacon.networkGuard = beaconNetworkGuard;

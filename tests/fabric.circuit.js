@@ -228,7 +228,7 @@ const Machine = require('../types/machine');
 const Program = require('../types/program');
 const {
   buildContractProposalPayload
-} = require('../functions/contractProposal');
+} = require('../types/contract').proposal;
 const {
   composeGarblerPublish,
   recordProposalDecision,
@@ -237,7 +237,7 @@ const {
   decisionSigningMessage,
   HASHLOCK_LEAF_ID,
   DECISION_SIGNING_VERSION
-} = require('../functions/blindedExecutionCircuit');
+} = require('../types/program').blinded;
 const { toAddress, synthesizeDefaultLadder } = require('../types/policy');
 
 describe('functions/blindedExecutionCircuit', function () {
@@ -637,5 +637,20 @@ describe('adversarial blinded-execution (@fabric/core)', function () {
       program: { language: 'fabric-opcodes', steps: ['OP_TRUE'] }
     });
     assert.throws(() => finalizeBlindedExecution({ session }), /at least one evaluator accept/);
+  });
+
+  it('evaluates boolean gates and commits without wire labels', function () {
+    const circuit = new Circuit();
+    circuit.fromGates([
+      { op: 'XOR', inputs: [0, 1], outputs: [2] },
+      { op: 'AND', inputs: [2, 3], outputs: [4] }
+    ]);
+    assert.deepStrictEqual(circuit.evaluate([1, 0, 0, 1]), [1]);
+    assert.deepStrictEqual(circuit.evaluate([1, 1, 0, 1]), [0]);
+    const view = circuit.garbleView();
+    assert.strictEqual(view.labels, null);
+    assert.strictEqual(view.commitment, circuit.garbleView().commitment);
+    assert.strictEqual(view.commitment.length, 64);
+    assert.strictEqual(new Circuit().compute(42), 42);
   });
 });

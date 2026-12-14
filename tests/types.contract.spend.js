@@ -21,7 +21,7 @@ const {
   ingestMessageBuffer,
   tipFromDoc,
   loadDoc
-} = require('../functions/contractMessageAccumulate');
+} = require('../types/contract').Journal.accumulate;
 
 describe('Contract.resolveSpend / ARC withdrawals', function () {
   it('computeWithdrawalRequestId hashes after as the wire carries it', function () {

@@ -59,5 +59,53 @@ describe('@fabric/core/types/block', function () {
       assert.ok(first.id);
       assert.strictEqual(first.id, second.id);
     });
+
+    it('keeps its id when a message is added beside its transactions', function () {
+      const Message = require('../types/message');
+      const Key = require('../types/key');
+      const block = new Block();
+      const before = block.id;
+      const msg = Message.fromVector(['P2P_CHAT_MESSAGE', 'beside the transactions']).signWithKey(new Key());
+      const added = block.addMessage(msg);
+      assert.strictEqual(added.accepted, true);
+      assert.strictEqual(block.id, before);
+      assert.strictEqual(block.messages.length, 1);
+      assert.strictEqual(block.messageRoot, Block.messages.rootOf(block.messageLog.messages));
+      assert.strictEqual(block.toMessageCollection().type, 'FabricMessageCollection');
+      const saved = Block.fromRecord(block.toRecord());
+      assert.strictEqual(saved.id, before);
+      assert.strictEqual(saved.messages.length, 1);
+      assert.strictEqual(saved.messages[0].hash, block.messages[0].hash);
+    });
+
+    it('commits a Fabric Message collection in the block id', function () {
+      const Message = require('../types/message');
+      const Key = require('../types/key');
+      const key = new Key();
+      const first = Message.fromVector(['P2P_CHAT_MESSAGE', 'frame-one']).signWithKey(key);
+      const second = Message.fromVector(['P2P_CHAT_MESSAGE', 'frame-two']).signWithKey(key);
+      const log = Block.messages.createCollection();
+      Block.messages.ingest(log, first);
+      Block.messages.ingest(log, second);
+      const doc = Block.messages.toJSON(log);
+      const block = Block.fromMessageCollection(doc);
+      const again = new Block(block);
+      assert.strictEqual(block.blockType, 'FabricMessageCollection');
+      assert.strictEqual(block.messages.length, 2);
+      assert.strictEqual(block.data.root, doc.root);
+      assert.strictEqual(block.data.merkleRoot, doc.merkleRoot);
+      assert.strictEqual(block.id, again.id);
+      assert.notStrictEqual(block.id, new Block().id);
+      const extra = Message.fromVector(['P2P_CHAT_MESSAGE', 'frame-three']).signWithKey(key);
+      const idBefore = block.id;
+      block.addMessage(extra);
+      assert.notStrictEqual(block.id, idBefore);
+      assert.strictEqual(block.messages.length, 3);
+      assert.strictEqual(block.data.root, block.messageRoot);
+      const saved = Block.fromRecord(block.toRecord());
+      assert.strictEqual(saved.id, block.id);
+      assert.strictEqual(saved.messages.length, 3);
+      assert.strictEqual(saved.toMessageCollection().root, block.toMessageCollection().root);
+    });
   });
 });

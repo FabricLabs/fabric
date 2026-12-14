@@ -25,7 +25,7 @@ Downstream apps that must hide origin IPs from destinations SHOULD use
 [`docs/P2P_FORWARD.md`](docs/P2P_FORWARD.md).
 
 ## Sign-in and keys
-Web sign-in is Passport v2 (`functions/passport`, spec in
+Web sign-in is Passport v2 (`types/passport`, spec in
 [`docs/PASSPORT.md`](docs/PASSPORT.md)); there is no site login, delegation
 signing, or `fabric://login`. Keys come from `functions/accountKeys`: per
 account and network, a Fabric identity, a Bitcoin wallet, and a cosigner key,

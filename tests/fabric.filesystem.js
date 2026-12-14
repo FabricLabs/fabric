@@ -37,6 +37,31 @@ describe('@fabric/core/types/filesystem', function () {
       }
     });
 
+    it('refuses to stage a directory that contains this filesystem', async function () {
+      const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'fabric-fs-'));
+      const source = path.join(parent, 'source');
+      const root = path.join(source, 'store');
+      fs.mkdirSync(root, { recursive: true });
+      fs.writeFileSync(path.join(source, 'a.txt'), 'alpha');
+      const filesystem = new Filesystem({ path: root });
+      await filesystem.start();
+      assert.throws(() => filesystem.stage(source), /contains this filesystem/);
+      assert.strictEqual(fs.existsSync(path.join(root, 'source', 'store', 'source')), false);
+      fs.rmSync(parent, { recursive: true, force: true });
+    });
+
+    it('drops a leaf it cannot read', async function () {
+      await filesystem.start();
+      fs.writeFileSync(path.join(testDir, 'locked.txt'), 'secret');
+      const realOpen = fs.openSync;
+      fs.openSync = () => { throw new Error('denied'); };
+      try {
+        assert.deepStrictEqual(filesystem.leaves, []);
+      } finally {
+        fs.openSync = realOpen;
+      }
+    });
+
     it('is available from @fabric/core', function () {
       assert.equal(Filesystem instanceof Function, true);
     });

@@ -13,7 +13,7 @@ const {
   inventoryHtlcPreimage32FromEnvelopeBuffer,
   purchaseContentHashHex,
   inventoryHtlcPreimage32
-} = require('../functions/publishedDocumentEnvelope');
+} = require('../types/document').publishEnvelope;
 
 describe('functions/publishedDocumentEnvelope edge cases', function () {
   const docId = 'edge-doc-1';

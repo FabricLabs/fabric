@@ -592,9 +592,7 @@ async function runCondition (condition, plan, report) {
 }
 
 async function main () {
-  try {
-    require('../functions/fabricHomeEnv').loadFabricHomeEnv();
-  } catch (_) { /* older pin */ }
+  require('../types/environment').loadFabricHomeEnv();
 
   const argv = parseArgv(process.argv.slice(2));
   if (argv.help) {

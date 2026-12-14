@@ -319,7 +319,7 @@ describe('@fabric/core/types/wallet', function () {
     });
 
     it('Wallet.purchaseContentHashHex matches publishedDocumentEnvelope', function () {
-      const { purchaseContentHashHex: envHash } = require('../functions/publishedDocumentEnvelope');
+      const { purchaseContentHashHex: envHash } = require('../types/document').publishEnvelope;
       const docId = 'wallet-l1-doc';
       const buf = Buffer.from('verify before spend', 'utf8');
       const parsed = {

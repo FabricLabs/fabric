@@ -1515,7 +1515,7 @@ class Wallet extends Service {
   }
 
   static purchaseContentHashHex (documentId, parsed) {
-    return require('../functions/documentPaymentHash').purchaseContentHashHex(documentId, parsed);
+    return require('./document').resolveContentHash.purchaseContentHashHex(documentId, parsed);
   }
 
   /**
@@ -1524,7 +1524,7 @@ class Wallet extends Service {
    * @returns {{ contentHashHex: string, binding: string }}
    */
   static resolveDocumentContentHashHex (opts) {
-    return require('../functions/documentPaymentHash').resolveDocumentContentHashHex(opts);
+    return require('./document').resolveContentHash.resolveDocumentContentHashHex(opts);
   }
 }
 

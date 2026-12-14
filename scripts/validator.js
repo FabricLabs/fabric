@@ -31,13 +31,13 @@ const FABRIC_SEED = environment.readVariable('FABRIC_SEED');
 const FABRIC_XPRV = environment.readVariable('FABRIC_XPRV');
 const FABRIC_XPUB = environment.readVariable('FABRIC_XPUB');
 
-console.log('seed:', FABRIC_SEED);
+console.log('seed:', FABRIC_SEED ? '[set]' : '[unset]');
 
 const key = new Key({
   private: FIXTURE_SEED
 });
 
-console.log('key:', key);
+console.log('key:', key.pubkey);
 
 /* const bond = Buffer.from([
     0x51, // witness v1

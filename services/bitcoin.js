@@ -330,6 +330,81 @@ class Bitcoin extends Service {
   }
 
   /**
+   * Identity of a cookie file before bitcoind is spawned. `null` when the file
+   * is absent. A later read is fresh only when the bytes differ from this.
+   * @param {string} cookiePath
+   * @returns {Promise<{ mtimeMs: number, size: number, hash: string }|null>}
+   */
+  static async snapshotRpcCookie (cookiePath) {
+    const rawPath = typeof cookiePath === 'string' ? cookiePath : '';
+    if (!rawPath.trim() || rawPath.includes('\0') || rawPath.length > BITCOIN_COOKIE_PATH_MAX_LEN) return null;
+    const p = path.normalize(rawPath.trim());
+    let stat;
+    try {
+      stat = await fs.promises.stat(p);
+    } catch {
+      return null;
+    }
+    let raw;
+    try {
+      raw = await fs.promises.readFile(p);
+    } catch {
+      return null;
+    }
+    return {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      hash: crypto.createHash('sha256').update(raw).digest('hex')
+    };
+  }
+
+  /**
+   * Cookie credentials only after the file has been replaced.
+   * `previous` is a {@link Bitcoin.snapshotRpcCookie} taken before spawn:
+   * the same bytes are the previous process, even when a coarse timestamp
+   * still looks recent. With no snapshot, a timestamp older than one second
+   * before `sinceMs` is refused (one-second filesystem clocks). A read that
+   * races the rewrite returns null so the caller polls again.
+   * @param {string} cookiePath
+   * @param {number} sinceMs
+   * @param {{ mtimeMs: number, size: number, hash: string }|null} [previous]
+   * @returns {Promise<{ username: string, password: string }|null>}
+   */
+  static async readFreshRpcCookieCredentials (cookiePath, sinceMs, previous) {
+    const rawPath = typeof cookiePath === 'string' ? cookiePath : '';
+    if (!rawPath.trim() || rawPath.includes('\0') || rawPath.length > BITCOIN_COOKIE_PATH_MAX_LEN) return null;
+    const p = path.normalize(rawPath.trim());
+    const since = Number(sinceMs);
+    if (!Number.isFinite(since)) return Bitcoin.tryReadRpcCookieFileCredentials(p);
+    let before;
+    try {
+      before = await fs.promises.stat(p);
+    } catch {
+      return null;
+    }
+    let raw;
+    try {
+      raw = await fs.promises.readFile(p);
+    } catch {
+      return null;
+    }
+    const hash = crypto.createHash('sha256').update(raw).digest('hex');
+    if (previous && previous.hash === hash) return null;
+    if (previous == null && before.mtimeMs + 999 < since) return null;
+    const text = raw.toString('utf8').trim();
+    const split = text.indexOf(':');
+    if (split === -1) return null;
+    let after;
+    try {
+      after = await fs.promises.stat(p);
+    } catch {
+      return null;
+    }
+    if (after.mtimeMs !== before.mtimeMs || after.size !== before.size) return null;
+    return { username: text.slice(0, split), password: text.slice(split + 1) };
+  }
+
+  /**
    * `.cookie` path under a resolved bitcoind datadir root for the given Fabric network.
    * @param {string} datadirRoot Absolute or project-relative resolved datadir (Core {@code -datadir} value).
    * @param {string} network
@@ -3318,8 +3393,16 @@ class Bitcoin extends Service {
         params.push(...this.settings.bitcoinExtraParams);
       }
 
-      // Spawn process
+      // Spawn process. The cookie on disk now belongs to the previous process.
       if (this.settings.debug) this.emit('debug', '[FABRIC:BITCOIN] Spawning bitcoind process...');
+      let priorCookie = null;
+      if (useCookieAuth) {
+        try {
+          const root = Bitcoin.resolveBitcoinDatadirForLocalAccess(datadir);
+          if (root) priorCookie = await Bitcoin.snapshotRpcCookie(Bitcoin.cookiePathForBitcoind(root, this.settings.network));
+        } catch (_) { priorCookie = null; }
+      }
+      const spawnedAt = Date.now();
       const child = children.spawn('bitcoind', params);
 
       // Store the child process reference
@@ -3433,11 +3516,11 @@ class Bitcoin extends Service {
           throw new Error(`[FABRIC:BITCOIN] Invalid or unsafe datadir for cookie auth: ${datadir}`);
         }
         const cookiePath = Bitcoin.cookiePathForBitcoind(datadirRoot, this.settings.network);
-        const cookieTimeoutMs = 15000;
+        const cookieTimeoutMs = 60000;
         const cookiePollMs = 100;
         const cookieDeadline = Date.now() + cookieTimeoutMs;
         while (Date.now() < cookieDeadline) {
-          const creds = await Bitcoin.tryReadRpcCookieFileCredentials(cookiePath);
+          const creds = await Bitcoin.readFreshRpcCookieCredentials(cookiePath, spawnedAt, priorCookie);
           if (creds) {
             this.settings.username = creds.username;
             this.settings.password = creds.password;

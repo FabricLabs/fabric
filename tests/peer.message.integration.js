@@ -490,7 +490,7 @@ describe('peer/message integration (mesh & secure delivery)', function () {
     hub.connections[origin] = { _writeFabric: () => {}, destroy: () => {} };
     hub.peers[origin] = { id: 'p', publicKey: k.pubkey };
 
-    const { createContractProposalMessage } = require('../functions/contractProposal');
+    const { createContractProposalMessage } = require('../types/contract').proposal;
     const inner = Message.fromVector(['P2P_BASE_MESSAGE', JSON.stringify({ type: 'Accept', object: { n: 1 } })]);
     inner.signWithKey(k);
     const proposal = createContractProposalMessage(k, { messages: [inner], contractId: 'goon-contract' });

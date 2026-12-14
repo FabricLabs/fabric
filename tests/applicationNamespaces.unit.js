@@ -10,7 +10,7 @@ const {
   ACTIVITY_TYPES,
   isApplicationOuterType,
   isKnownContractBodyType
-} = require('../functions/applicationNamespaces');
+} = require('../types/contract').namespaces;
 
 describe('applicationNamespaces', function () {
   it('outer opcodes match constants', function () {
@@ -72,12 +72,12 @@ const {
   loadDoc,
   normalizeGenesis,
   resolveMaxJournalEntries
-} = require('../functions/contractMessageAccumulate');
-const { stateDigest } = require('../functions/sidechainState');
+} = require('../types/contract').Journal.accumulate;
+const { stateDigest } = require('../types/chain').sidechain;
 const { pubkeyXOnly } = require('../types/key');
 const {
   signProposalVote
-} = require('../functions/groupChangeGovernance');
+} = require('../types/federation').governance;
 const SIGNING_TAGS = require('../types/key').TAGS;
 const {
   OP_CONTRACT_SIGN,
@@ -92,7 +92,7 @@ const {
   allPhasesComplete,
   aggregatePhaseFlags,
   pendingForRelay
-} = require('../functions/contractMessageCommit');
+} = require('../types/contract').Journal.commit;
 
 function signContractMessage (key, contractId, type, object) {
   const body = JSON.stringify({
@@ -541,7 +541,7 @@ describe('@fabric/core contractMessageAccumulate', function () {
     const {
       isSyncTrackedType,
       ensureDeliveryPending
-    } = require('../functions/contractMessageAccumulate');
+    } = require('../types/contract').Journal.accumulate;
     assert.strictEqual(isSyncTrackedType('GroupChange'), true);
     assert.strictEqual(isSyncTrackedType('GroupChat'), true);
     assert.strictEqual(isSyncTrackedType('MessageReceipt'), false);
@@ -916,7 +916,7 @@ describe('@fabric/core contractMessageCommit', function () {
       normalizePubkeyList,
       authorAllowedByReaders,
       authorizeIngest
-    } = require('../functions/contractMessageAccumulate');
+    } = require('../types/contract').Journal.accumulate;
     const cid = 'c'.repeat(64);
     const readers = normalizePubkeyList(['*', '02' + 'ab'.repeat(32)]);
     assert.ok(readers.includes('*'));
@@ -959,7 +959,7 @@ const {
   DEFAULT_MAX_ENTRIES,
   ABSOLUTE_MAX_ENTRIES,
   clampMaxEntries
-} = require('../functions/contractMessageQueue');
+} = require('../types/contract').Journal.queue;
 
 describe('@fabric/core contractMessageQueue', function () {
   const contractId = 'd'.repeat(64);

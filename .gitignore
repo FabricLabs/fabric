@@ -110,6 +110,13 @@ stores
 # Local password lists. Never a contract.
 contracts/passwords.txt
 
+# Local-only experiments. Not part of the repository or the package.
+.local/
+tests/functions.magnet.js
+scripts/check-downstream-imports.js
+tests/scripts.checkDownstreamImports.js
+tests/simulator/
+
 # Local Hub dev state (see scripts/run-local-hub.sh)
 .hub-dev-data/
 

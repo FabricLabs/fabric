@@ -961,7 +961,7 @@ const {
   ingestMessageBuffer,
   tipFromDoc,
   loadDoc
-} = require('../functions/contractMessageAccumulate');
+} = require('../types/contract').Journal.accumulate;
 
 describe('Contract.resolveSpend / ARC withdrawals', function () {
   it('normalizeGenesis maps proposedPolicy + messageTypes', function () {

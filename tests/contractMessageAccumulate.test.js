@@ -13,12 +13,12 @@ const {
   loadDoc,
   normalizeGenesis,
   resolveMaxJournalEntries
-} = require('../functions/contractMessageAccumulate');
-const { stateDigest } = require('../functions/sidechainState');
+} = require('../types/contract').Journal.accumulate;
+const { stateDigest } = require('../types/chain').sidechain;
 const { pubkeyXOnly } = require('../types/key');
 const {
   signProposalVote
-} = require('../functions/groupChangeGovernance');
+} = require('../types/federation').governance;
 const {
   OP_CONTRACT_SIGN,
   issueCapability
@@ -32,7 +32,7 @@ const {
   allPhasesComplete,
   aggregatePhaseFlags,
   pendingForRelay
-} = require('../functions/contractMessageCommit');
+} = require('../types/contract').Journal.commit;
 const { signContractMessage } = require('./fixtures/contractMessage');
 const SIGNING_TAGS = require('../types/key').TAGS;
 
@@ -475,7 +475,7 @@ describe('@fabric/core contractMessageAccumulate', function () {
     const {
       isSyncTrackedType,
       ensureDeliveryPending
-    } = require('../functions/contractMessageAccumulate');
+    } = require('../types/contract').Journal.accumulate;
     assert.strictEqual(isSyncTrackedType('GroupChange'), true);
     assert.strictEqual(isSyncTrackedType('GroupChat'), true);
     assert.strictEqual(isSyncTrackedType('MessageReceipt'), false);
@@ -914,7 +914,7 @@ describe('@fabric/core contractMessageCommit', function () {
       normalizePubkeyList,
       authorAllowedByReaders,
       authorizeIngest
-    } = require('../functions/contractMessageAccumulate');
+    } = require('../types/contract').Journal.accumulate;
     const cid = 'c'.repeat(64);
     const readers = normalizePubkeyList(['*', '02' + 'ab'.repeat(32)]);
     assert.ok(readers.includes('*'));

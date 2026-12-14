@@ -16,11 +16,4 @@ describe('functions/documentSealedExchange (content key)', function () {
       64
     );
   });
-
-  it('contentKeyStorePath is stable', function () {
-    assert.strictEqual(
-      documentContentKey.contentKeyStorePath('abc'),
-      'documents/abc.content-key'
-    );
-  });
 });

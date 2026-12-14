@@ -263,6 +263,22 @@ class Channel extends State {
 
     this['@id'] = this.id;
     this.status = 'initialized';
+    const config = settings || {};
+    const Machine = require('./machine');
+    this.machine = config.machine || new Machine({
+      channelId: this.id,
+      program: config.program || null
+    });
+    this.circuit = config.circuit || null;
+    this._state.program = config.program || null;
+    this._state.violations = [];
+    const Chain = require('./chain');
+    this.chain = config.chain instanceof Chain
+      ? config.chain
+      : new Chain({
+        network: config.network || 'regtest',
+        name: this.id
+      });
 
     return this;
   }
@@ -279,6 +295,107 @@ class Channel extends State {
     return this._state.counterparty || null;
   }
 
+  /**
+   * Program both peers run on their local {@link Machine}.
+   * @returns {Object|null}
+   */
+  get program () {
+    return this._state.program || this.settings.program || null;
+  }
+
+  /**
+   * Run the shared program on this peer's Machine. A policy failure updates the
+   * Contract and returns the slash and L1 enforcement behaviors.
+   * @param {*} [input]
+   * @param {Object} [options]
+   * @returns {Promise<Object>}
+   */
+  async watch (input, options) {
+    const opts = options || {};
+    const program = opts.program || this.program;
+    if (!program) return { ok: true, violation: null, result: null };
+    const result = await this.machine.constructor.run(program, Object.assign({
+      input: input,
+      witness: opts.witness,
+      context: opts.context,
+      machine: this.machine,
+      contract: this.contract || opts.contract
+    }, opts.run || {}));
+    const policy = opts.policy || this.settings.policy;
+    let violation = null;
+    if (typeof policy === 'function') violation = policy(result, this) || null;
+    else if (result && result.ok === false) violation = { reason: result.error || 'program rejected' };
+    if (!violation) return { ok: true, violation: null, result: result };
+    return this._applyViolation(violation, result, opts);
+  }
+
+  /**
+   * Garble a public program. Pass <code>options.garble</code>, or override this
+   * method on a subclass, to supply a real garbler. Otherwise the program passes through.
+   * @param {*} program
+   * @param {Object} [options]
+   * @returns {*}
+   */
+  garble (program, options) {
+    const opts = options || {};
+    const Circuit = require('./circuit');
+    if (typeof opts.garble === 'function') {
+      const made = opts.garble.call(this, program, opts);
+      if (made instanceof Circuit) return made;
+    }
+    const circuit = program instanceof Circuit
+      ? program
+      : (this.circuit instanceof Circuit ? this.circuit : new Circuit());
+    return circuit.garble(program instanceof Circuit ? program : circuit, opts);
+  }
+
+  /**
+   * @param {Object} violation
+   * @param {Object} result
+   * @param {Object} opts
+   * @returns {Object}
+   * @private
+   */
+  _applyViolation (violation, result, opts) {
+    const record = {
+      at: Date.now(),
+      reason: violation.reason || 'policy violation',
+      runCommitmentHex: result && result.runCommitmentHex ? result.runCommitmentHex : null
+    };
+    this._state.violations.push(record);
+    const contract = opts.contract || this.settings.contract;
+    if (contract && contract._state && contract._state.content) {
+      if (!Array.isArray(contract._state.content.violations)) contract._state.content.violations = [];
+      contract._state.content.violations.push(record);
+    }
+    let slash = null;
+    const deposit = violation.deposit || opts.deposit || this.settings.deposit;
+    const fraudProof = violation.fraudProof || opts.fraudProof || this.settings.fraudProof;
+    if (deposit && fraudProof) {
+      const Bond = require('./bond');
+      slash = Bond.preparePenaltySpend(deposit, {
+        fraudProof: fraudProof,
+        fundedTxHex: violation.fundedTxHex || opts.fundedTxHex || this.settings.fundedTxHex,
+        destinationAddress: violation.destinationAddress || opts.destinationAddress || this.settings.penaltyAddress,
+        feeSats: violation.feeSats != null ? violation.feeSats : opts.feeSats,
+        consumed: opts.consumed
+      });
+    }
+    const publish = (typeof opts.publishEnforcement === 'function' && opts.publishEnforcement)
+      || (typeof this.settings.publishEnforcement === 'function' && this.settings.publishEnforcement);
+    const enforcement = publish
+      ? publish.call(this, record, result)
+      : { published: false, transaction: violation.enforcementTx || null };
+    if (typeof this.commit === 'function') this.commit();
+    return {
+      ok: false,
+      violation: record,
+      result: result,
+      slash: slash,
+      enforcement: enforcement
+    };
+  }
+
   get balance () {
     return this._state.value.outgoing;
   }
@@ -286,7 +403,6 @@ class Channel extends State {
   set balance (amount) {
     this._state.value.outgoing = amount;
     this.commit();
-    return this.balance;
   }
 
   /**
@@ -790,15 +906,15 @@ Channel.buildHtlcOutput = function buildHtlcOutput (opts = {}) {
     if (holder === 'receiver') {
       claimCsv = toSelfDelay;
       timeoutCsv = toSelfDelay + CHANNEL_DEFAULTS.htlcClaimWindowBlocks;
-      leaves.push(buildHashlockLeaf({ id: 'claim', commitmentHex: paymentHashHex, pubkeyHex: receiver, after: { type: 'csv', blocks: claimCsv } }));
+      leaves.push(buildHashlockLeaf({ id: 'claim', commitmentHex: paymentHashHex, pubkeyHex: receiver, preimageBytes: 32, after: { type: 'csv', blocks: claimCsv } }));
     } else {
       timeoutCsv = toSelfDelay;
-      leaves.push(buildHashlockLeaf({ id: 'claim', commitmentHex: paymentHashHex, pubkeyHex: receiver }));
+      leaves.push(buildHashlockLeaf({ id: 'claim', commitmentHex: paymentHashHex, pubkeyHex: receiver, preimageBytes: 32 }));
     }
     leaves.push(timeoutLeaf(timeoutCsv));
     leaves.push(buildSpendLeaf({ id: 'revocation', keys: [revocation], threshold: 1 }));
   } else {
-    leaves.push(buildHashlockLeaf({ id: 'claim', commitmentHex: paymentHashHex, pubkeyHex: receiver }));
+    leaves.push(buildHashlockLeaf({ id: 'claim', commitmentHex: paymentHashHex, pubkeyHex: receiver, preimageBytes: 32 }));
     leaves.push(buildSpendLeaf({ id: 'timeout', keys: [sender], threshold: 1, after: expireAfter }));
   }
   const tree = composeTaprootTree({ network, leaves });
@@ -1367,8 +1483,22 @@ const MAX_TRANSFERS = 1024;
 function transferRef (ref, label) {
   if (ref == null || ref === '') return null;
   const s = String(ref);
-  if (s.length > 256 || /[\u0000-\u001f\u007f]/.test(s)) throw new Error(`${label}: transfer ref must be ≤ 256 printable characters`);
+  if (s.length > 256 || hasAsciiControl(s)) throw new Error(`${label}: transfer ref must be ≤ 256 printable characters`);
   return s;
+}
+
+/**
+ * Whether `s` holds an ASCII control character (U+0000–U+001F or U+007F).
+ * @param {string} s
+ * @returns {boolean}
+ * @private
+ */
+function hasAsciiControl (s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) return true;
+  }
+  return false;
 }
 
 /**
@@ -1570,6 +1700,30 @@ class ChannelSession {
     return !!s.pending || s.remoteRevokedThrough < s.number - 1 || s.localRevokedThrough < s.number - 1;
   }
 
+  /**
+   * Whether the counterparty still holds a commitment we signed for a state
+   * at or below `n` that is not the one we kept: a proposal we abandoned in a
+   * tie-break (`remoteAlternates`), live until that state is revoked. Until
+   * then nothing that state added is final — the counterparty may broadcast
+   * the alternate without it.
+   * @param {number} [n] state number (default: any)
+   * @returns {boolean}
+   */
+  hasUnrevokedAlternate (n = Infinity) {
+    const alt = this._state.remoteAlternates || {};
+    return Object.keys(alt).some((k) => Number(k) <= n && Array.isArray(alt[k]) && alt[k].length > 0);
+  }
+
+  /**
+   * Whether state `n` is final for us: the counterparty revoked every state
+   * before it and holds no unrevoked alternate at or below it.
+   * @param {number} n
+   * @returns {boolean}
+   */
+  isFinal (n) {
+    return this._state.remoteRevokedThrough >= n - 1 && !this.hasUnrevokedAlternate(n);
+  }
+
   /** @private */
   _localSecret (n) { return Channel.commitmentSecret(this._seed, n); }
   /** @private */
@@ -1720,6 +1874,10 @@ class ChannelSession {
       throw new Error('revoke: signed ChannelRevoke artifact required');
     }
     if (Math.floor(Number(revoke.number)) !== n) throw new Error(`revoke: expected state ${n}, got ${revoke.number}`);
+    // Only a state already replaced can be revoked: revealing the secret of
+    // the current or a future state would let the watermark skip a state the
+    // counterparty never revoked.
+    if (!(n >= 0 && n < s.number)) throw new Error(`revoke: state ${n} is not replaced yet (current ${s.number})`);
     const secret = String(revoke.perCommitmentSecret || '').toLowerCase();
     if (!HEX64.test(secret)) throw new Error('revoke: perCommitmentSecret must be 32-byte hex');
     const known = s.revokedSecrets[n];
@@ -1737,10 +1895,14 @@ class ChannelSession {
     const targets = [s.remoteCommitments[n]].concat(s.remoteAlternates[n] || []).filter(Boolean);
     if (revoke.commitmentTxid && targets.length && !targets.some((t) => t.txid === String(revoke.commitmentTxid))) throw new Error('revoke: names a commitment txid we did not sign');
     for (const rc of targets) s.revoked[rc.txid] = { number: n, perCommitmentSecretHex: secret, pointHex: rc.pointHex, state: rc.state, revoke };
-    delete s.remoteCommitments[n];
-    delete s.remoteAlternates[n];
+    Reflect.deleteProperty(s.remoteCommitments, n);
+    Reflect.deleteProperty(s.remoteAlternates, n);
     s.revokedSecrets[n] = secret;
-    if (n > s.remoteRevokedThrough) s.remoteRevokedThrough = n;
+    // The watermark covers contiguous revocations only: every state at or
+    // below it has a verified secret.
+    let w = s.remoteRevokedThrough;
+    while (s.revokedSecrets[w + 1]) w++;
+    s.remoteRevokedThrough = w;
   }
 
   /**
@@ -1779,7 +1941,11 @@ class ChannelSession {
     const s = this._state;
     if (!s.localTxids) s.localTxids = {};
     s.localTxids[commitment.number] = commitment.txid;
-    for (const k of Object.keys(s.localTxids)) if (Number(k) < commitment.number - 2) delete s.localTxids[k];
+    for (const k of Object.keys(s.localTxids)) {
+      if (Number(k) < commitment.number - 2) {
+        Reflect.deleteProperty(s.localTxids, k);
+      }
+    }
   }
 
   /**
@@ -1841,13 +2007,14 @@ class ChannelSession {
   }
 
   /**
-   * Offer an HTLC (pay for one chunk): moves `amountSats` from our balance
-   * into a pending HTLC and returns the `ChannelCommitment` proposal.
-   * `expireAfter − tip` must be at least {@link Channel.minHtlcExpiryDelta}.
+   * The checks {@link ChannelSession#offerHtlc} runs before it proposes.
+   * Does not change the session, so a swap-in can refuse an amount the
+   * channel cannot hold before it hands out a funding address.
    * @param {object} htlc `{ id?, amountSats, paymentHashHex, blobHashHex?, expireAfter, forwardOf? }`
-   * @returns {object}
+   * @returns {object} the HTLC row that would be proposed
+   * @private
    */
-  offerHtlc (htlc = {}) {
+  assertHtlcOffer (htlc = {}) {
     if (this._state.status !== 'open') throw new Error(`offerHtlc: channel ${this._state.status}`);
     if (this.busy) throw new Error('offerHtlc: channel busy (previous update not yet revoked)');
     const amount = Math.floor(Number(htlc.amountSats) || 0);
@@ -1861,7 +2028,32 @@ class ChannelSession {
     const row = { id, amountSats: amount, paymentHashHex, blobHashHex: htlc.blobHashHex || null, direction: 'offered', expireAfter: heightLock(htlc.expireAfter), forwardOf: htlc.forwardOf || null };
     const htlcs = this._state.htlcs.concat([row]);
     this._checkHtlcPolicy(row, htlcs, this._state.localSats - amount, 'local');
-    return this._propose(htlcs, { localSats: this._state.localSats - amount, remoteSats: this._state.remoteSats }, { extra: { htlc: Object.assign({}, row) }, intent: { kind: 'offer', htlc: Object.assign({}, row) } });
+    const s = this._state;
+    const fee = s.feerate ? this._feeFor(s.feerate, htlcs.length) : s.feeSats;
+    if (fee > s.policy.maxCommitFeeSats && fee !== s.feeSats) {
+      throw new Error(`commitment fee ${fee} above maxCommitFeeSats ${s.policy.maxCommitFeeSats}`);
+    }
+    if (!s.feerate && htlcs.length > s.htlcs.length && fee < Channel.commitmentFeeSats(s.policy.minFeerate, htlcs.length)) {
+      throw new Error(`commitment fee ${fee} below ${s.policy.minFeerate} sat/vB for ${htlcs.length} HTLCs (raise it with updateFee)`);
+    }
+    const delta = fee - s.feeSats;
+    const localAfter = s.localSats - amount - (this.isFunder ? delta : 0);
+    const remoteAfter = s.remoteSats - (this.isFunder ? 0 : delta);
+    if (localAfter < 0 || remoteAfter < 0) throw new Error('funder cannot cover the fee');
+    return row;
+  }
+
+  /**
+   * Offer an HTLC (pay for one chunk): moves `amountSats` from our balance
+   * into a pending HTLC and returns the `ChannelCommitment` proposal.
+   * `expireAfter − tip` must be at least {@link Channel.minHtlcExpiryDelta}.
+   * @param {object} htlc `{ id?, amountSats, paymentHashHex, blobHashHex?, expireAfter, forwardOf? }`
+   * @returns {object}
+   */
+  offerHtlc (htlc = {}) {
+    const row = this.assertHtlcOffer(htlc);
+    const htlcs = this._state.htlcs.concat([row]);
+    return this._propose(htlcs, { localSats: this._state.localSats - row.amountSats, remoteSats: this._state.remoteSats }, { extra: { htlc: Object.assign({}, row) }, intent: { kind: 'offer', htlc: Object.assign({}, row) } });
   }
 
   /**
@@ -1996,9 +2188,11 @@ class ChannelSession {
    * abandon our unanswered proposal (lost a simultaneous-proposal
    * tie-break): restore the last countersigned state and queue the intent for
    * {@link ChannelSession#repropose}.
+   * @param {Object} [opts]
+   * @param {boolean} [opts.replay=true] queue the abandoned intent for {@link ChannelSession#repropose}
    * @private
    */
-  _rollback () {
+  _rollback (opts = {}) {
     const s = this._state;
     const r = s.rollback;
     if (!r || !s.pending) throw new Error('rollback: no proposal to roll back');
@@ -2015,7 +2209,7 @@ class ChannelSession {
     s.remoteSig = s.lastSigned && s.lastSigned.number === r.number ? s.lastSigned.sig : null;
     this._localCommitment = this._buildLocal(s.htlcs, s.number, r, r.feeSats);
     this._rememberLocal(this._localCommitment);
-    if (s.intent) s.rolledBack.push(s.intent);
+    if (s.intent && opts.replay !== false) s.rolledBack.push(s.intent);
     s.rollback = null;
     s.intent = null;
     s.outbox.update = null;
@@ -2266,7 +2460,11 @@ class ChannelSession {
     const s = this._state;
     if (s.remotePoints[n] && s.remotePoints[n] !== p) throw new Error(`receive: counterparty changed its per-commitment point for state ${n}`);
     s.remotePoints[n] = p;
-    for (const k of Object.keys(s.remotePoints)) if (Number(k) < s.remoteRevokedThrough) delete s.remotePoints[k];
+    for (const k of Object.keys(s.remotePoints)) {
+      if (Number(k) < s.remoteRevokedThrough) {
+        Reflect.deleteProperty(s.remotePoints, k);
+      }
+    }
   }
 
   /**
@@ -2310,6 +2508,9 @@ class ChannelSession {
     s.localSats = Math.floor(Number(body.remoteSats) || 0);
     s.remoteSats = Math.floor(Number(body.localSats) || 0);
     if (s.localSats !== 0) throw new Error('receive: non-funder must open with a zero balance');
+    // Our balance on the funder's commitment pays our own payout address,
+    // announced in the reply; the funder's `remoteAddress` is never used.
+    if (!this._payoutScript(this.localAddress)) throw new Error('receive: no valid payout address (localAddress) for this channel');
     const remote = this._signRemote([], 0, { localSats: s.localSats, remoteSats: s.remoteSats }, s.feeSats);
     this._localCommitment = this._buildLocal([], 0, { localSats: s.localSats, remoteSats: s.remoteSats }, s.feeSats);
     this._rememberLocal(this._localCommitment);
@@ -2325,10 +2526,37 @@ class ChannelSession {
       signatureHex: remote.sigHex,
       psbtBase64: remote.sig,
       perCommitmentPoint: this._localPoint(0),
-      nextPerCommitmentPoint: this._localPoint(1)
+      nextPerCommitmentPoint: this._localPoint(1),
+      payoutAddress: this.localAddress
     });
     s.outbox.update = reply;
     return reply;
+  }
+
+  /**
+   * output script for `address` on this channel's network, or `null`
+   * @private
+   */
+  _payoutScript (address) {
+    const a = String(address || '').trim();
+    if (!a) return null;
+    try { return bitcoin.address.toOutputScript(a, networkForFabricName(this.network)); } catch (_) { return null; }
+  }
+
+  /**
+   * Funder: adopt the payout address the counterparty named in its reply to
+   * `ChannelOpen`, before anything is signed, and rebuild our commitment #0.
+   * @private
+   */
+  _adoptRemotePayout (address) {
+    const s = this._state;
+    if (s.number !== 0 || s.lastSigned) throw new Error('receive: payout address only on the reply to ChannelOpen');
+    if (!this._payoutScript(address)) throw new Error('receive: counterparty payoutAddress is not a valid address on this network');
+    const a = String(address).trim();
+    if (a === this.remoteAddress) return;
+    this.remoteAddress = a;
+    this._localCommitment = this._buildLocal([], 0);
+    this._rememberLocal(this._localCommitment);
   }
 
   /**
@@ -2337,6 +2565,7 @@ class ChannelSession {
    */
   _receiveCountersignature (body) {
     const s = this._state;
+    if (s.number === 0 && body.perCommitmentPoint && body.payoutAddress != null) this._adoptRemotePayout(body.payoutAddress);
     const check = Channel.verifyCommitmentSignature(this._localCommitment.psbtBase64, body.signatureHex || body.psbtBase64, this.funding.remotePubkey, this.network);
     if (!check.ok) throw new Error(`receive: ${check.reason}`);
     if (s.number === 0 && body.perCommitmentPoint) {
@@ -2545,7 +2774,9 @@ class ChannelSession {
     const theirRemoteRevoked = int(body.remoteRevokedThrough);
     for (let n = Math.max(0, theirRemoteRevoked + 1, s.localRevokedThrough - 2); n <= s.localRevokedThrough; n++) out.push(this._revokeBody(n));
     const update = s.outbox && s.outbox.update;
-    if (update && int(body.lastSignedNumber) < s.number && bodyNumber(update) === s.number) out.push(update);
+    // A swap-in offer is held until its on-chain funding is confirmed. Resending
+    // it here would publish that offer on reconnect.
+    if (update && !(s.outbox && s.outbox.hold) && int(body.lastSignedNumber) < s.number && bodyNumber(update) === s.number) out.push(update);
     return out;
   }
 
@@ -2595,7 +2826,7 @@ class ChannelSession {
       if (h.direction === 'received') {
         const pre = this._preimages.get(h.paymentHashHex);
         if (pre) {
-          if (!onChain && current && live && !this.busy && this.canFulfil(current, tip)) {
+          if (!onChain && current && live && !this.busy && !this.hasUnrevokedAlternate() && this.canFulfil(current, tip)) {
             try { bodies.push(this.fulfillHtlc(h.id, pre)); continue; } catch (_) { /* fall through to the on-chain path */ }
           }
           if (onChain || expire - tip <= delay + safety) {
@@ -2888,10 +3119,34 @@ class ChannelSession {
       // Exits are not exported: rebuild the last countersigned state's,
       // rooted here (every earlier state is revoked).
       const ls = s._state.lastSigned;
+      let c = null;
       try {
-        const c = s._buildLocal(cloneHtlcs(ls.htlcs), ls.number, ls, ls.feeSats);
-        if (c.txid === ls.txid) s._recordExit(ls.number, c, ls.sig);
+        c = s._buildLocal(cloneHtlcs(ls.htlcs), ls.number, ls, ls.feeSats);
       } catch (_) { /* advisory */ }
+      if (c && c.txid === ls.txid) s._recordExit(ls.number, c, ls.sig);
+      else if (c && Array.isArray(ls.htlcs) && ls.htlcs.length) {
+        // A snapshot exported before HTLC claim leaves committed to the
+        // preimage size: its countersigned commitment no longer rebuilds,
+        // so it would restore with no exit. Refuse it; settle or fail its
+        // HTLCs (or close the channel) on the old version, then upgrade.
+        throw new Error('channel snapshot has HTLCs under the old claim script: settle them before upgrading');
+      }
+    }
+    // Revoked counterparty commitments are justice transactions. Rebuilding
+    // one with a newer claim script changes its txid, and the penalty is
+    // then skipped. Refuse the snapshot while any such commitment remains.
+    for (const [txid, stale] of Object.entries(s._state.revoked || {})) {
+      const htlcs = stale && stale.state && stale.state.htlcs;
+      if (!Array.isArray(htlcs) || !htlcs.length || !stale.pointHex) continue;
+      let commitment = null;
+      try {
+        commitment = Channel.buildCommitment(s.funding, Object.assign({ fundedTxHex: s.fundedTxHex }, stale.state), { holder: 'remote', holderPoint: stale.pointHex });
+      } catch (_) {
+        commitment = null;
+      }
+      if (!commitment || commitment.txid !== txid) {
+        throw new Error('channel snapshot has HTLCs under the old claim script: settle them before upgrading');
+      }
     }
     return s;
   }
