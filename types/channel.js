@@ -2007,13 +2007,14 @@ class ChannelSession {
   }
 
   /**
-   * Offer an HTLC (pay for one chunk): moves `amountSats` from our balance
-   * into a pending HTLC and returns the `ChannelCommitment` proposal.
-   * `expireAfter − tip` must be at least {@link Channel.minHtlcExpiryDelta}.
+   * The checks {@link ChannelSession#offerHtlc} runs before it proposes.
+   * Does not change the session, so a swap-in can refuse an amount the
+   * channel cannot hold before it hands out a funding address.
    * @param {object} htlc `{ id?, amountSats, paymentHashHex, blobHashHex?, expireAfter, forwardOf? }`
-   * @returns {object}
+   * @returns {object} the HTLC row that would be proposed
+   * @private
    */
-  offerHtlc (htlc = {}) {
+  assertHtlcOffer (htlc = {}) {
     if (this._state.status !== 'open') throw new Error(`offerHtlc: channel ${this._state.status}`);
     if (this.busy) throw new Error('offerHtlc: channel busy (previous update not yet revoked)');
     const amount = Math.floor(Number(htlc.amountSats) || 0);
@@ -2027,7 +2028,32 @@ class ChannelSession {
     const row = { id, amountSats: amount, paymentHashHex, blobHashHex: htlc.blobHashHex || null, direction: 'offered', expireAfter: heightLock(htlc.expireAfter), forwardOf: htlc.forwardOf || null };
     const htlcs = this._state.htlcs.concat([row]);
     this._checkHtlcPolicy(row, htlcs, this._state.localSats - amount, 'local');
-    return this._propose(htlcs, { localSats: this._state.localSats - amount, remoteSats: this._state.remoteSats }, { extra: { htlc: Object.assign({}, row) }, intent: { kind: 'offer', htlc: Object.assign({}, row) } });
+    const s = this._state;
+    const fee = s.feerate ? this._feeFor(s.feerate, htlcs.length) : s.feeSats;
+    if (fee > s.policy.maxCommitFeeSats && fee !== s.feeSats) {
+      throw new Error(`commitment fee ${fee} above maxCommitFeeSats ${s.policy.maxCommitFeeSats}`);
+    }
+    if (!s.feerate && htlcs.length > s.htlcs.length && fee < Channel.commitmentFeeSats(s.policy.minFeerate, htlcs.length)) {
+      throw new Error(`commitment fee ${fee} below ${s.policy.minFeerate} sat/vB for ${htlcs.length} HTLCs (raise it with updateFee)`);
+    }
+    const delta = fee - s.feeSats;
+    const localAfter = s.localSats - amount - (this.isFunder ? delta : 0);
+    const remoteAfter = s.remoteSats - (this.isFunder ? 0 : delta);
+    if (localAfter < 0 || remoteAfter < 0) throw new Error('funder cannot cover the fee');
+    return row;
+  }
+
+  /**
+   * Offer an HTLC (pay for one chunk): moves `amountSats` from our balance
+   * into a pending HTLC and returns the `ChannelCommitment` proposal.
+   * `expireAfter − tip` must be at least {@link Channel.minHtlcExpiryDelta}.
+   * @param {object} htlc `{ id?, amountSats, paymentHashHex, blobHashHex?, expireAfter, forwardOf? }`
+   * @returns {object}
+   */
+  offerHtlc (htlc = {}) {
+    const row = this.assertHtlcOffer(htlc);
+    const htlcs = this._state.htlcs.concat([row]);
+    return this._propose(htlcs, { localSats: this._state.localSats - row.amountSats, remoteSats: this._state.remoteSats }, { extra: { htlc: Object.assign({}, row) }, intent: { kind: 'offer', htlc: Object.assign({}, row) } });
   }
 
   /**
@@ -2162,9 +2188,11 @@ class ChannelSession {
    * abandon our unanswered proposal (lost a simultaneous-proposal
    * tie-break): restore the last countersigned state and queue the intent for
    * {@link ChannelSession#repropose}.
+   * @param {Object} [opts]
+   * @param {boolean} [opts.replay=true] queue the abandoned intent for {@link ChannelSession#repropose}
    * @private
    */
-  _rollback () {
+  _rollback (opts = {}) {
     const s = this._state;
     const r = s.rollback;
     if (!r || !s.pending) throw new Error('rollback: no proposal to roll back');
@@ -2181,7 +2209,7 @@ class ChannelSession {
     s.remoteSig = s.lastSigned && s.lastSigned.number === r.number ? s.lastSigned.sig : null;
     this._localCommitment = this._buildLocal(s.htlcs, s.number, r, r.feeSats);
     this._rememberLocal(this._localCommitment);
-    if (s.intent) s.rolledBack.push(s.intent);
+    if (s.intent && opts.replay !== false) s.rolledBack.push(s.intent);
     s.rollback = null;
     s.intent = null;
     s.outbox.update = null;

@@ -777,6 +777,14 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
     }), /use open/);
     const caller = B.book.sessionFor(A.p.pub);
     const before = caller.balances.localSats;
+    assert.throws(() => A.book.swapIn({
+      counterparty: B.p.pub,
+      amountSats: 25000,
+      paymentHashHex,
+      channelExpireAfter: 2000,
+      refundLockHeight: 4000
+    }), /insufficient local balance/);
+    assert.strictEqual(A.book.sessionFor(B.p.pub).busy, false);
     const swap = A.book.swapIn({
       counterparty: B.p.pub,
       amountSats: amount,
@@ -796,27 +804,42 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
     const bare = new ChannelBook({ localPrivateKey: A.p.priv, network: 'regtest' });
     assert.throws(() => bare.confirmSwapIn(swap, fundedHex), /confirmations source/);
     assert.throws(() => A.book.confirmSwapIn(swap, fundOutput(swap.onchain, amount - 1)), /less than/);
+    const session = A.book.sessionFor(B.p.pub);
+    assert.strictEqual(session.busy, false);
     const shortThenFull = new bitcoin.Transaction();
     shortThenFull.version = 2;
     shortThenFull.addInput(crypto.randomBytes(32), 0);
     shortThenFull.addOutput(swap.onchain.output, BigInt(amount - 1));
     shortThenFull.addOutput(swap.onchain.output, BigInt(amount));
     assert.throws(() => A.book.confirmSwapIn(swap, shortThenFull.toHex()), /not confirmed/);
+    assert.strictEqual(session.busy, false);
+    const tx = bitcoin.Transaction.fromHex(fundedHex);
+    tx.outs.unshift({ script: swap.onchain.output, value: BigInt(amount - 1) });
+    const confirmed = A.book._confirmations;
+    A.book._confirmations = () => 0;
+    assert.throws(() => A.book.confirmSwapIn(swap, tx.toHex()), /not confirmed/);
+    assert.strictEqual(session.busy, false);
+    A.book._confirmations = confirmed;
     assert.throws(() => A.book.confirmSwapIn(swap, fundedHex), /not confirmed/);
-    A.book.setConfirmations(bitcoin.Transaction.fromHex(fundedHex).getId(), 1);
-    A.book.confirmSwapIn(swap, fundedHex);
+    A.book.setConfirmations(tx.getId(), 1);
+    A.book._persist = () => { throw new Error('disk'); };
+    assert.throws(() => A.book.confirmSwapIn(swap, tx.toHex()), /disk/);
+    assert.strictEqual(A.book.sessionFor(B.p.pub).busy, true);
+    A.book._persist = null;
+    A.book.confirmSwapIn(swap, tx.toHex());
     pump();
     const fulfill = caller.fulfillHtlc(caller.state.htlcs[0].id, preimage.toString('hex'));
     B.book.publish(fulfill, caller);
     pump();
     assert.strictEqual(caller.balances.localSats, before + amount);
     const claim = Htlc.signClaim(swap.onchain.prepareClaim({
-      fundedTxHex: fundedHex,
+      fundedTxHex: tx.toHex(),
       preimage,
       destinationAddress: A.p.address,
       feeSats: 500
     }), A.p.priv);
-    assert.strictEqual(spendsFunding(claim.txHex, fundedHex), true);
+    assert.strictEqual(spendsFunding(claim.txHex, tx.toHex()), true);
+    assert.strictEqual(bitcoin.Transaction.fromHex(claim.txHex).ins[0].index, 1);
   });
 
   it('rolls back an inline swap-in when funding is not confirmed', function () {
@@ -846,7 +869,7 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
       channelExpireAfter: 2000,
       refundLockHeight: 4000
     });
-    A.book.sessionFor(B.p.pub)._rollback();
+    assert.strictEqual(A.book.sessionFor(B.p.pub).state.pending, null);
     const unconfirmed = fundOutput(probe.onchain, amount);
     assert.throws(() => A.book.swapIn({
       counterparty: B.p.pub,
@@ -860,6 +883,161 @@ describe('@fabric/core/types/channelBook (host registry)', function () {
     assert.strictEqual(local.state.pending, null);
     assert.strictEqual(local.state.htlcs.length, 0);
     assert.strictEqual(B.book.sessionFor(A.p.pub).state.htlcs.length, 0);
+  });
+
+  it('refuses a swap-in before funding when the fixed fee cannot carry an HTLC', function () {
+    const empty = Channel.commitmentFeeSats(1, 0);
+    const withOne = Channel.commitmentFeeSats(1, 1);
+    const fee = Math.max(Channel.DEFAULTS.minCommitFeeSats, empty);
+    assert.ok(fee < withOne);
+    const { out, pump } = books(2, { tipHeight: () => 10, confirmations: true });
+    const [A, B] = out;
+    const funding = Channel.buildFunding({ network: 'regtest', localPubkey: A.p.pub, remotePubkey: B.p.pub, expireAfter: 5000 });
+    const channelHex = fundingTx(funding.address, 20000);
+    const channelTxid = bitcoin.Transaction.fromHex(channelHex).getId();
+    A.book.setConfirmations(channelTxid, 1);
+    B.book.setConfirmations(channelTxid, 1);
+    A.book.open({
+      remotePubkey: B.p.pub,
+      fundedTxHex: channelHex,
+      capacitySats: 20000,
+      expireAfter: 5000,
+      feeSats: fee,
+      localAddress: A.p.address,
+      remoteAddress: B.p.address
+    });
+    pump();
+    assert.throws(() => A.book.swapIn({
+      counterparty: B.p.pub,
+      amountSats: HTLC_MINIMUM_SATS,
+      paymentHashHex: hashOf(crypto.randomBytes(32).toString('hex')),
+      channelExpireAfter: 2000,
+      refundLockHeight: 4000
+    }), /commitment fee/);
+    assert.strictEqual(A.book.sessionFor(B.p.pub).busy, false);
+  });
+
+  it('keeps a clock-bound swap-in until persistence succeeds', async function () {
+    const { out, pump } = books(2, { tipHeight: () => 10, confirmations: true });
+    const [A, B] = out;
+    const funding = Channel.buildFunding({ network: 'regtest', localPubkey: A.p.pub, remotePubkey: B.p.pub, expireAfter: 5000 });
+    const channelHex = fundingTx(funding.address, 20000);
+    const channelTxid = bitcoin.Transaction.fromHex(channelHex).getId();
+    A.book.setConfirmations(channelTxid, 1);
+    B.book.setConfirmations(channelTxid, 1);
+    A.book.open({
+      remotePubkey: B.p.pub,
+      fundedTxHex: channelHex,
+      capacitySats: 20000,
+      expireAfter: 5000,
+      feeSats: 500,
+      localAddress: A.p.address,
+      remoteAddress: B.p.address
+    });
+    pump();
+    const session = A.book.sessionFor(B.p.pub);
+    const clock = session.number + 1;
+    const amount = HTLC_MINIMUM_SATS;
+    const swap = A.book.swapIn({
+      counterparty: B.p.pub,
+      amountSats: amount,
+      paymentHashHex: hashOf(crypto.randomBytes(32).toString('hex')),
+      channelExpireAfter: 2000,
+      refundLockHeight: 4000,
+      contractClock: clock
+    });
+    const fundedHex = fundOutput(swap.onchain, amount + 2000);
+    A.book.setConfirmations(bitcoin.Transaction.fromHex(fundedHex).getId(), 1);
+    let fail = true;
+    A.book._persist = () => {
+      if (fail) return Promise.reject(new Error('disk'));
+    };
+    await assert.rejects(A.book.confirmSwapIn(swap, fundedHex), /disk/);
+    assert.strictEqual(session.number, clock);
+    assert.strictEqual(session.busy, true);
+    fail = false;
+    A.book.confirmSwapIn(swap, fundedHex);
+    assert.strictEqual(session.state.htlcs.length, 1);
+    pump();
+  });
+
+  it('refuses a swap-in before funding when one more HTLC would exceed the fee cap', function () {
+    const { out, pump } = books(2, { tipHeight: () => 10, confirmations: true });
+    const [A, B] = out;
+    const funding = Channel.buildFunding({ network: 'regtest', localPubkey: A.p.pub, remotePubkey: B.p.pub, expireAfter: 5000 });
+    const channelHex = fundingTx(funding.address, 20000);
+    const channelTxid = bitcoin.Transaction.fromHex(channelHex).getId();
+    A.book.setConfirmations(channelTxid, 1);
+    B.book.setConfirmations(channelTxid, 1);
+    const cap = Channel.commitmentFeeSats(1, 0);
+    A.book.open({
+      remotePubkey: B.p.pub,
+      fundedTxHex: channelHex,
+      capacitySats: 20000,
+      expireAfter: 5000,
+      feerate: 1,
+      policy: { maxCommitFeeSats: cap },
+      localAddress: A.p.address,
+      remoteAddress: B.p.address
+    });
+    pump();
+    assert.ok(Channel.commitmentFeeSats(1, 1) > cap);
+    assert.throws(() => A.book.swapIn({
+      counterparty: B.p.pub,
+      amountSats: HTLC_MINIMUM_SATS,
+      paymentHashHex: hashOf(crypto.randomBytes(32).toString('hex')),
+      channelExpireAfter: 2000,
+      refundLockHeight: 4000
+    }), /maxCommitFeeSats/);
+    assert.strictEqual(A.book.sessionFor(B.p.pub).busy, false);
+  });
+
+  it('does not replay a swap-in whose save was rejected', async function () {
+    const { out, pump } = books(2, { tipHeight: () => 10, confirmations: true });
+    const [A, B] = out;
+    const funding = Channel.buildFunding({ network: 'regtest', localPubkey: A.p.pub, remotePubkey: B.p.pub, expireAfter: 5000 });
+    const channelHex = fundingTx(funding.address, 20000);
+    const channelTxid = bitcoin.Transaction.fromHex(channelHex).getId();
+    A.book.setConfirmations(channelTxid, 1);
+    B.book.setConfirmations(channelTxid, 1);
+    A.book.open({
+      remotePubkey: B.p.pub,
+      fundedTxHex: channelHex,
+      capacitySats: 20000,
+      expireAfter: 5000,
+      feeSats: 500,
+      localAddress: A.p.address,
+      remoteAddress: B.p.address
+    });
+    pump();
+    const amount = HTLC_MINIMUM_SATS;
+    const prepared = A.book.swapIn({
+      counterparty: B.p.pub,
+      amountSats: amount,
+      paymentHashHex: hashOf(crypto.randomBytes(32).toString('hex')),
+      channelExpireAfter: 2000,
+      refundLockHeight: 4000
+    });
+    const fundedHex = fundOutput(prepared.onchain, amount + 2000);
+    A.book.setConfirmations(bitcoin.Transaction.fromHex(fundedHex).getId(), 1);
+    let rejectSave;
+    A.book._persist = () => new Promise((resolve, reject) => { rejectSave = reject; });
+    const saving = A.book.swapIn({
+      counterparty: B.p.pub,
+      amountSats: amount,
+      paymentHashHex: prepared.htlc.paymentHashHex,
+      channelExpireAfter: 2000,
+      refundLockHeight: 4000,
+      fundedTxHex: fundedHex
+    });
+    assert.strictEqual(typeof saving.then, 'function');
+    rejectSave(new Error('disk'));
+    await assert.rejects(saving, /disk/);
+    const session = A.book.sessionFor(B.p.pub);
+    assert.strictEqual(session.busy, false);
+    assert.strictEqual(session.state.rolledBack.length, 0);
+    assert.strictEqual(session.state.htlcs.length, 0);
+    assert.deepStrictEqual(A.book.tick().published, []);
   });
 
   it('swaps channel balance out to an on-chain output', function () {

@@ -530,6 +530,14 @@ describe('@fabric/core/types/program run', function () {
     extension.compile();
     assert.strictEqual(extension.bytecode, '');
     assert.notStrictEqual(extension.bytecode, 'ba');
+    const marker = Buffer.from('fabric-verify-message');
+    const literal = Program.from({ language: 'fabric-opcodes', source: 'OP_PUSH ' + marker.toString('hex') });
+    literal.compile();
+    assert.notStrictEqual(extension.bytecode, literal.bytecode);
+    assert.notStrictEqual(extension.programHash, literal.programHash);
+    const plain = Program.from({ language: 'fabric-opcodes', source: 'OP_TRUE' });
+    const tailed = Program.from({ language: 'fabric-opcodes', source: 'OP_TRUE OP_VERIFY_MESSAGE' });
+    assert.notStrictEqual(plain.programHash, tailed.programHash);
 
     const ranLines = executeScript(fromLines.steps, {});
     const ranInline = executeScript(fromInline.steps, {});

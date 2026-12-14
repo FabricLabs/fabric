@@ -1082,6 +1082,7 @@ class Machine extends Actor {
       isolateRunPayload.toString(),
       isolateReplyTo.toString(),
       isolateOnMessage.toString(),
+      loadWorkerThreads.toString(),
       isolateAttachPort.toString(),
       'isolateAttachPort();',
       ''
@@ -1105,12 +1106,7 @@ class Machine extends Actor {
       };
     }
     const timeout = Machine._isolateTimeout(options);
-    let threads;
-    try {
-      threads = require('worker_threads');
-    } catch (err) {
-      return { timedOut: false, parsed: null, error: 'program isolate requires a Worker' };
-    }
+    const threads = loadWorkerThreads();
     if (!threads || typeof threads.Worker !== 'function' || typeof threads.receiveMessageOnPort !== 'function') {
       return { timedOut: false, parsed: null, error: 'program isolate requires a Worker' };
     }
@@ -1819,13 +1815,28 @@ function isolateOnMessage (message, post) {
   else isolateReplyTo(message, result);
 }
 
-function isolateAttachPort () {
-  var parentPort = null;
+/**
+ * Node `worker_threads`, or null outside Node. Loaded through
+ * `module.require` with a variable name so browser bundlers (esbuild,
+ * webpack) do not follow it: their `worker_threads` polyfills use top-level
+ * await, which breaks `iife` bundles of anything that reaches this file
+ * (`types/service`). Also inlined into the isolate worker source.
+ * @returns {object|null}
+ * @private
+ */
+function loadWorkerThreads () {
+  if (typeof module === 'undefined' || !module || typeof module.require !== 'function') return null;
+  var name = 'worker_threads';
   try {
-    if (typeof require === 'function') parentPort = require('worker_threads').parentPort;
-  } catch (err) {
-    parentPort = null;
+    return module.require(name);
+  } catch (_err) {
+    return null;
   }
+}
+
+function isolateAttachPort () {
+  var threads = loadWorkerThreads();
+  var parentPort = threads ? threads.parentPort : null;
   if (parentPort) {
     parentPort.on('message', function (message) {
       isolateOnMessage(message, function (result) {
@@ -2118,16 +2129,16 @@ function verifyMessage (input) {
     messageText: body.object.script || ''
   });
   if (!inner.ok) throw new Error(inner.error || 'script failed');
-  if (inner.report && inner.report.op) return inner.report;
   const tip = inner.tip;
-  if (tip && typeof tip === 'object' && tip.op) return tip;
-  return {
-    op: 'OP_VERIFY_MESSAGE',
-    ok: true,
-    pubkeyOk: false,
-    signature: 'absent',
+  if (tip && typeof tip === 'object' && !Buffer.isBuffer(tip) && tip.op) return tip;
+  const tipOk = Buffer.isBuffer(tip) && castToBool(tip);
+  const report = inner.report && typeof inner.report === 'object' ? inner.report : null;
+  // A failed check stays failed. A script with no report follows the stack tip.
+  const ok = report && report.ok === false ? false : tipOk;
+  return Object.assign({ op: 'OP_VERIFY_MESSAGE', pubkeyOk: false, signature: 'absent' }, report, {
+    ok,
     tip
-  };
+  });
 }
 
 /**

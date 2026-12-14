@@ -109,6 +109,25 @@ describe('Directory market tree', function () {
     assert.strictEqual(fs.existsSync(path.join(home, '.fabric', 'STATE.json')), false);
   });
 
+  it('commits copied bytes under a new root with an aliased parent', async function () {
+    const base = tempDir();
+    try {
+      const alias = path.join(base, 'alias');
+      fs.symlinkSync(base, alias);
+      const store = new Filesystem({ path: path.join(alias, 'new') });
+      await store.start();
+      const bytes = Buffer.alloc(150000, 99);
+      const name = 'source.bin';
+      fs.writeFileSync(path.join(base, name), bytes);
+      store.stage(path.join(base, name));
+      const sha = value => crypto.createHash('sha256').update(value).digest('hex');
+      assert.strictEqual(store.treeRoot().toString('hex'), sha(sha(name + ':' + sha(bytes))));
+      assert.throws(() => store.stage(base), /contains this filesystem/);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it('indexes a directory of files and refuses a symlink', function () {
     const dir = tempDir();
     fs.writeFileSync(path.join(dir, 'a.txt'), 'alpha');
@@ -200,9 +219,54 @@ describe('Peer publishLibrary', function () {
     const frames = [];
     peer.connections.buyer = { _writeFabric (buf) { frames.push(buf); return true; } };
     assert.strictEqual(peer._sendP2pFileSendToPeer(documentId, 'buyer', { blobIndex: 0 }), true);
-    assert.strictEqual(frames.length, 1);
+    span.rateSats = HTLC_MINIMUM_SATS;
+    assert.strictEqual(peer.sendDocumentFileToPeer(documentId, 'buyer', { blobIndex: 0 }), false);
+    const auth = peer.authorizeDocumentKeyReveal({
+      documentId, contentHashHex: span.blobs[0].contentHash, peerAddress: 'buyer', settlementId: 'settled'
+    });
+    assert.ok(auth.ok);
+    peer.connections.unpaid = peer.connections.buyer;
+    assert.strictEqual(peer.sendDocumentFileToPeer(documentId, 'unpaid', { blobIndex: 0 }), false);
+    assert.strictEqual(peer.sendDocumentFileToPeer(documentId, 'buyer', { blobIndex: 1 }), false);
+    assert.strictEqual(peer.sendDocumentFileToPeer(documentId, 'buyer', { blobIndex: 0 }), true);
+    const paid = peer.connections.buyer;
+    peer.connections.buyer = { _writeFabric () { return true; } };
+    assert.strictEqual(peer.sendDocumentFileToPeer(documentId, 'buyer', { blobIndex: 0 }), false);
+    peer.connections.buyer = paid;
+    assert.strictEqual(frames.length, 2);
     assert.strictEqual(peer._documentRequestNamesBlob(documentId, {}), false);
     assert.strictEqual(peer._documentRequestNamesBlob(documentId, { blobIndex: 0 }), true);
     assert.ok(readLibraryBlob(span, 0).equals(Buffer.from('hello fa')));
+  });
+
+  it('drops a key-reveal grant when that connection closes', function () {
+    const dir = tempDir();
+    const file = path.join(dir, 'note.txt');
+    fs.writeFileSync(file, 'hello fabric market');
+    const library = indexPath(file, { directoryName: 'note', chunkBytes: 8, rateSats: HTLC_MINIMUM_SATS });
+    const peer = new Peer(offlinePeerSettings());
+    peer.publishLibrary(library);
+    const documentId = library.directory.children[0].documentId;
+    const span = peer._documentSpan(documentId);
+    const hash = 'cd'.repeat(32);
+    assert.strictEqual(peer.authorizeDocumentKeyReveal({ documentId, contentHashHex: 'zz' }).ok, false);
+    assert.strictEqual(peer.authorizeDocumentKeyReveal({ documentId, contentHashHex: hash }).ok, false);
+    for (let i = 0; i < 4096; i++) {
+      assert.strictEqual(peer.authorizeDocumentKeyReveal({
+        documentId: 'extra-' + i,
+        contentHashHex: hash,
+        settlementId: 's'
+      }).ok, true);
+    }
+    const socket = { _writeFabric () { return true; } };
+    peer.connections.buyer = socket;
+    assert.ok(peer.authorizeDocumentKeyReveal({
+      documentId, contentHashHex: span.blobs[0].contentHash, peerAddress: 'buyer', settlementId: 'settled'
+    }).ok);
+    assert.strictEqual(peer._authorizedDocumentKeyReveals.size, 4096);
+    peer._destroyFabric(socket, 'buyer');
+    assert.strictEqual(peer._authorizedDocumentKeyReveals.has(JSON.stringify([
+      documentId, String(span.blobs[0].contentHash).toLowerCase(), 'buyer'
+    ])), false);
   });
 });

@@ -50,6 +50,18 @@ describe('@fabric/core/types/filesystem', function () {
       fs.rmSync(parent, { recursive: true, force: true });
     });
 
+    it('drops a leaf it cannot read', async function () {
+      await filesystem.start();
+      fs.writeFileSync(path.join(testDir, 'locked.txt'), 'secret');
+      const realOpen = fs.openSync;
+      fs.openSync = () => { throw new Error('denied'); };
+      try {
+        assert.deepStrictEqual(filesystem.leaves, []);
+      } finally {
+        fs.openSync = realOpen;
+      }
+    });
+
     it('is available from @fabric/core', function () {
       assert.equal(Filesystem instanceof Function, true);
     });

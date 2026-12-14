@@ -21,6 +21,7 @@
 const fabricNativeAccel = require('../functions/fabricNativeAccel');
 const sipa = require('../functions/sipa/bech32');
 const sipaSegwit = require('../functions/sipa/segwit_addr');
+const { classifyLightningEncodedString } = require('../functions/lightningBolt12');
 const { sha256: nobleSha256 } = require('@noble/hashes/sha2.js');
 const { secp256k1 } = require('@noble/curves/secp256k1.js');
 const { randomBytes: nobleRandomBytes } = require('@noble/hashes/utils.js');
@@ -307,7 +308,7 @@ function decodeFabricRoutedPayment (str) {
 }
 
 /**
- * Classify a payment-related encoded string: Fabric `fa1…`, then Lightning `ln…` (see {@link ./lightningBolt12}).
+ * Classify a payment-related encoded string: Fabric `fa1…`, then Lightning `ln…` (see `functions/lightningBolt12`).
  * @param {string|null|undefined} s
  * @returns {string}
  */
@@ -315,7 +316,7 @@ function classifyPaymentEncodingString (s) {
   const t = String(s || '').trim();
   if (!t) return 'empty';
   if (isFabricRoutedPaymentString(t)) return 'fabric_routed_payment';
-  return require('../services/lightning').Bolt12.classifyLightningEncodedString(t);
+  return classifyLightningEncodedString(t);
 }
 
 class Bech32 {

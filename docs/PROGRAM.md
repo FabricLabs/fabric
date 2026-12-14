@@ -195,7 +195,7 @@ The CLI is the `fabric` binary. It is interactive (`fabric setup`). The TUI is t
 echo "OP_VERIFY_MESSAGE <pubkey>" | fabric run examples/localVerifier.script
 ```
 
-`.script` ignores indentation and blank lines. A newline and a space are the same separator, and `#` starts a comment. A bare value is `OP_PUSH`. Before hashing, that line is compiled to Bitcoin script bytes. Shared opcodes use Bitcoin's bytes (`OP_IF` is `63`, `OP_CHECKSIG` is `ac`). `OP_PUSH` is only syntax: `OP_TRUE` and `OP_1` are the byte `51`. `OP_VERIFY_MESSAGE` is not tapscript `OP_CHECKSIGADD` (`ba`) because it is not a script byte. `Program.programHash` is the hash of the `.script` text, and the bytecode is only the Bitcoin prefix.
+`.script` ignores indentation and blank lines. A newline and a space are the same separator, and `#` starts a comment. A bare value is `OP_PUSH`. Shared opcodes compile to Bitcoin script bytes (`OP_IF` is `63`, `OP_CHECKSIG` is `ac`). `OP_PUSH` is only syntax: `OP_TRUE`, `OP_PUSH 1`, and `OP_1` are the byte `51`. `OP_VERIFY_MESSAGE` and `OP_CONTRACT` are not script bytes, so they are not tapscript `OP_CHECKSIGADD` (`ba`). `Program.programHash` for a Bitcoin-only script is the hash of those bytes. A script that ends in a Fabric opcode hashes the UTF-8 prefix `Fabric/OpcodeProgram/v1`, a zero byte, and the canonical inline instructions, so it does not collide with that Bitcoin prefix. In a `fabric run` result, `ok` follows the final stack item: byte vectors use Bitcoin CastToBool, and an empty stack is false.
 
 ```text
 OP_IF 1 OP_PUSH a OP_ELSE OP_PUSH b OP_ENDIF OP_CHECKSIG

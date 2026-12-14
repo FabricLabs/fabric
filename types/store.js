@@ -1328,7 +1328,7 @@ class Store extends Actor {
   }
 
   /**
-   * Return a signed entropy-stamped transaction. Append it when this store has a ledger.
+   * Return an unsigned entropy-stamped transaction. Append it when this store has a ledger.
    * @returns {Transaction}
    */
   ping () {
@@ -1337,8 +1337,6 @@ class Store extends Actor {
       timestamp: Date.now(),
       identity: this.identity
     });
-
-    if (typeof ping._sign === 'function') ping._sign(this.identity);
 
     const book = this['@data'] && this['@data']['/pings'] && this['@data']['/pings'].ledger;
     if (book && typeof book.append === 'function') book.append(ping);
