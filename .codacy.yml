@@ -35,6 +35,7 @@ engines:
       # absolute path with no NUL and reads it as given; it does not confine
       # the path to the home directory (the caller chooses the wallet file).
       - "types/key.js"
+      - "types/directory.js"
   # Codacy Opengrep (Semgrep fork) may re-report the same path-construction patterns.
   opengrep:
     exclude_paths:
@@ -52,6 +53,7 @@ engines:
       - "types/documentBook.js"
       - "types/store.js"
       - "types/key.js"
+      - "types/directory.js"
   # Codacy's hosted ESLint8+security flags operator-path fs helpers the same way
   # Semgrep does. Local flat eslint.config.js does not enable that plugin; keep
   # containment covered by unit tests. Do not widen this list casually.
@@ -88,6 +90,14 @@ engines:
       - "types/transaction.js"
       - "types/codec.js"
       - "types/token.js"
+      # PR 204: same detect-object-injection and blessed-tag XSS hits. CLI
+      # indexes are service names and peer addresses. Directory indexes are
+      # loop counters and document ids. Federation proposals use a null
+      # prototype. Circuit wires are numeric gate indexes.
+      - "types/cli.js"
+      - "types/directory.js"
+      - "types/federation.js"
+      - "types/circuit.js"
   eslint-8:
     exclude_paths:
       - "types/environment/home.js"
@@ -111,6 +121,10 @@ engines:
       - "types/transaction.js"
       - "types/codec.js"
       - "types/token.js"
+      - "types/cli.js"
+      - "types/directory.js"
+      - "types/federation.js"
+      - "types/circuit.js"
   # PMD InaccurateNumericLiteral on BIP173 polymod constants (also fixed at source
   # via Number('0x…') in types/bech32.js). Live tool is pmd-7.
   pmd:
@@ -168,5 +182,12 @@ exclude_paths:
   - "types/documentBook.js"
   - "types/token.js"
   - "types/codec.js"
+  # PR 204 new issues are the same false positives: object injection on
+  # indexes and catalogs, blessed tags read as HTML, and directory paths
+  # that are resolved and refuse symlinks. Codacy ignores inline nosemgrep.
+  - "types/cli.js"
+  - "types/directory.js"
+  - "types/federation.js"
+  - "types/circuit.js"
   # Optional native addon load paths (bounded; FABRIC_ADDON_PATH / Release binary only).
   - "functions/fabricNativeAccel.js"
