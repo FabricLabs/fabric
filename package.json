@@ -246,6 +246,7 @@
       "!functions/bip69.js",
       "!functions/bip85.js",
       "!functions/bytes.js",
+      "!functions/channelSession.js",
       "!functions/cliPasswordArgv.js",
       "!functions/fabricCanonicalJson.js",
       "!functions/fabricNativeAccel.js",
