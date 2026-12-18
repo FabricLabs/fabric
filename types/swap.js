@@ -476,6 +476,15 @@ function invoiceAmountMsat (decoded = {}) {
 }
 
 /**
+ * Whether an invoice amount equals an expected amount given as a number or bigint.
+ * @private
+ */
+function sameMsat (amount, expected) {
+  if (typeof expected === 'bigint') return BigInt(amount) === expected;
+  return amount === Number(expected);
+}
+
+/**
  * Check a decoded BOLT11 invoice (Core Lightning `decodepay`) before paying
  * it for a swap: it must lock to the swap's payment hash, ask exactly the
  * quoted amount, come from the expected node, and expire — plus a margin —
@@ -483,8 +492,9 @@ function invoiceAmountMsat (decoded = {}) {
  * for the claim.
  * @param {Object} opts
  * @param {Object} opts.decoded `decodepay` output
- * @param {string} opts.paymentHashHex
- * @param {number} opts.expectedMsat
+ * @param {string} [opts.paymentHashHex] The swap's payment hash as hex, or
+ * @param {Buffer} [opts.paymentHash] the same as 32 bytes.
+ * @param {number|bigint} opts.expectedMsat
  * @param {string} [opts.payee] expected node id
  * @param {number} opts.refundLockHeight
  * @param {number} opts.tipHeight
@@ -499,9 +509,10 @@ function validateInvoice (opts = {}) {
   const decoded = opts.decoded || {};
   const bad = (reason, expiresAt = null) => ({ ok: false, reason, expiresAt });
   const hash = String(decoded.payment_hash || decoded.paymentHash || '').toLowerCase();
-  if (!hash || hash !== String(opts.paymentHashHex || '').toLowerCase()) return bad('invoice payment hash does not match the swap');
+  const expectedHash = Buffer.isBuffer(opts.paymentHash) ? opts.paymentHash.toString('hex') : String(opts.paymentHashHex || '').toLowerCase();
+  if (!hash || hash !== expectedHash) return bad('invoice payment hash does not match the swap');
   const amount = invoiceAmountMsat(decoded);
-  if (amount == null || amount !== Number(opts.expectedMsat)) return bad('invoice amount does not match the quote');
+  if (amount == null || !sameMsat(amount, opts.expectedMsat)) return bad('invoice amount does not match the quote');
   if (opts.payee && String(decoded.payee || '').toLowerCase() !== String(opts.payee).toLowerCase()) {
     return bad('invoice payee is not the counterparty node');
   }

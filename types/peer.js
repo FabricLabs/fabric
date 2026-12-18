@@ -2278,6 +2278,64 @@ class Peer extends Service {
     return this;
   }
 
+  /**
+   * Opt in to a swap market's public gossip (ads and advisories). Nothing is accepted or relayed
+   * for a market until it is subscribed.
+   * @param {Buffer|string} marketId 32-byte market id.
+   * @returns {Peer}
+   */
+  subscribeMarket (marketId) {
+    const hex = Buffer.isBuffer(marketId) ? marketId.toString('hex') : String(marketId).toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(hex)) throw new TypeError('marketId must be 32 bytes');
+    if (!this._swapMarkets) this._swapMarkets = new Set();
+    this._swapMarkets.add(hex);
+    return this;
+  }
+
+  /**
+   * @param {Buffer|string} marketId
+   * @returns {Peer}
+   */
+  unsubscribeMarket (marketId) {
+    const hex = Buffer.isBuffer(marketId) ? marketId.toString('hex') : String(marketId).toLowerCase();
+    if (this._swapMarkets) this._swapMarkets.delete(hex);
+    return this;
+  }
+
+  /**
+   * @param {string|null} marketHex
+   * @returns {boolean}
+   */
+  isSubscribedMarket (marketHex) {
+    return !!(marketHex && this._swapMarkets && this._swapMarkets.has(marketHex));
+  }
+
+  /** @returns {Array<string>} Subscribed market ids (hex). */
+  markets () {
+    return this._swapMarkets ? Array.from(this._swapMarkets) : [];
+  }
+
+  /**
+   * Relay of public swap bodies is off unless `settings.swap.relay` is true.
+   * @private
+   */
+  _swapRelayEnabled () {
+    return !!(this.settings.swap && this.settings.swap.relay === true);
+  }
+
+  /**
+   * Write one frame to one connection only. Nothing is flooded.
+   * @param {string} connectionId Key in {@link Peer#connections}.
+   * @param {Message} message
+   * @returns {boolean} Whether the connection exists.
+   */
+  sendDirect (connectionId, message) {
+    const connection = this.connections[connectionId];
+    if (!connection) return false;
+    connection._writeFabric(message.toBuffer());
+    return true;
+  }
+
   relayFrom (origin, message, socket = null) {
     for (const id in this.connections) {
       if (id === origin) continue;
@@ -3823,6 +3881,39 @@ class Peer extends Service {
           signerPubkeyHex
         }));
         break;
+      case 'SWAP_AD':
+      case 'SWAP_REQUEST':
+      case 'SWAP_AGREEMENT':
+      case 'SWAP_FUNDED':
+      case 'SWAP_CANCEL':
+      case 'SWAP_COOP':
+      case 'SWAP_ADVISORY': {
+        // V1 swap bodies: typed, exact, signed by `author`. Public bodies (ads, advisories) are
+        // accepted only for markets this peer subscribed to and are relayed only when relay is on
+        // for that market. Every other body is point to point and is never relayed.
+        const opcode = message.raw.type.readUInt32BE(0);
+        const def = Message.SWAP_BODIES.byOpcode.get(opcode);
+        const swapFields = def ? message.toFields() : null;
+        if (!swapFields || !def.verify(swapFields) || !Message.SWAP_BODIES.validate(def.name, swapFields).ok) {
+          this.emit('warning', `[FABRIC:PEER] ${message.type} rejected: malformed, invalid or badly signed`);
+          break;
+        }
+        const isPublic = Message.SWAP_BODIES.PUBLIC.includes(opcode);
+        const marketHex = swapFields.marketId ? swapFields.marketId.toString('hex') : null;
+        if (isPublic && !this.isSubscribedMarket(marketHex)) break;
+        this.emit('swap:message', {
+          type: message.type,
+          name: def.name,
+          fields: swapFields,
+          origin,
+          signer: swapFields.author,
+          wireMessage: message
+        });
+        if (isPublic && delivery.allowMeshRelay && origin && origin.name && this._swapRelayEnabled()) {
+          this.relayFrom(origin.name, message);
+        }
+        break;
+      }
       case 'P2P_RELAY':
         if (!origin || origin.name == null) break;
         {

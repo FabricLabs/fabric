@@ -676,7 +676,7 @@ class Machine extends Actor {
   }
 
   /**
-   * Computes the next "step" for our current Vector.  Analagous to `sum`.
+   * Computes the next "step" for our current Vector.  Analogous to `sum`.
    * The top item on the stack is always the memory held at current position,
    * so counts should always begin with 0.
    * @param  {Object} input Value to pass as input.

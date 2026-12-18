@@ -32,6 +32,7 @@ const pointer = require('json-pointer');
 
 // Fabric Types
 const Hash256 = require('./hash256');
+const Layout = require('./layout');
 
 // Fabric Functions
 const _sortKeys = require('../functions/_sortKeys');
@@ -75,14 +76,24 @@ class Actor extends EventEmitter {
       status: 'PAUSED'
     };
 
+    // Typed layers: values for the properties declared by this class and its bases.
+    // Types that declare none are unchanged.
+    const layout = Layout.of(new.target);
+
     // Internal State
     // TODO: encourage use of `state` over `_state`
     // TODO: use `const state` here
     this._state = {
       type: this.settings.type,
       status: this.settings.status,
-      content: this._readObject(actor)
+      content: layout.size ? {} : this._readObject(actor)
     };
+
+    if (layout.size) {
+      const given = {};
+      for (const name of layout.keys()) if (actor && actor[name] !== undefined) given[name] = actor[name];
+      Object.defineProperty(this, '_typed', { value: layout.build(given), enumerable: false, writable: true });
+    }
 
     // TODO: evaluate disabling by default
     this.history = [];
@@ -159,7 +170,39 @@ class Actor extends EventEmitter {
     }
   }
 
+  /**
+   * Properties a class and its bases declare, base layer first. Override with a getter that
+   * returns `{ name: { type, default?, persist?, secret?, ... } }`; each layer only adds.
+   * See {@link Layout}.
+   * @returns {Object}
+   */
+  static get properties () {
+    return {};
+  }
+
+  /**
+   * Folded declarations for this class: a {@link Layout} (a Map from property name to its definition).
+   * @returns {Layout}
+   */
+  static get layout () {
+    return Layout.of(this);
+  }
+
+  /**
+   * Rebuild a typed Actor from the bytes of {@link Actor#toBuffer}.
+   * @param {Buffer} bytes Typed bytes.
+   * @param {Object} [opts]
+   * @param {boolean} [opts.secrets] Read secret properties too (sealed storage only).
+   * @returns {Actor}
+   */
+  static from (bytes, opts = {}) {
+    const layout = this.layout;
+    if (!layout.size) throw new TypeError(`${this.name} declares no properties`);
+    return new this(layout.decode(bytes, opts));
+  }
+
   get id () {
+    if (this._typed) return this.constructor.layout.id(this.constructor.name, this._typed);
     const buffer = Buffer.from(this.preimage, 'hex');
     return Hash256.compute(buffer);
   }
@@ -182,6 +225,7 @@ class Actor extends EventEmitter {
   }
 
   get state () {
+    if (this._typed) return this.constructor.layout.view(this._typed);
     return JSON.parse(JSON.stringify(this._state.content || {}));
   }
 
@@ -290,6 +334,32 @@ class Actor extends EventEmitter {
   }
 
   /**
+   * Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+   * @param {String} name Property name.
+   * @returns {*}
+   */
+  property (name) {
+    if (!this._typed || !(name in this._typed)) throw new TypeError(`unknown property ${name}`);
+    const v = this._typed[name];
+    return Buffer.isBuffer(v) ? Buffer.from(v) : v;
+  }
+
+  /**
+   * Set a declared property. The value must fit its declared type.
+   * @param {String} name Property name.
+   * @param {*} value New typed value.
+   * @returns {Actor}
+   */
+  assign (name, value) {
+    const layout = this.constructor.layout;
+    if (!this._typed || !layout.has(name)) throw new TypeError(`unknown property ${name}`);
+    const next = Object.assign({}, this._typed, { [name]: value });
+    layout.check(next);
+    this._typed = next;
+    return this;
+  }
+
+  /**
    * Retrieve a value from the Actor's state by {@link JSONPointer} path.
    * @param {String} path Path to retrieve using {@link JSONPointer}.
    * @returns {Object} Value of the path in the Actor's state.
@@ -365,7 +435,8 @@ class Actor extends EventEmitter {
    * Casts the Actor to a normalized Buffer.
    * @returns {Buffer}
    */
-  toBuffer () {
+  toBuffer (opts = {}) {
+    if (this._typed) return this.constructor.layout.encode(this._typed, opts);
     return Buffer.from(this.serialize(), 'utf8');
   }
 
@@ -399,6 +470,7 @@ class Actor extends EventEmitter {
    * @returns {Object}
    */
   toObject () {
+    if (this._typed) return this.constructor.layout.view(this._typed);
     return _sortKeys(this.state);
   }
 
@@ -478,6 +550,14 @@ class Actor extends EventEmitter {
   }
 
   validate () {
+    if (this._typed) {
+      try {
+        this.constructor.layout.check(this._typed);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
     if (!this.state) return false;
     if (!this.id) return false;
     return true;

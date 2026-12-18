@@ -181,7 +181,7 @@ Either Fabric libraries or projects running Fabric, this list encompasses the mo
 The best place to get started is in [the #learning channel][learning], a
 collection of impassioned educators eager to help you.
 
-Fabric on Twitter: [@FabricProtocol][twitter]
+Fabric on X: [@FabricProtocol][x]
 
 [fabric]: fabric:
 
@@ -254,7 +254,7 @@ Fabric on Twitter: [@FabricProtocol][twitter]
 [coordination]: https://i.imgur.com/Ki3fbTh.gif
 [bitcoin-donations]: bitcoin:3CHGLadfbcKrM1sS5uYtASaq75VAuMSMpb
 [bitcoin-donations-image]: https://fabric.pub/assets/3CHGLadfbcKrM1sS5uYtASaq75VAuMSMpb.png
-[twitter]: https://twitter.com/FabricProtocol
+[x]: https://x.com/FabricProtocol
 [join]: https://chat.fabric.pub#register
 [actor-model]: http://hdl.handle.net/1721.1/6935
 [specification]: https://dev.fabric.pub/snippets/specification.html

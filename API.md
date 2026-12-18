@@ -149,6 +149,8 @@ arbitrary app string hash. <strong>Wire traffic</strong> — see <a href="#Messa
 <dd></dd>
 <dt><a href="#Block">Block</a></dt>
 <dd></dd>
+<dt><a href="#Body">Body</a></dt>
+<dd></dd>
 <dt><a href="#Bond">Bond</a> ⇐ <code><a href="#Contract">Contract</a></code></dt>
 <dd></dd>
 <dt><a href="#FidelityVerifier">FidelityVerifier</a></dt>
@@ -387,6 +389,9 @@ IDENTITY.md). The HD <strong>master</strong> remains available as <a href="#Iden
 <dt><a href="#Key">Key</a></dt>
 <dd><p>Represents a cryptographic key.</p>
 </dd>
+<dt><a href="#Layout">Layout</a> ⇐ <code>Map</code></dt>
+<dd><p>A Map from property name to its definition, in declaration order, base layer first.</p>
+</dd>
 <dt><a href="#Ledger">Ledger</a> ⇐ <code><a href="#State">State</a></code></dt>
 <dd><p>An ordered stack of pages.</p>
 </dd>
@@ -495,6 +500,8 @@ resources, and lifecycle (<code>start</code>/<code>stop</code> patterns — see 
 <dd><p>The <a href="#Session">Session</a> type describes a connection between <a href="#Peer">Peer</a> objects, and includes its own lifecycle.</p>
 </dd>
 <dt><a href="#SetupTui">SetupTui</a></dt>
+<dd></dd>
+<dt><a href="#SignatureScheme">SignatureScheme</a></dt>
 <dd></dd>
 <dt><a href="#SignedBook">SignedBook</a></dt>
 <dd></dd>
@@ -4147,7 +4154,7 @@ Generate [Script](#Script) for claiming a [Swap](#Swap).
 <a name="module_types/wallet/bip86..Wallet+_getRefundInputScript"></a>
 
 #### wallet.\_getRefundInputScript(redeemScript)
-Generate [Script](#Script) for reclaiming funds commited to a [Swap](#Swap).
+Generate [Script](#Script) for reclaiming funds committed to a [Swap](#Swap).
 
 **Kind**: instance method of [<code>Wallet</code>](#module_types/wallet/bip86..Wallet)  
 
@@ -4257,6 +4264,8 @@ arbitrary app string hash. <strong>Wire traffic</strong> — see [Message](#Mess
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.get(path)](#Actor+get) ⇒ <code>Object</code>
         * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -4270,8 +4279,11 @@ arbitrary app string hash. <strong>Wire traffic</strong> — see [Message](#Mess
         * [.value([format])](#Actor+value) ⇒ <code>Object</code>
         * [._readObject(input)](#Actor+_readObject) ⇒ <code>Object</code>
     * _static_
+        * [.properties](#Actor.properties) ⇒ <code>Object</code>
+        * [.layout](#Actor.layout) ⇒ [<code>Layout</code>](#Layout)
         * [.fromAny(input)](#Actor.fromAny) ⇒ [<code>Actor</code>](#Actor)
         * [.randomBytes([count])](#Actor.randomBytes) ⇒ <code>Buffer</code>
+        * [.from(bytes, [opts])](#Actor.from) ⇒ [<code>Actor</code>](#Actor)
         * [.contentDigest(clock, content)](#Actor.contentDigest) ⇒ <code>String</code>
         * [.assertContractClock([opts])](#Actor.assertContractClock)
         * [.assertBitcoinHeightLock(height)](#Actor.assertBitcoinHeightLock) ⇒ <code>number</code>
@@ -4331,6 +4343,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Actor</code>](#Actor)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### actor.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Actor</code>](#Actor)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### actor.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Actor</code>](#Actor)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### actor.get(path) ⇒ <code>Object</code>
@@ -4451,6 +4486,20 @@ Parse an Object into a corresponding Fabric state.
 | --- | --- | --- |
 | input | <code>Object</code> | Object to read as input. |
 
+<a name="Actor.properties"></a>
+
+### Actor.properties ⇒ <code>Object</code>
+Properties a class and its bases declare, base layer first. Override with a getter that
+returns `{ name: { type, default?, persist?, secret?, ... } }`; each layer only adds.
+See [Layout](#Layout).
+
+**Kind**: static property of [<code>Actor</code>](#Actor)  
+<a name="Actor.layout"></a>
+
+### Actor.layout ⇒ [<code>Layout</code>](#Layout)
+Folded declarations for this class: a [Layout](#Layout) (a Map from property name to its definition).
+
+**Kind**: static property of [<code>Actor</code>](#Actor)  
 <a name="Actor.fromAny"></a>
 
 ### Actor.fromAny(input) ⇒ [<code>Actor</code>](#Actor)
@@ -4474,6 +4523,19 @@ Get a number of random bytes from the runtime environment.
 | Param | Type | Default | Description |
 | --- | --- | --- | --- |
 | [count] | <code>Number</code> | <code>32</code> | Number of random bytes to retrieve. |
+
+<a name="Actor.from"></a>
+
+### Actor.from(bytes, [opts]) ⇒ [<code>Actor</code>](#Actor)
+Rebuild a typed Actor from the bytes of [toBuffer](#Actor+toBuffer).
+
+**Kind**: static method of [<code>Actor</code>](#Actor)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| bytes | <code>Buffer</code> | Typed bytes. |
+| [opts] | <code>Object</code> |  |
+| [opts.secrets] | <code>boolean</code> | Read secret properties too (sealed storage only). |
 
 <a name="Actor.contentDigest"></a>
 
@@ -4525,6 +4587,8 @@ A Bitcoin lock is a block height. Unix-time locktimes are not a contract step.
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.get(path)](#Actor+get) ⇒ <code>Object</code>
         * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -4538,8 +4602,11 @@ A Bitcoin lock is a block height. Unix-time locktimes are not a contract step.
         * [.value([format])](#Actor+value) ⇒ <code>Object</code>
         * [._readObject(input)](#Actor+_readObject) ⇒ <code>Object</code>
     * _static_
+        * [.properties](#Actor.properties) ⇒ <code>Object</code>
+        * [.layout](#Actor.layout) ⇒ [<code>Layout</code>](#Layout)
         * [.fromAny(input)](#Actor.fromAny) ⇒ [<code>Actor</code>](#Actor)
         * [.randomBytes([count])](#Actor.randomBytes) ⇒ <code>Buffer</code>
+        * [.from(bytes, [opts])](#Actor.from) ⇒ [<code>Actor</code>](#Actor)
         * [.contentDigest(clock, content)](#Actor.contentDigest) ⇒ <code>String</code>
         * [.assertContractClock([opts])](#Actor.assertContractClock)
         * [.assertBitcoinHeightLock(height)](#Actor.assertBitcoinHeightLock) ⇒ <code>number</code>
@@ -4599,6 +4666,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Actor</code>](#Actor)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### actor.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Actor</code>](#Actor)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### actor.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Actor</code>](#Actor)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### actor.get(path) ⇒ <code>Object</code>
@@ -4719,6 +4809,20 @@ Parse an Object into a corresponding Fabric state.
 | --- | --- | --- |
 | input | <code>Object</code> | Object to read as input. |
 
+<a name="Actor.properties"></a>
+
+### Actor.properties ⇒ <code>Object</code>
+Properties a class and its bases declare, base layer first. Override with a getter that
+returns `{ name: { type, default?, persist?, secret?, ... } }`; each layer only adds.
+See [Layout](#Layout).
+
+**Kind**: static property of [<code>Actor</code>](#Actor)  
+<a name="Actor.layout"></a>
+
+### Actor.layout ⇒ [<code>Layout</code>](#Layout)
+Folded declarations for this class: a [Layout](#Layout) (a Map from property name to its definition).
+
+**Kind**: static property of [<code>Actor</code>](#Actor)  
 <a name="Actor.fromAny"></a>
 
 ### Actor.fromAny(input) ⇒ [<code>Actor</code>](#Actor)
@@ -4742,6 +4846,19 @@ Get a number of random bytes from the runtime environment.
 | Param | Type | Default | Description |
 | --- | --- | --- | --- |
 | [count] | <code>Number</code> | <code>32</code> | Number of random bytes to retrieve. |
+
+<a name="Actor.from"></a>
+
+### Actor.from(bytes, [opts]) ⇒ [<code>Actor</code>](#Actor)
+Rebuild a typed Actor from the bytes of [toBuffer](#Actor+toBuffer).
+
+**Kind**: static method of [<code>Actor</code>](#Actor)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| bytes | <code>Buffer</code> | Typed bytes. |
+| [opts] | <code>Object</code> |  |
+| [opts.secrets] | <code>boolean</code> | Read secret properties too (sealed storage only). |
 
 <a name="Actor.contentDigest"></a>
 
@@ -5320,6 +5437,137 @@ collection roots.
 | Param | Type |
 | --- | --- |
 | [doc] | <code>object</code> | 
+
+<a name="Body"></a>
+
+## Body
+**Kind**: global class  
+
+* [Body](#Body)
+    * [new Body(settings)](#new_Body_new)
+    * _instance_
+        * [.encode(fields)](#Body+encode) ⇒ <code>Buffer</code>
+        * [.decode(buffer)](#Body+decode) ⇒ <code>Object</code>
+        * [.unsignedBytes(fields)](#Body+unsignedBytes) ⇒ <code>Buffer</code>
+        * [.signingHash(fields)](#Body+signingHash) ⇒ <code>Buffer</code>
+        * [.id(fields)](#Body+id) ⇒ <code>Buffer</code>
+        * [.sign(fields, secretKey, [schemeId])](#Body+sign) ⇒ <code>Object</code>
+        * [.verify(fields)](#Body+verify) ⇒ <code>boolean</code>
+    * _static_
+        * [.encode(schema, fields, [opts])](#Body.encode) ⇒ <code>Buffer</code>
+        * [.decode(schema, buffer)](#Body.decode) ⇒ <code>Object</code>
+
+<a name="new_Body_new"></a>
+
+### new Body(settings)
+Define a signed or unsigned body.
+
+
+| Param | Type | Description |
+| --- | --- | --- |
+| settings | <code>Object</code> |  |
+| settings.name | <code>string</code> | Body name, for example `SwapRequest`. |
+| [settings.opcode] | <code>number</code> | Wire opcode, folded into the signing hash. |
+| settings.tag | <code>string</code> | Signing domain tag, for example `Fabric/Swap/v1/SwapRequest`. |
+| settings.fields | <code>Array.&lt;Object&gt;</code> |  |
+| [settings.author] | <code>string</code> | Name of the bytes32 field holding the signer's x-only key. |
+
+<a name="Body+encode"></a>
+
+### body.encode(fields) ⇒ <code>Buffer</code>
+**Kind**: instance method of [<code>Body</code>](#Body)  
+
+| Param | Type |
+| --- | --- |
+| fields | <code>Object</code> | 
+
+<a name="Body+decode"></a>
+
+### body.decode(buffer) ⇒ <code>Object</code>
+**Kind**: instance method of [<code>Body</code>](#Body)  
+
+| Param | Type |
+| --- | --- |
+| buffer | <code>Buffer</code> | 
+
+<a name="Body+unsignedBytes"></a>
+
+### body.unsignedBytes(fields) ⇒ <code>Buffer</code>
+**Kind**: instance method of [<code>Body</code>](#Body)  
+**Returns**: <code>Buffer</code> - Bytes of every field before the signature.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| fields | <code>Object</code> | Fields, with or without `sig`. |
+
+<a name="Body+signingHash"></a>
+
+### body.signingHash(fields) ⇒ <code>Buffer</code>
+**Kind**: instance method of [<code>Body</code>](#Body)  
+**Returns**: <code>Buffer</code> - 32-byte hash the author signs.  
+
+| Param | Type |
+| --- | --- |
+| fields | <code>Object</code> | 
+
+<a name="Body+id"></a>
+
+### body.id(fields) ⇒ <code>Buffer</code>
+Body id: 32 raw bytes, the hash of the unsigned bytes. Stable across scheme changes.
+
+**Kind**: instance method of [<code>Body</code>](#Body)  
+
+| Param | Type |
+| --- | --- |
+| fields | <code>Object</code> | 
+
+<a name="Body+sign"></a>
+
+### body.sign(fields, secretKey, [schemeId]) ⇒ <code>Object</code>
+**Kind**: instance method of [<code>Body</code>](#Body)  
+**Returns**: <code>Object</code> - The fields with `sig` set.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| fields | <code>Object</code> | Fields without `sig` (a `sig` present is replaced). |
+| secretKey | <code>Buffer</code> |  |
+| [schemeId] | <code>number</code> | Defaults to BIP340. |
+
+<a name="Body+verify"></a>
+
+### body.verify(fields) ⇒ <code>boolean</code>
+**Kind**: instance method of [<code>Body</code>](#Body)  
+**Returns**: <code>boolean</code> - Whether `sig` is the author's signature over the rest.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| fields | <code>Object</code> | Signed fields. |
+
+<a name="Body.encode"></a>
+
+### Body.encode(schema, fields, [opts]) ⇒ <code>Buffer</code>
+Encode fields against a bare schema (an array of field definitions).
+
+**Kind**: static method of [<code>Body</code>](#Body)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| schema | <code>Array.&lt;Object&gt;</code> |  |
+| fields | <code>Object</code> |  |
+| [opts] | <code>Object</code> |  |
+| [opts.unsigned] | <code>boolean</code> | Leave out a trailing `sig` field. |
+
+<a name="Body.decode"></a>
+
+### Body.decode(schema, buffer) ⇒ <code>Object</code>
+Exact decode against a bare schema. Throws RangeError on any malformed body.
+
+**Kind**: static method of [<code>Body</code>](#Body)  
+
+| Param | Type |
+| --- | --- |
+| schema | <code>Array.&lt;Object&gt;</code> | 
+| buffer | <code>Buffer</code> | 
 
 <a name="Bond"></a>
 
@@ -6762,6 +7010,8 @@ wire safety still depends on the Lightning/Bitcoin services you attach, not this
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -7009,6 +7259,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Channel</code>](#Channel)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### channel.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Channel</code>](#Channel)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### channel.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Channel</code>](#Channel)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### channel.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -7559,6 +7832,8 @@ proposal → reply → revoke.
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -7806,6 +8081,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Channel</code>](#Channel)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### channel.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Channel</code>](#Channel)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### channel.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Channel</code>](#Channel)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### channel.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -10899,7 +11197,7 @@ Generate a list of elements in the collection.
 
 ### collection.toTypedArray()
 Provides the [Collection](#Collection) as an [Array](Array) of typed
-elements.  The type of these elments are defined by the collection's
+elements.  The type of these elements is defined by the collection's
 type, supplied in the constructor.
 
 **Kind**: instance method of [<code>Collection</code>](#Collection)  
@@ -11946,6 +12244,8 @@ from [signBlock](#Contract.signBlock)); only that key is convicted.
     * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.get(path)](#Actor+get) ⇒ <code>Object</code>
     * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -12181,6 +12481,29 @@ Resolve the current state to a commitment.
 
 **Kind**: instance method of [<code>Resolutions</code>](#Resolutions)  
 **Returns**: <code>String</code> - 32-byte ID  
+<a name="Actor+property"></a>
+
+### resolutions.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Resolutions</code>](#Resolutions)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### resolutions.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Resolutions</code>](#Resolutions)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### resolutions.get(path) ⇒ <code>Object</code>
@@ -12329,6 +12652,8 @@ Parse an Object into a corresponding Fabric state.
     * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.get(path)](#Actor+get) ⇒ <code>Object</code>
     * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -12564,6 +12889,29 @@ Resolve the current state to a commitment.
 
 **Kind**: instance method of [<code>Resolutions</code>](#Resolutions)  
 **Returns**: <code>String</code> - 32-byte ID  
+<a name="Actor+property"></a>
+
+### resolutions.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Resolutions</code>](#Resolutions)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### resolutions.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Resolutions</code>](#Resolutions)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### resolutions.get(path) ⇒ <code>Object</code>
@@ -14601,6 +14949,8 @@ types for experiments and apps. Prefer importing <strong>leaf</strong> types in 
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -14965,6 +15315,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Fabric</code>](#Fabric)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### fabric.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Fabric</code>](#Fabric)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### fabric.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Fabric</code>](#Fabric)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### fabric.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -15117,6 +15490,8 @@ EventEmitter-only instruction handle; use [State](#State) / [Machine](#Machine) 
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -15481,6 +15856,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Fabric</code>](#Fabric)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### fabric.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Fabric</code>](#Fabric)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### fabric.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Fabric</code>](#Fabric)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### fabric.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -16809,6 +17207,9 @@ HKDF-Expand: `T(1) ‖ T(2) ‖ …` with `T(i) = HMAC-Hash(PRK, T(i-1) ‖ info
         * [.fundingHints([opts])](#Htlc+fundingHints) ⇒ <code>Object</code>
         * [.prepareClaim(opts)](#Htlc+prepareClaim) ⇒ <code>Object</code>
         * [.prepareRefund(opts)](#Htlc+prepareRefund) ⇒ <code>Object</code>
+        * [.prepareCoop(opts)](#Htlc+prepareCoop) ⇒ <code>Object</code>
+        * [.signCoop(psbtOrBytes, priv32)](#Htlc+signCoop) ⇒ <code>Buffer</code>
+        * [.finalizeCoop(psbtOrBytes)](#Htlc+finalizeCoop) ⇒ <code>Object</code>
         * [.toJSON()](#Htlc+toJSON) ⇒ <code>Object</code>
     * _static_
         * [.signerFromPriv32(priv32)](#Htlc.signerFromPriv32) ⇒ <code>Object</code>
@@ -16906,6 +17307,44 @@ Unsigned refund PSBT (see [prepareRefundPsbt](#Htlc.prepareRefundPsbt)).
 | Param | Type | Description |
 | --- | --- | --- |
 | opts | <code>Object</code> | `{ fundedTxHex, destinationAddress, feeSats }` |
+
+<a name="Htlc+prepareCoop"></a>
+
+### htlc.prepareCoop(opts) ⇒ <code>Object</code>
+Unsigned cooperative spend (needs `cooperative: true`): moves the funded output to
+`destinationAddress` through the 2-of-2 leaf, with no timelock. The L1 giver builds it for
+a refund; the claimer signs it (a signature only), and the builder signs and finalizes.
+
+**Kind**: instance method of [<code>Htlc</code>](#Htlc)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> | `{ fundedTxHex, destinationAddress, feeSats }` |
+
+<a name="Htlc+signCoop"></a>
+
+### htlc.signCoop(psbtOrBytes, priv32) ⇒ <code>Buffer</code>
+Add this party's signature to a cooperative PSBT. Only a signature is added, and the same
+call refuses a PSBT that does not spend this escrow's cooperative leaf to one output.
+
+**Kind**: instance method of [<code>Htlc</code>](#Htlc)  
+**Returns**: <code>Buffer</code> - PSBT bytes carrying the new signature.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| psbtOrBytes | <code>Buffer</code> \| <code>Object</code> | PSBT bytes or a Psbt. |
+| priv32 | <code>Buffer</code> \| <code>string</code> | This party's private key. |
+
+<a name="Htlc+finalizeCoop"></a>
+
+### htlc.finalizeCoop(psbtOrBytes) ⇒ <code>Object</code>
+Finalize a cooperative PSBT that carries both signatures and extract the transaction.
+
+**Kind**: instance method of [<code>Htlc</code>](#Htlc)  
+
+| Param | Type |
+| --- | --- |
+| psbtOrBytes | <code>Buffer</code> \| <code>Object</code> | 
 
 <a name="Htlc+toJSON"></a>
 
@@ -17195,6 +17634,8 @@ IDENTITY.md). The HD <strong>master</strong> remains available as [master](#Iden
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.get(path)](#Actor+get) ⇒ <code>Object</code>
     * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -17325,6 +17766,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Identity</code>](#Identity)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### identity.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Identity</code>](#Identity)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### identity.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Identity</code>](#Identity)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### identity.get(path) ⇒ <code>Object</code>
@@ -17455,6 +17919,8 @@ Parse an Object into a corresponding Fabric state.
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.get(path)](#Actor+get) ⇒ <code>Object</code>
     * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -17585,6 +18051,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Identity</code>](#Identity)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### identity.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Identity</code>](#Identity)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### identity.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Identity</code>](#Identity)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### identity.get(path) ⇒ <code>Object</code>
@@ -17963,6 +18452,131 @@ Create a Key instance from a WIF-encoded private key.
 | wif | <code>String</code> | The WIF-encoded private key |
 | [options] | <code>Object</code> | Additional options for key creation |
 
+<a name="Layout"></a>
+
+## Layout ⇐ <code>Map</code>
+A Map from property name to its definition, in declaration order, base layer first.
+
+**Kind**: global class  
+**Extends**: <code>Map</code>  
+
+* [Layout](#Layout) ⇐ <code>Map</code>
+    * _instance_
+        * [.build([input])](#Layout+build) ⇒ <code>Object</code>
+        * [.check(values)](#Layout+check)
+        * [.fields([opts])](#Layout+fields) ⇒ <code>Array.&lt;Object&gt;</code>
+        * [.encode(values, [opts])](#Layout+encode) ⇒ <code>Buffer</code>
+        * [.decode(bytes, [opts])](#Layout+decode) ⇒ <code>Object</code>
+        * [.id(tag, values)](#Layout+id) ⇒ <code>string</code>
+        * [.view(values)](#Layout+view) ⇒ <code>Object</code>
+    * _static_
+        * [.of(Class)](#Layout.of) ⇒ [<code>Layout</code>](#Layout)
+        * [.zero(def)](#Layout.zero) ⇒ <code>\*</code>
+
+<a name="Layout+build"></a>
+
+### layout.build([input]) ⇒ <code>Object</code>
+**Kind**: instance method of [<code>Layout</code>](#Layout)  
+**Returns**: <code>Object</code> - Complete typed values, defaults filled in.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| [input] | <code>Object</code> | Values by property name. Unknown names throw. |
+
+<a name="Layout+check"></a>
+
+### layout.check(values)
+Throws when a value does not fit its declared type.
+
+**Kind**: instance method of [<code>Layout</code>](#Layout)  
+
+| Param | Type |
+| --- | --- |
+| values | <code>Object</code> | 
+
+<a name="Layout+fields"></a>
+
+### layout.fields([opts]) ⇒ <code>Array.&lt;Object&gt;</code>
+Field definitions of the persisted properties, in order.
+
+**Kind**: instance method of [<code>Layout</code>](#Layout)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| [opts] | <code>Object</code> |  |
+| [opts.secrets] | <code>boolean</code> | Include secret properties. |
+
+<a name="Layout+encode"></a>
+
+### layout.encode(values, [opts]) ⇒ <code>Buffer</code>
+Typed bytes of the persisted properties in declaration order.
+
+**Kind**: instance method of [<code>Layout</code>](#Layout)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| values | <code>Object</code> |  |
+| [opts] | <code>Object</code> |  |
+| [opts.secrets] | <code>boolean</code> | Include secret properties (sealed storage only). |
+
+<a name="Layout+decode"></a>
+
+### layout.decode(bytes, [opts]) ⇒ <code>Object</code>
+**Kind**: instance method of [<code>Layout</code>](#Layout)  
+**Returns**: <code>Object</code> - Typed values; properties that were not stored take their defaults.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| bytes | <code>Buffer</code> |  |
+| [opts] | <code>Object</code> |  |
+| [opts.secrets] | <code>boolean</code> | Read secret properties too. |
+
+<a name="Layout+id"></a>
+
+### layout.id(tag, values) ⇒ <code>string</code>
+Content id of typed state: SHA-256 over a tag naming the class and the visible persisted bytes.
+
+**Kind**: instance method of [<code>Layout</code>](#Layout)  
+**Returns**: <code>string</code> - 64-character hex.  
+
+| Param | Type |
+| --- | --- |
+| tag | <code>string</code> | 
+| values | <code>Object</code> | 
+
+<a name="Layout+view"></a>
+
+### layout.view(values) ⇒ <code>Object</code>
+JSON-safe view for HTTP and logs. Secrets are left out. Never read back.
+
+**Kind**: instance method of [<code>Layout</code>](#Layout)  
+
+| Param | Type |
+| --- | --- |
+| values | <code>Object</code> | 
+
+<a name="Layout.of"></a>
+
+### Layout.of(Class) ⇒ [<code>Layout</code>](#Layout)
+The folded layout of a class. Cached per class.
+
+**Kind**: static method of [<code>Layout</code>](#Layout)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| Class | <code>function</code> | A class, usually an Actor subclass. |
+
+<a name="Layout.zero"></a>
+
+### Layout.zero(def) ⇒ <code>\*</code>
+The zero value of a property type: what a property holds when it has no default.
+
+**Kind**: static method of [<code>Layout</code>](#Layout)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| def | <code>Object</code> | Property definition. |
+
 <a name="Ledger"></a>
 
 ## Ledger ⇐ [<code>State</code>](#State)
@@ -17995,6 +18609,8 @@ An ordered stack of pages.
     * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
     * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
     * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -18161,6 +18777,31 @@ Export the Actor's state to a standard [Object](Object).
 **Kind**: instance method of [<code>Ledger</code>](#Ledger)  
 **Overrides**: [<code>export</code>](#Actor+export)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### ledger.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Ledger</code>](#Ledger)  
+**Overrides**: [<code>property</code>](#Actor+property)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### ledger.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Ledger</code>](#Ledger)  
+**Overrides**: [<code>assign</code>](#Actor+assign)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### ledger.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -18365,6 +19006,8 @@ A basic logger that writes logs to the local file system
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.get(path)](#Actor+get) ⇒ <code>Object</code>
     * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -18455,6 +19098,31 @@ Export the Actor's state to a standard [Object](Object).
 **Kind**: instance method of [<code>Logger</code>](#Logger)  
 **Overrides**: [<code>export</code>](#Actor+export)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### logger.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Logger</code>](#Logger)  
+**Overrides**: [<code>property</code>](#Actor+property)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### logger.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Logger</code>](#Logger)  
+**Overrides**: [<code>assign</code>](#Actor+assign)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### logger.get(path) ⇒ <code>Object</code>
@@ -18615,6 +19283,8 @@ instruction entries from [push](#Fabric+push) — not the same as P2P [Message](
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.get(path)](#Actor+get) ⇒ <code>Object</code>
         * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -18717,7 +19387,7 @@ Get `n` bytes of deterministic random data.
 <a name="Machine+compute"></a>
 
 ### machine.compute(input) ⇒ [<code>Machine</code>](#Machine)
-Computes the next "step" for our current Vector.  Analagous to `sum`.
+Computes the next "step" for our current Vector.  Analogous to `sum`.
 The top item on the stack is always the memory held at current position,
 so counts should always begin with 0.
 
@@ -18813,6 +19483,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Machine</code>](#Machine)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### machine.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Machine</code>](#Machine)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### machine.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Machine</code>](#Machine)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### machine.get(path) ⇒ <code>Object</code>
@@ -19116,6 +19809,8 @@ Tapscript leaf at version 0xc0 for an L1 agreement.
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.get(path)](#Actor+get) ⇒ <code>Object</code>
         * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -19218,7 +19913,7 @@ Get `n` bytes of deterministic random data.
 <a name="Machine+compute"></a>
 
 ### machine.compute(input) ⇒ [<code>Machine</code>](#Machine)
-Computes the next "step" for our current Vector.  Analagous to `sum`.
+Computes the next "step" for our current Vector.  Analogous to `sum`.
 The top item on the stack is always the memory held at current position,
 so counts should always begin with 0.
 
@@ -19314,6 +20009,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Machine</code>](#Machine)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### machine.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Machine</code>](#Machine)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### machine.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Machine</code>](#Machine)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### machine.get(path) ⇒ <code>Object</code>
@@ -19646,6 +20364,8 @@ JSON bridging is <strong>@fabric/http</strong>. See <code>docs/MESSAGE_BODY.md</
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.get(path)](#Actor+get) ⇒ <code>Object</code>
         * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -19852,6 +20572,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Message</code>](#Message)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### message.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Message</code>](#Message)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### message.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Message</code>](#Message)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### message.get(path) ⇒ <code>Object</code>
@@ -20019,6 +20762,8 @@ Whether `type` is a registered wire name, friendly alias, or opcode.
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.get(path)](#Actor+get) ⇒ <code>Object</code>
         * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -20225,6 +20970,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Message</code>](#Message)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### message.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Message</code>](#Message)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### message.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Message</code>](#Message)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### message.get(path) ⇒ <code>Object</code>
@@ -20568,6 +21336,11 @@ names and the opcodes in <code>constants</code>.
     * [._abortSelfFabricSession(connAddress, [reason])](#Peer+_abortSelfFabricSession) ⇒ [<code>Peer</code>](#Peer)
     * [.countNoiseHandshakeListeners()](#Peer+countNoiseHandshakeListeners) ⇒ <code>Object</code>
     * [.broadcast(message, [origin])](#Peer+broadcast) ⇒ <code>number</code>
+    * [.subscribeMarket(marketId)](#Peer+subscribeMarket) ⇒ [<code>Peer</code>](#Peer)
+    * [.unsubscribeMarket(marketId)](#Peer+unsubscribeMarket) ⇒ [<code>Peer</code>](#Peer)
+    * [.isSubscribedMarket(marketHex)](#Peer+isSubscribedMarket) ⇒ <code>boolean</code>
+    * [.markets()](#Peer+markets) ⇒ <code>Array.&lt;string&gt;</code>
+    * [.sendDirect(connectionId, message)](#Peer+sendDirect) ⇒ <code>boolean</code>
     * [._localXOnlyPeerId()](#Peer+_localXOnlyPeerId) ⇒ <code>Buffer</code>
     * [._resolveAddressByXOnly(peerId)](#Peer+_resolveAddressByXOnly) ⇒ <code>string</code> \| <code>null</code>
     * [.sendOnion(path, payload)](#Peer+sendOnion) ⇒ <code>boolean</code>
@@ -20678,6 +21451,8 @@ names and the opcodes in <code>constants</code>.
     * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
     * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
     * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -21169,6 +21944,54 @@ Write a [Buffer](Buffer) to all connected peers.
 | --- | --- | --- | --- |
 | message | <code>Buffer</code> |  | Message buffer to send. |
 | [origin] | <code>string</code> \| <code>null</code> | <code>null</code> | Skip this connection id (usually the inbound origin). |
+
+<a name="Peer+subscribeMarket"></a>
+
+### peer.subscribeMarket(marketId) ⇒ [<code>Peer</code>](#Peer)
+Opt in to a swap market's public gossip (ads and advisories). Nothing is accepted or relayed
+for a market until it is subscribed.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| marketId | <code>Buffer</code> \| <code>string</code> | 32-byte market id. |
+
+<a name="Peer+unsubscribeMarket"></a>
+
+### peer.unsubscribeMarket(marketId) ⇒ [<code>Peer</code>](#Peer)
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type |
+| --- | --- |
+| marketId | <code>Buffer</code> \| <code>string</code> | 
+
+<a name="Peer+isSubscribedMarket"></a>
+
+### peer.isSubscribedMarket(marketHex) ⇒ <code>boolean</code>
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type |
+| --- | --- |
+| marketHex | <code>string</code> \| <code>null</code> | 
+
+<a name="Peer+markets"></a>
+
+### peer.markets() ⇒ <code>Array.&lt;string&gt;</code>
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+**Returns**: <code>Array.&lt;string&gt;</code> - Subscribed market ids (hex).  
+<a name="Peer+sendDirect"></a>
+
+### peer.sendDirect(connectionId, message) ⇒ <code>boolean</code>
+Write one frame to one connection only. Nothing is flooded.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+**Returns**: <code>boolean</code> - Whether the connection exists.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| connectionId | <code>string</code> | Key in [Peer#connections](Peer#connections). |
+| message | [<code>Message</code>](#Message) |  |
 
 <a name="Peer+_localXOnlyPeerId"></a>
 
@@ -22497,6 +23320,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Peer</code>](#Peer)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### peer.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### peer.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### peer.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -22656,6 +23502,11 @@ Parse an Object into a corresponding Fabric state.
     * [._abortSelfFabricSession(connAddress, [reason])](#Peer+_abortSelfFabricSession) ⇒ [<code>Peer</code>](#Peer)
     * [.countNoiseHandshakeListeners()](#Peer+countNoiseHandshakeListeners) ⇒ <code>Object</code>
     * [.broadcast(message, [origin])](#Peer+broadcast) ⇒ <code>number</code>
+    * [.subscribeMarket(marketId)](#Peer+subscribeMarket) ⇒ [<code>Peer</code>](#Peer)
+    * [.unsubscribeMarket(marketId)](#Peer+unsubscribeMarket) ⇒ [<code>Peer</code>](#Peer)
+    * [.isSubscribedMarket(marketHex)](#Peer+isSubscribedMarket) ⇒ <code>boolean</code>
+    * [.markets()](#Peer+markets) ⇒ <code>Array.&lt;string&gt;</code>
+    * [.sendDirect(connectionId, message)](#Peer+sendDirect) ⇒ <code>boolean</code>
     * [._localXOnlyPeerId()](#Peer+_localXOnlyPeerId) ⇒ <code>Buffer</code>
     * [._resolveAddressByXOnly(peerId)](#Peer+_resolveAddressByXOnly) ⇒ <code>string</code> \| <code>null</code>
     * [.sendOnion(path, payload)](#Peer+sendOnion) ⇒ <code>boolean</code>
@@ -22766,6 +23617,8 @@ Parse an Object into a corresponding Fabric state.
     * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
     * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
     * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -23257,6 +24110,54 @@ Write a [Buffer](Buffer) to all connected peers.
 | --- | --- | --- | --- |
 | message | <code>Buffer</code> |  | Message buffer to send. |
 | [origin] | <code>string</code> \| <code>null</code> | <code>null</code> | Skip this connection id (usually the inbound origin). |
+
+<a name="Peer+subscribeMarket"></a>
+
+### peer.subscribeMarket(marketId) ⇒ [<code>Peer</code>](#Peer)
+Opt in to a swap market's public gossip (ads and advisories). Nothing is accepted or relayed
+for a market until it is subscribed.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| marketId | <code>Buffer</code> \| <code>string</code> | 32-byte market id. |
+
+<a name="Peer+unsubscribeMarket"></a>
+
+### peer.unsubscribeMarket(marketId) ⇒ [<code>Peer</code>](#Peer)
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type |
+| --- | --- |
+| marketId | <code>Buffer</code> \| <code>string</code> | 
+
+<a name="Peer+isSubscribedMarket"></a>
+
+### peer.isSubscribedMarket(marketHex) ⇒ <code>boolean</code>
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type |
+| --- | --- |
+| marketHex | <code>string</code> \| <code>null</code> | 
+
+<a name="Peer+markets"></a>
+
+### peer.markets() ⇒ <code>Array.&lt;string&gt;</code>
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+**Returns**: <code>Array.&lt;string&gt;</code> - Subscribed market ids (hex).  
+<a name="Peer+sendDirect"></a>
+
+### peer.sendDirect(connectionId, message) ⇒ <code>boolean</code>
+Write one frame to one connection only. Nothing is flooded.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+**Returns**: <code>boolean</code> - Whether the connection exists.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| connectionId | <code>string</code> | Key in [Peer#connections](Peer#connections). |
+| message | [<code>Message</code>](#Message) |  |
 
 <a name="Peer+_localXOnlyPeerId"></a>
 
@@ -24585,6 +25486,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Peer</code>](#Peer)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### peer.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### peer.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### peer.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -25105,6 +26029,8 @@ bridging. Uses browser/Node <code>WebSocket</code> with JSON [Message](#Message)
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.get(path)](#Actor+get) ⇒ <code>Object</code>
     * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -25262,6 +26188,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Remote</code>](#Remote)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### remote.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Remote</code>](#Remote)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### remote.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Remote</code>](#Remote)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### remote.get(path) ⇒ <code>Object</code>
@@ -25401,6 +26350,8 @@ Parse an Object into a corresponding Fabric state.
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.get(path)](#Actor+get) ⇒ <code>Object</code>
     * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -25558,6 +26509,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Remote</code>](#Remote)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### remote.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Remote</code>](#Remote)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### remote.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Remote</code>](#Remote)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### remote.get(path) ⇒ <code>Object</code>
@@ -25712,6 +26686,8 @@ so commits and encryption options match the rest of the stack.
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
     * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
     * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -25952,6 +26928,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Resource</code>](#Resource)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### resource.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Resource</code>](#Resource)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### resource.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Resource</code>](#Resource)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### resource.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -26274,6 +27273,8 @@ resources, and lifecycle (<code>start</code>/<code>stop</code> patterns — see 
     * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
     * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
     * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -26603,6 +27604,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Service</code>](#Service)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### service.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Service</code>](#Service)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### service.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Service</code>](#Service)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### service.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -26733,6 +27757,8 @@ Parse an Object into a corresponding Fabric state.
     * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
     * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
     * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -27062,6 +28088,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Service</code>](#Service)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### service.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Service</code>](#Service)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### service.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Service</code>](#Service)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### service.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -27249,6 +28298,87 @@ Closes the [Session](#Session), preventing further interaction.
 ### setupTui.start() ⇒ <code>Promise.&lt;object&gt;</code>
 **Kind**: instance method of [<code>SetupTui</code>](#SetupTui)  
 **Returns**: <code>Promise.&lt;object&gt;</code> - Public snapshot after the session ends.  
+<a name="SignatureScheme"></a>
+
+## SignatureScheme
+**Kind**: global class  
+
+* [SignatureScheme](#SignatureScheme)
+    * [new SignatureScheme(settings)](#new_SignatureScheme_new)
+    * _instance_
+        * [.fits(length)](#SignatureScheme+fits) ⇒ <code>boolean</code>
+        * [.sign(hash32, secretKey)](#SignatureScheme+sign) ⇒ <code>Buffer</code>
+        * [.verify(signature, hash32, publicKey)](#SignatureScheme+verify) ⇒ <code>boolean</code>
+    * _static_
+        * [.register(scheme)](#SignatureScheme.register) ⇒ [<code>SignatureScheme</code>](#SignatureScheme)
+        * [.get(id)](#SignatureScheme.get) ⇒ [<code>SignatureScheme</code>](#SignatureScheme) \| <code>null</code>
+
+<a name="new_SignatureScheme_new"></a>
+
+### new SignatureScheme(settings)
+
+| Param | Type | Description |
+| --- | --- | --- |
+| settings | <code>Object</code> |  |
+| settings.id | <code>number</code> | Scheme id, 1 to 255. |
+| settings.name | <code>string</code> |  |
+| settings.signatureBytes | <code>number</code> \| <code>Object</code> | A size, or `{ min, max }` up to 65535. |
+| [settings.publicKeyBytes] | <code>number</code> |  |
+| settings.sign | <code>function</code> | `(hash32, secretKey) → Buffer` |
+| settings.verify | <code>function</code> | `(signature, hash32, publicKey) → boolean` |
+
+<a name="SignatureScheme+fits"></a>
+
+### signatureScheme.fits(length) ⇒ <code>boolean</code>
+**Kind**: instance method of [<code>SignatureScheme</code>](#SignatureScheme)  
+**Returns**: <code>boolean</code> - Whether this scheme allows a signature of that length.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| length | <code>number</code> | Signature length in bytes. |
+
+<a name="SignatureScheme+sign"></a>
+
+### signatureScheme.sign(hash32, secretKey) ⇒ <code>Buffer</code>
+**Kind**: instance method of [<code>SignatureScheme</code>](#SignatureScheme)  
+
+| Param | Type |
+| --- | --- |
+| hash32 | <code>Buffer</code> | 
+| secretKey | <code>Buffer</code> | 
+
+<a name="SignatureScheme+verify"></a>
+
+### signatureScheme.verify(signature, hash32, publicKey) ⇒ <code>boolean</code>
+**Kind**: instance method of [<code>SignatureScheme</code>](#SignatureScheme)  
+**Returns**: <code>boolean</code> - False, never a throw, for any bad input.  
+
+| Param | Type |
+| --- | --- |
+| signature | <code>Buffer</code> | 
+| hash32 | <code>Buffer</code> | 
+| publicKey | <code>Buffer</code> | 
+
+<a name="SignatureScheme.register"></a>
+
+### SignatureScheme.register(scheme) ⇒ [<code>SignatureScheme</code>](#SignatureScheme)
+Add a scheme to the registry. Ids are never reused.
+
+**Kind**: static method of [<code>SignatureScheme</code>](#SignatureScheme)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| scheme | [<code>SignatureScheme</code>](#SignatureScheme) \| <code>Object</code> | A scheme, or the settings for one. |
+
+<a name="SignatureScheme.get"></a>
+
+### SignatureScheme.get(id) ⇒ [<code>SignatureScheme</code>](#SignatureScheme) \| <code>null</code>
+**Kind**: static method of [<code>SignatureScheme</code>](#SignatureScheme)  
+
+| Param | Type |
+| --- | --- |
+| id | <code>number</code> | 
+
 <a name="SignedBook"></a>
 
 ## SignedBook
@@ -27431,6 +28561,8 @@ Sibling concept to [Entity](#Entity).
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -27588,6 +28720,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>State</code>](#State)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### state.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>State</code>](#State)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### state.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>State</code>](#State)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### state.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -27714,6 +28869,8 @@ absolute authority over their own domain, so choose your States wisely.
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -27871,6 +29028,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>State</code>](#State)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### state.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>State</code>](#State)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### state.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>State</code>](#State)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### state.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -28017,6 +29197,8 @@ encrypted values; [openEncrypted](#Store.openEncrypted) matches Hub/shell keysto
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -28242,6 +29424,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Store</code>](#Store)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### store.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Store</code>](#Store)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### store.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Store</code>](#Store)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### store.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -28388,6 +29593,8 @@ Settings object for a [Store](#Store) with [Codec](#Codec) at-rest encryption
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -28613,6 +29820,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Store</code>](#Store)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### store.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Store</code>](#Store)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### store.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Store</code>](#Store)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### store.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -29696,6 +30926,8 @@ Manages interaction with the Bitcoin network.
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -29711,7 +30943,8 @@ Manages interaction with the Bitcoin network.
         * [.resolveBitcoinDatadirForLocalAccess(datadir)](#Bitcoin.resolveBitcoinDatadirForLocalAccess) ⇒ <code>string</code> \| <code>null</code>
         * [.resolveBitcoinCookieFileForLocalRead(filePath)](#Bitcoin.resolveBitcoinCookieFileForLocalRead) ⇒ <code>string</code> \| <code>null</code>
         * [.tryReadRpcCookieFileCredentials(cookiePath)](#Bitcoin.tryReadRpcCookieFileCredentials) ⇒ <code>Promise.&lt;({username: string, password: string}\|null)&gt;</code>
-        * [.readFreshRpcCookieCredentials(cookiePath, sinceMs)](#Bitcoin.readFreshRpcCookieCredentials) ⇒ <code>Promise.&lt;({username: string, password: string}\|null)&gt;</code>
+        * [.snapshotRpcCookie(cookiePath)](#Bitcoin.snapshotRpcCookie) ⇒ <code>Promise.&lt;({mtimeMs: number, size: number, hash: string}\|null)&gt;</code>
+        * [.readFreshRpcCookieCredentials(cookiePath, sinceMs, [previous])](#Bitcoin.readFreshRpcCookieCredentials) ⇒ <code>Promise.&lt;({username: string, password: string}\|null)&gt;</code>
         * [.cookiePathForBitcoind(datadirRoot, network)](#Bitcoin.cookiePathForBitcoind) ⇒ <code>string</code>
         * [.cookiePathForChainSubtree(datadirRoot, chainSubdir)](#Bitcoin.cookiePathForChainSubtree) ⇒ <code>string</code>
         * [.defaultStoresRelativeDirsForProbe(network, [constraints])](#Bitcoin.defaultStoresRelativeDirsForProbe) ⇒ <code>Array.&lt;string&gt;</code>
@@ -30326,6 +31559,31 @@ Export the Actor's state to a standard [Object](Object).
 **Kind**: instance method of [<code>Bitcoin</code>](#Bitcoin)  
 **Overrides**: [<code>export</code>](#Actor+export)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### bitcoin.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Bitcoin</code>](#Bitcoin)  
+**Overrides**: [<code>property</code>](#Actor+property)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### bitcoin.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Bitcoin</code>](#Bitcoin)  
+**Overrides**: [<code>assign</code>](#Actor+assign)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### bitcoin.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -30478,13 +31736,27 @@ Read Bitcoin Core {@code .cookie} (user:password) using async I/O. Path must alr
 | --- | --- |
 | cookiePath | <code>string</code> | 
 
+<a name="Bitcoin.snapshotRpcCookie"></a>
+
+### Bitcoin.snapshotRpcCookie(cookiePath) ⇒ <code>Promise.&lt;({mtimeMs: number, size: number, hash: string}\|null)&gt;</code>
+Identity of a cookie file before bitcoind is spawned. `null` when the file
+is absent. A later read is fresh only when the bytes differ from this.
+
+**Kind**: static method of [<code>Bitcoin</code>](#Bitcoin)  
+
+| Param | Type |
+| --- | --- |
+| cookiePath | <code>string</code> | 
+
 <a name="Bitcoin.readFreshRpcCookieCredentials"></a>
 
-### Bitcoin.readFreshRpcCookieCredentials(cookiePath, sinceMs) ⇒ <code>Promise.&lt;({username: string, password: string}\|null)&gt;</code>
-Cookie credentials only when the file was written at or after `sinceMs`.
-bitcoind replaces `.cookie` on every start; a file left from the previous
-process authenticates as "incorrect password" for the whole startup wait.
-A read that races the rewrite returns null so the caller polls again.
+### Bitcoin.readFreshRpcCookieCredentials(cookiePath, sinceMs, [previous]) ⇒ <code>Promise.&lt;({username: string, password: string}\|null)&gt;</code>
+Cookie credentials only after the file has been replaced.
+`previous` is a [snapshotRpcCookie](#Bitcoin.snapshotRpcCookie) taken before spawn:
+the same bytes are the previous process, even when a coarse timestamp
+still looks recent. With no snapshot, a timestamp older than one second
+before `sinceMs` is refused (one-second filesystem clocks). A read that
+races the rewrite returns null so the caller polls again.
 
 **Kind**: static method of [<code>Bitcoin</code>](#Bitcoin)  
 
@@ -30492,6 +31764,7 @@ A read that races the rewrite returns null so the caller polls again.
 | --- | --- |
 | cookiePath | <code>string</code> | 
 | sinceMs | <code>number</code> | 
+| [previous] | <code>Object</code> \| <code>null</code> | 
 
 <a name="Bitcoin.cookiePathForBitcoind"></a>
 
@@ -31570,6 +32843,8 @@ used as given. The root is always the challenge tree.
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -31895,6 +33170,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Text</code>](#Text)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### text.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Text</code>](#Text)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### text.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Text</code>](#Text)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### text.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -32681,6 +33979,8 @@ live on Store; this name is the datastore path and <code>ledger: true</code>.
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -32906,6 +34206,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Store</code>](#Store)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### store.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Store</code>](#Store)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### store.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Store</code>](#Store)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### store.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -33311,6 +34634,8 @@ over this service.
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -33636,6 +34961,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Text</code>](#Text)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### text.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Text</code>](#Text)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### text.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Text</code>](#Text)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### text.stream([pipe]) ⇒ <code>TransformStream</code>
