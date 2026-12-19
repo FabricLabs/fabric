@@ -29,6 +29,7 @@ const Environment = require('./environment');
 const Filesystem = require('./filesystem');
 const Wallet = require('./wallet');
 const Key = require('./key');
+const Htlc = require('./htlc');
 
 // Functions
 const truncateMiddle = require('../functions/truncateMiddle');
@@ -60,6 +61,36 @@ const Lightning = require('../services/lightning');
 //   fabric-input
 // ```
 const blessed = require('blessed');
+
+/** One bitcoin in satoshis. A decimal, not `1e8`, so the value is exact. */
+const SATS_PER_BTC = 100000000;
+
+/**
+ * A NOISE handshake-timeout log line, or null. The address is the optional
+ * final parenthetical. Scanned linearly: a `.*` before the marker backtracks.
+ * @param {string} text
+ * @returns {{ address: (string|null) }|null}
+ * @private
+ */
+function noiseHandshakeTimeout (text) {
+  if (typeof text !== 'string') return null;
+  if (!text.startsWith('NOISE decrypt error:') && !text.startsWith('NOISE encrypt error:')) return null;
+  const marker = 'noise_handshake_timeout ';
+  const at = text.lastIndexOf(marker);
+  if (at < 0) return null;
+  let i = at + marker.length;
+  if (text[i] !== '(') return null;
+  const reasonEnd = text.indexOf(')', i + 1);
+  if (reasonEnd < 0 || reasonEnd === i + 1) return null;
+  i = reasonEnd + 1;
+  if (i === text.length) return { address: null };
+  if (text[i] !== ' ' || text[i + 1] !== '(') return null;
+  const addrEnd = text.indexOf(')', i + 2);
+  if (addrEnd < 0 || addrEnd !== text.length - 1) return null;
+  const address = text.slice(i + 2, addrEnd);
+  if (!address || /\s/.test(address)) return null;
+  return { address };
+}
 
 /**
  * Provides a Command Line Interface (CLI) for interacting with
@@ -1693,7 +1724,7 @@ class CLI extends FabricShell {
       if (!session || session.status === 'complete' || session.status === 'refunded') continue;
       const lock = session.htlc && session.htlc.refundLocktimeHeight;
       if (!Number.isFinite(Number(lock))) continue;
-      if (refundLocktimeMature(tip, lock) && !session.refundMatureNotified) {
+      if (Htlc.refundMature(tip, lock) && !session.refundMatureNotified) {
         session.refundMatureNotified = true;
         this._appendMessage(
           `Refund locktime mature for ${session.settlementId} (tip=${tip} ≥ ${lock}). ` +
@@ -2125,9 +2156,9 @@ class CLI extends FabricShell {
     }
     if (/^Socket error:/.test(text) && /Socket timeout:/.test(text)) return false;
 
-    const handshake = text.match(/^NOISE (?:decrypt|encrypt) error:.*noise_handshake_timeout \([^)]+\)(?: \((\S+)\))?$/);
+    const handshake = noiseHandshakeTimeout(text);
     if (handshake) {
-      const address = handshake[1];
+      const address = handshake.address;
       if (address) {
         if (this._hasDialOutcome(address)) return false;
         this._noteDialOutcome(address);
@@ -2794,8 +2825,8 @@ class CLI extends FabricShell {
       const info = await this.bitcoin.getAddressInfo(address);
       const chain = info.chain_stats || {};
       const mempool = info.mempool_stats || {};
-      const funded = (chain.funded_txo_sum || 0) / 1e8;
-      const spent = (chain.spent_txo_sum || 0) / 1e8;
+      const funded = (chain.funded_txo_sum || 0) / SATS_PER_BTC;
+      const spent = (chain.spent_txo_sum || 0) / SATS_PER_BTC;
       const balance = funded - spent;
       const txCount = chain.tx_count != null ? chain.tx_count : 0;
       const lines = [
@@ -2865,11 +2896,12 @@ class CLI extends FabricShell {
       default:
         this._appendMessage(`{bold}Available Services{/bold}: ${JSON.stringify(list, null, '  ')}`);
         break;
-      case 'state':
+      case 'state': {
         const state = this.services[params[2]].state;
         this._appendMessage(`{bold}${params[2]}{/bold}: ${JSON.stringify(state, null, '  ')}`);
 
         break;
+      }
     }
   }
 

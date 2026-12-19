@@ -39,6 +39,41 @@ describe('@fabric/core/types/cli (non-render guards)', function () {
     assert.strictEqual(cli.settings.bitcoin.managed, true);
   });
 
+  it('notifies once when a purchase refund locktime is mature', async function () {
+    const cli = Object.create(CLI.prototype);
+    const messages = [];
+    cli._appendMessage = (line) => { messages.push(line); };
+    cli.purchaseSessions = new Map([
+      ['s1', {
+        status: 'open',
+        settlementId: 's1',
+        htlc: { refundLocktimeHeight: 200 },
+        refundMatureNotified: false
+      }]
+    ]);
+    await cli._checkRefundMaturity(199);
+    assert.strictEqual(messages.length, 0);
+    await cli._checkRefundMaturity(200);
+    assert.strictEqual(messages.length, 1);
+    assert.ok(messages[0].includes('s1'));
+    await cli._checkRefundMaturity(201);
+    assert.strictEqual(messages.length, 1);
+  });
+
+  it('reads a handshake timeout without a backtracking match', function () {
+    const cli = Object.create(CLI.prototype);
+    cli._hasDialOutcome = () => false;
+    cli._noteDialOutcome = () => {};
+    cli._pendingHandshakeTimeout = false;
+    const noted = cli._startupPeerLine(
+      'NOISE decrypt error: read failed noise_handshake_timeout (slow) (127.0.0.1:7777)'
+    );
+    assert.strictEqual(noted, 'Disconnected 127.0.0.1:7777 (handshake timeout)');
+    const bare = cli._startupPeerLine('NOISE encrypt error: noise_handshake_timeout (slow)');
+    assert.strictEqual(bare, false);
+    assert.strictEqual(cli._pendingHandshakeTimeout, true);
+  });
+
   it('does not forward retired flush-chain settings to the Peer node', function () {
     const cli = new CLI({
       render: false,
