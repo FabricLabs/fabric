@@ -1799,7 +1799,9 @@ function normalizeValidatorPubkeys (list) {
  * @param {number} [opts.threshold]
  * @param {string} [opts.publisher] soft-tier key (defaults to first validator)
  * @param {number} [opts.csvBlocks=144] t1-soft CSV delay
- * @param {string} [opts.softMode='publisher'] `publisher` | `reduced`
+ * @param {string} [opts.softMode='publisher'] `publisher` | `reduced`. A mainnet vault refuses
+ *   `publisher` for k > 1 unless `allowPublisherSoftTier` is set, so a mainnet Beacon passes `reduced`.
+ * @param {boolean} [opts.allowPublisherSoftTier] accept a one-key soft tier on mainnet
  * @param {string} [opts.internalKeyMode] omit from genesis (Actor-id stable). Overlay at Accept.
  * @param {number} [opts.version=1]
  * @returns {object} CONTRACT_PUBLISH body (no `network`, no `bitcoinAnchor`)
@@ -1812,7 +1814,8 @@ function beaconContractDefinition (opts = {}) {
     threshold: opts.threshold,
     publisher: opts.publisher,
     csvBlocks: opts.csvBlocks != null ? opts.csvBlocks : DEFAULT_CSV_BLOCKS,
-    softMode: opts.softMode
+    softMode: opts.softMode,
+    allowPublisherSoftTier: opts.allowPublisherSoftTier === true
     // Do not bake internalKeyMode into genesis — Hub overlays nums|musig2 at Accept.
   });
   // Intentionally omit network from genesis (Actor-id stability across environments).

@@ -97,6 +97,15 @@ function safeNumber (value, label) {
   return Number(value);
 }
 
+/**
+ * Txid of a PSBT's unsigned transaction. A segwit txid leaves out the witness, so this is the
+ * id the finished transaction will have.
+ * @private
+ */
+function unsignedTxid (psbt) {
+  return bitcoin.Transaction.fromBuffer(psbt.data.getTransaction()).getId();
+}
+
 function compressed (xOnly) {
   return Buffer.concat([Buffer.from([2]), xOnly]);
 }
@@ -131,7 +140,11 @@ class Settlement extends Actor {
       fundingVout: { type: 'u32' },
       spendTxid: { type: 'bytes32' },
       createdAt: { type: 'u64' },
-      preimage: { type: 'bytes32', secret: true }
+      preimage: { type: 'bytes32', secret: true },
+      // Unsigned txid of the one cooperative close this actor asked for (L1) or signed (L2).
+      // A taproot txid leaves out the witness, so it is also the broadcast txid, and it fixes
+      // the input, the destination and the amount.
+      coopTxid: { type: 'bytes32' }
     };
   }
 
@@ -201,6 +214,22 @@ class Settlement extends Actor {
   }
 
   /**
+   * Whether a Store can acknowledge a save that guards an irreversible step: a Fabric
+   * {@link Store} that is open and `strict` (a failed write rejects), or one that is not
+   * persistent at all (nothing on disk to lose). Other `{ get, set }` stores are taken at their
+   * word: their `set` must reject when a write fails.
+   * @param {Object} store
+   * @returns {boolean}
+   */
+  static isDurableStore (store) {
+    if (!store) return false;
+    const settings = store.settings;
+    if (!settings || typeof settings !== 'object') return true;
+    if (settings.persistent === false) return true;
+    return settings.strict === true && !!store.db;
+  }
+
+  /**
    * The local contract, made on first use.
    * @private
    */
@@ -236,6 +265,11 @@ class Settlement extends Actor {
     contract.commit();
     if (!this.store) return this;
     const sealed = !!this.store.codec;
+    // A non-strict Store resolves a failed disk write as if it had succeeded; only a strict,
+    // open Store (or one with no disk at all) can vouch for a save that guards an irreversible step.
+    if (opts.required && !Settlement.isDurableStore(this.store)) {
+      fail(`could not save ${type} for ${this.contractId}: the Store must be strict and open (or not persistent)`);
+    }
     try {
       await this.store.set(Settlement.storePath(this.contractId), {
         type: 'Settlement',
@@ -281,6 +315,11 @@ class Settlement extends Actor {
     return this.assign('phase', to);
   }
 
+  /** @private */
+  _refuseOnceFunding () {
+    if (this._funding || !this.property('fundingTxid').equals(ZERO32)) fail('funding has started; the escrow terms are fixed');
+  }
+
   _need (role, phases) {
     if (this.property('role') !== role) fail(`only the ${role} can do this`);
     if (!phases.includes(this.phase)) fail(`not allowed in phase ${this.phase}`);
@@ -305,14 +344,25 @@ class Settlement extends Actor {
    */
   async createInvoice (adapters, opts = {}) {
     this._need('l1Giver', ['new', 'proposed', 'accepted']);
+    // The payment hash fixes the escrow address: it cannot change once funding has started.
+    this._refuseOnceFunding();
+    if (this._invoicing) fail('an invoice request is already under way');
+    this._invoicing = true;
+    let made;
     const preimage = crypto.randomBytes(32);
-    const made = await adapters.lightning.createInvoice({
-      amountMsat: safeNumber(this.property('l2Msat'), 'l2Msat'),
-      label: opts.label || `settlement-${Date.now()}`,
-      description: opts.description || 'swap',
-      preimageHex: preimage.toString('hex'),
-      expirySeconds: opts.expirySeconds
-    });
+    try {
+      made = await adapters.lightning.createInvoice({
+        amountMsat: safeNumber(this.property('l2Msat'), 'l2Msat'),
+        label: opts.label || `settlement-${Date.now()}`,
+        description: opts.description || 'swap',
+        preimageHex: preimage.toString('hex'),
+        expirySeconds: opts.expirySeconds
+      });
+    } finally {
+      this._invoicing = false;
+    }
+    this._need('l1Giver', ['new', 'proposed', 'accepted']);
+    this._refuseOnceFunding();
     this.assign('preimage', preimage);
     this.assign('paymentHash', sha256(preimage));
     this.assign('invoice', made.bolt11);
@@ -328,6 +378,7 @@ class Settlement extends Actor {
     this._need('l1Giver', ['accepted', 'prepaid']);
     // Reserved before the first await: a second call or an abort cannot overlap a send.
     if (this._funding) fail('funding is already under way');
+    if (this._invoicing) fail('an invoice request is under way');
     this._funding = true;
     try {
       const escrow = this.htlc;
@@ -417,13 +468,21 @@ class Settlement extends Actor {
     // after a restart, {@link Settlement#resumePayment} asks the node how the payment ended.
     this._need('l2Giver', ['l1Funded']);
     this.advance('l2Paying');
-    await this._save('paymentStarted', {}, { required: true });
+    // Held from before the save until the node answers: recovery must not reopen l1Funded while
+    // this call can still send the payment.
+    this._paymentLive = true;
     let paid;
     try {
-      paid = await adapters.lightning.pay(this.property('invoice'));
-    } catch (error) {
-      await this._save('paymentUncertain', { error: String(error && error.message ? error.message : error) });
-      throw error;
+      await this._save('paymentStarted', {}, { required: true });
+      if (this.phase !== 'l2Paying') fail(`the payment attempt was taken over (phase ${this.phase})`);
+      try {
+        paid = await adapters.lightning.pay(this.property('invoice'));
+      } catch (error) {
+        await this._save('paymentUncertain', { error: String(error && error.message ? error.message : error) });
+        throw error;
+      }
+    } finally {
+      this._paymentLive = false;
     }
     const hex = String((paid && (paid.paymentPreimage || paid.payment_preimage)) || '');
     if (!/^[0-9a-f]{64}$/i.test(hex)) fail('payment returned no preimage');
@@ -443,6 +502,7 @@ class Settlement extends Actor {
    */
   async resumePayment (adapters) {
     this._need('l2Giver', ['l2Paying']);
+    if (this._paymentLive) fail('a payment call is still under way');
     const result = await adapters.lightning.paymentStatus(this.property('paymentHash').toString('hex'));
     const status = result && result.status;
     if (status === 'complete') {
@@ -541,13 +601,17 @@ class Settlement extends Actor {
    * @param {Object} [opts]
    * @param {string} [opts.destinationAddress]
    * @param {number} [opts.feeSats]
-   * @returns {Promise<Buffer>} Unsigned PSBT bytes (the body of a `SwapCoop`).
+   * @returns {Promise<Buffer>} Unsigned PSBT bytes, for the `refundPsbt` field of a `SwapCoop`
+   * body (which also carries `requestId`, `author`, `createdAt` and `sig`).
    */
   async coopRequest (adapters, opts = {}) {
     this._need('l1Giver', ['l1Funded']);
     const fundedTx = await this._fundedTxHex(adapters);
     const destinationAddress = opts.destinationAddress || await adapters.bitcoin.getNewAddress();
     const bundle = this.htlc.prepareCoop({ fundedTxHex: fundedTx, fundingVout: this.property('fundingVout'), destinationAddress, feeSats: opts.feeSats });
+    // The close this side will finish: coopFinish refuses any other destination or amount.
+    this.assign('coopTxid', Buffer.from(unsignedTxid(bundle.psbt), 'hex'));
+    await this._save('coopRequested', { txid: unsignedTxid(bundle.psbt) });
     return Buffer.from(bundle.psbt.toBuffer());
   }
 
@@ -555,18 +619,22 @@ class Settlement extends Actor {
    * L2 giver: sign a cooperative refund. Refused once a payment has started (`l2Paying`). The
    * settlement enters `coopSigned` and saves it before the signature is returned, so this side
    * can never pay afterwards, even after a restart: the signature cannot be taken back. When the
-   * save fails, the signature is not returned.
+   * save fails, the signature is not returned; the same close can be signed again from
+   * `coopSigned` (also to recover a lost response), and no other close can.
    * @param {Buffer} psbtBytes
    * @param {Buffer} privateKey
    * @returns {Promise<Buffer>} PSBT bytes carrying this signature.
    */
   async coopSign (psbtBytes, privateKey) {
-    this._need('l2Giver', ['l1Funded']);
+    this._need('l2Giver', ['l1Funded', 'coopSigned']);
     const priv = this._keyFor(privateKey, 'privateKey');
-    this._checkCoopOutpoint(psbtBytes);
+    const txid = this._checkCoopOutpoint(psbtBytes);
+    if (this.phase === 'coopSigned' && this.property('coopTxid').toString('hex') !== txid) {
+      fail('a different cooperative close was already signed');
+    }
     const signed = this.htlc.signCoop(psbtBytes, priv);
-    this.advance('coopSigned');
-    await this._save('coopSigned', {}, { required: true });
+    if (this.phase === 'l1Funded') this.advance('coopSigned', { coopTxid: Buffer.from(txid, 'hex') });
+    await this._save('coopSigned', { txid }, { required: true });
     return signed;
   }
 
@@ -580,7 +648,11 @@ class Settlement extends Actor {
   async coopFinish (adapters, psbtBytes, privateKey) {
     this._need('l1Giver', ['l1Funded']);
     const priv = this._keyFor(privateKey, 'privateKey');
-    this._checkCoopOutpoint(psbtBytes);
+    const unsigned = this._checkCoopOutpoint(psbtBytes);
+    // The counterparty signs and returns the PSBT: refuse any destination or amount but ours.
+    const requested = this.property('coopTxid');
+    if (requested.equals(ZERO32)) fail('no cooperative close was requested');
+    if (unsigned !== requested.toString('hex')) fail('the returned PSBT is not the requested cooperative close');
     const signed = this.htlc.signCoop(psbtBytes, priv);
     const { txHex, txid } = this.htlc.finalizeCoop(signed);
     await adapters.bitcoin.broadcast(txHex);
@@ -615,7 +687,10 @@ class Settlement extends Actor {
     const fundingTxid = this.property('fundingTxid');
     const input = tx.ins.find((i) => Buffer.from(i.hash).reverse().equals(fundingTxid) && i.index === this.property('fundingVout'));
     if (!input) fail('transaction does not spend the recorded funding outpoint');
-    const witness = input.witness || [];
+    // BIP 341: with two or more elements, a last one starting 0x50 is the annex, not the control block.
+    const raw = input.witness || [];
+    const last = raw.length >= 2 ? raw[raw.length - 1] : null;
+    const witness = last && last.length > 0 && last[0] === 0x50 ? raw.slice(0, -1) : raw;
     const script = witness.length >= 2 ? Buffer.from(witness[witness.length - 2]) : Buffer.alloc(0);
     const escrow = this.htlc;
     const patch = { spendTxid: Buffer.from(want, 'hex') };
@@ -634,6 +709,11 @@ class Settlement extends Actor {
       leaf = 'coop';
     } else {
       fail('spend does not use a leaf of this escrow');
+    }
+    // Another call may have recorded a spend while the lookup awaited: same spend is no change.
+    if (!OBSERVABLE.includes(this.phase)) {
+      if (this.property('spendTxid').toString('hex') === want) return false;
+      fail(`not allowed in phase ${this.phase}`);
     }
     // A pending payment the claim proves complete still goes through l2Paid on the L2 side.
     if (to === 'l1Claimed' && this.phase === 'l2Paying') this.advance('l2Paid', patch.preimage ? { preimage: patch.preimage } : {});
@@ -663,18 +743,21 @@ class Settlement extends Actor {
   /**
    * Refuse a cooperative PSBT whose input is not the recorded funding outpoint.
    * @private
+   * @returns {string} The PSBT's unsigned txid (hex).
    */
   _checkCoopOutpoint (psbtBytes) {
-    let input;
+    let psbt;
     try {
-      input = bitcoin.Psbt.fromBuffer(Buffer.from(psbtBytes)).txInputs[0];
+      psbt = bitcoin.Psbt.fromBuffer(Buffer.from(psbtBytes));
     } catch (_) {
       fail('unreadable cooperative PSBT');
     }
+    const input = psbt.txInputs[0];
     const txid = Buffer.from(input ? input.hash : []).reverse();
     if (!input || !txid.equals(this.property('fundingTxid')) || input.index !== this.property('fundingVout')) {
       fail('cooperative PSBT does not spend the recorded funding outpoint');
     }
+    return unsignedTxid(psbt);
   }
 }
 

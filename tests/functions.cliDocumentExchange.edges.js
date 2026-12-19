@@ -271,6 +271,7 @@ describe('functions/cliDocumentExchange path & publish edges', function () {
     session.fundedTxHex = fundingTx.toHex();
 
     const broadcasts = [];
+    let refundDepth = null;
     const bitcoinOk = {
       async _makeRPCRequest (method, params) {
         if (method === 'getblockchaininfo') return { blocks: 200 };
@@ -278,6 +279,7 @@ describe('functions/cliDocumentExchange path & publish edges', function () {
           broadcasts.push(params[0]);
           return 'ee'.repeat(32);
         }
+        if (method === 'getrawtransaction') return refundDepth == null ? null : { confirmations: refundDepth };
         return null;
       },
       async getUnusedAddress () { return destAddr; }
@@ -293,8 +295,27 @@ describe('functions/cliDocumentExchange path & publish edges', function () {
     exchange.purchaseSessions.set(session.settlementId, session);
     const ok = await exchange.refund(session.settlementId);
     assert.ok(ok.ok, ok.error);
-    assert.strictEqual(session.status, 'refunded');
+    // Broadcast is not settlement: refunded waits for a confirmation.
+    assert.strictEqual(session.status, 'refunding');
     assert.strictEqual(broadcasts.length, 1);
+
+    // Unknown to bitcoind (replaced or dropped): rebuilt and broadcast again.
+    const rebroadcast = await exchange.refund(session.settlementId);
+    assert.ok(rebroadcast.ok, rebroadcast.error);
+    assert.strictEqual(broadcasts.length, 2);
+    assert.strictEqual(session.status, 'refunding');
+
+    refundDepth = 0;
+    const waiting = await exchange.refund(session.settlementId);
+    assert.ok(waiting.ok);
+    assert.match(waiting.message, /waiting for its first confirmation/);
+    assert.strictEqual(session.status, 'refunding');
+    assert.strictEqual(broadcasts.length, 2, 'not broadcast again while in the mempool');
+
+    refundDepth = 1;
+    const confirmed = await exchange.refund(session.settlementId);
+    assert.ok(confirmed.ok);
+    assert.strictEqual(session.status, 'refunded');
 
     const again = await exchange.refund(session.settlementId);
     assert.ok(again.ok);

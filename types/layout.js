@@ -200,7 +200,12 @@ class Layout extends Map {
    */
   decode (bytes, opts = {}) {
     const fields = this.fields(opts);
-    const decoded = fields.length ? Body.decode(fields, bytes) : {};
+    if (!fields.length) {
+      // Nothing to read: input bytes would be silently dropped, so only an empty buffer fits.
+      if (bytes && bytes.length) throw new RangeError('trailing bytes after body');
+      return this.build({});
+    }
+    const decoded = Body.decode(fields, bytes);
     return this.build(decoded);
   }
 

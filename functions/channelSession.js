@@ -105,7 +105,7 @@ function scalarText (value) {
  */
 function scalarNumber (value) {
   if (typeof value === 'number') return value;
-  if (typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value.trim())) return Number(value);
+  if (typeof value === 'string' && /^-?[0-9]{1,16}$/.test(value.trim())) return Number(value);
   return NaN;
 }
 
@@ -295,7 +295,8 @@ class ChannelSession {
       if (!/^[0-9a-f]{32,128}$/.test(challenge)) return this._fail('session offer has no usable challenge');
       const remoteFrameBytes = scalarNumber(read.body.object.maxFrameBytes);
       this.remote = {
-        pubkey: read.pubkey,
+        // `remotePubkey` is a compressed key: an x-only one (even Y, BIP 340) gets its 02 prefix.
+        pubkey: read.pubkey.length === 64 ? `02${read.pubkey}` : read.pubkey,
         id: scalarText(read.body.actor.id) || read.author,
         maxFrameBytes: Number.isSafeInteger(remoteFrameBytes) && remoteFrameBytes > 0 ? remoteFrameBytes : null
       };

@@ -204,6 +204,20 @@ describe('@fabric/core/functions/channelSession', function () {
     assert.strictEqual(odd.remote.maxFrameBytes, null);
   });
 
+  it('reports a compressed remotePubkey when the offer names an x-only key', function () {
+    const { aKey, bKey, aFp, bFp } = pair();
+    const binding = { kind: 'dtls', local: bFp, remote: aFp };
+    const offer = Message.fromLegacyBody('P2P_SESSION_OFFER', {
+      type: 'P2P_SESSION_OFFER',
+      actor: { id: xOnlyHex(bKey.pubkey), pubkey: xOnlyHex(bKey.pubkey) },
+      object: { challenge: 'ab'.repeat(32), maxFrameBytes: 1000, channelBinding: binding, at: Date.now() }
+    }).signWithKey(bKey).toBuffer();
+    const listener = new ChannelSession({ key: aKey, localFingerprint: aFp, remoteFingerprint: bFp });
+    assert.strictEqual(listener.receive(offer).error, null);
+    assert.match(listener.remotePubkey, /^02[0-9a-f]{64}$/);
+    assert.strictEqual(listener.remoteId, xOnlyHex(bKey.pubkey));
+  });
+
   it('refuses a frame over the frame limit before checking its signature', function () {
     const { a, b } = pair();
     const capped = new ChannelSession({ key: a.key, localFingerprint: a.localFingerprint, remoteFingerprint: a.remoteFingerprint, maxFrameBytes: 200 });

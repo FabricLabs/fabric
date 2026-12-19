@@ -618,7 +618,9 @@ const TRANSITIONS = Object.freeze({
   accepted: ['prepaid', 'l1Funded', 'aborted'],
   prepaid: ['l1Funded', 'aborted'],
   l1Funded: ['l2Paid', 'l1Claimed', 'refunded'],
-  l2Paid: ['l1Claimed'],
+  // A refund can still follow a payment when the claim missed the refund lock
+  // (recorded by `observeSpend`; `refund` itself stays l1Funded-only).
+  l2Paid: ['l1Claimed', 'refunded'],
   l1Claimed: [],
   refunded: [],
   aborted: []
@@ -1174,6 +1176,44 @@ class Swap extends EventEmitter {
     this._state.claimTxid = txid;
     this._transition(STATES.L1_CLAIMED, { txid });
     return true;
+  }
+
+  /**
+   * Either side: record a spend of the escrow this side did not broadcast (or
+   * whose local update was lost). The leaf it used decides the state: the
+   * claim leaf gives `l1Claimed`, the refund leaf `refunded`. A refund seen in
+   * `l2Paid` means the claim missed the lock and the L1 giver kept both legs;
+   * it is recorded with `afterPayment: true` so the loss is not silent.
+   * Nothing is broadcast.
+   * @param {string} txHex spend transaction
+   * @returns {boolean} whether the transaction spends this swap's HTLC
+   */
+  observeSpend (txHex) {
+    this._expect([STATES.L1_FUNDED, STATES.L2_PAID]);
+    const escrow = this._state.escrow;
+    const fundingTxid = this._state.fundingTxid || (this._state.funded && this._state.funded.txid);
+    if (!escrow || !fundingTxid) throw this._fail('escrow funding not recorded');
+    const tx = bitcoin.Transaction.fromHex(String(txHex).trim());
+    const input = tx.ins.find((i) => Buffer.from(i.hash).reverse().toString('hex') === String(fundingTxid).toLowerCase());
+    if (!input) return false;
+    // BIP 341: with two or more elements, a last one starting 0x50 is the annex.
+    const raw = input.witness || [];
+    const last = raw.length >= 2 ? raw[raw.length - 1] : null;
+    const witness = last && last.length > 0 && last[0] === 0x50 ? raw.slice(0, -1) : raw;
+    const script = witness.length >= 2 ? Buffer.from(witness[witness.length - 2]).toString('hex') : '';
+    const txid = tx.getId();
+    if (script === String(escrow.claimScriptHex).toLowerCase()) {
+      this._state.claimTxid = txid;
+      this._transition(STATES.L1_CLAIMED, { txid, observed: true });
+      return true;
+    }
+    if (script === String(escrow.refundScriptHex).toLowerCase()) {
+      const afterPayment = this._state.status === STATES.L2_PAID;
+      this._state.refundTxid = txid;
+      this._transition(STATES.REFUNDED, { txid, observed: true, afterPayment });
+      return true;
+    }
+    return false;
   }
 
   /**

@@ -702,6 +702,7 @@ const {
   isDocumentInventoryResponseType
 } = require('./document').publishEnvelope;
 const Htlc = require('./htlc');
+const { isMainnetNetwork: isMainnetNetworkName } = require('../constants');
 const { resolveFabricPeerInterface } = require('../functions/fabricListenInterface');
 const DocumentBook = require('./documentBook');
 const {
@@ -945,7 +946,11 @@ class Peer extends Service {
       },
       // Attach P2TR HTLC fields on offerBtc inventory responses.
       attachInventoryHtlc: false,
+      // Seller HTLC refund lock: tip + inventoryHtlcLockBlocks when `tipHeight`
+      // (`() => number`) gives the tip; else the fixed height (never on mainnet).
       inventoryHtlcLocktimeHeight: null,
+      inventoryHtlcLockBlocks: 144,
+      tipHeight: null,
       inventoryBlobChunkBytes: Document.CHUNK_BYTES,
       // Privacy-preserving DocumentRequest rewrite + fee skim when maxSats set.
       relayPrivateDocumentRequests: false,
@@ -3938,6 +3943,12 @@ class Peer extends Service {
           break;
         }
         const isPublic = Message.SWAP_BODIES.PUBLIC.includes(opcode);
+        // Directed bodies keep signer continuity: the pin check above ties the AMP signer to the
+        // connection, so the body's author must be that same key.
+        if (!isPublic && swapFields.author.toString('hex') !== normalizePeerPubkeyHex(signerPubkeyHex)) {
+          this.emit('warning', `[FABRIC:PEER] ${message.type} rejected: body author is not the sending peer`);
+          break;
+        }
         const marketHex = swapFields.marketId ? swapFields.marketId.toString('hex') : null;
         if (isPublic && !this.isSubscribedMarket(marketHex)) break;
         this.emit('swap:message', {
@@ -6233,7 +6244,7 @@ class Peer extends Service {
         });
       return;
     }
-    this._quoteDocumentExchange(row, body, open, { plaintextFor, priceSats, refundLocktime: this.settings.inventoryHtlcLocktimeHeight || undefined }, abortRaw, creditRequest);
+    this._quoteDocumentExchange(row, body, open, { plaintextFor, priceSats, refundLocktime: this._sellerHtlcLock() || undefined }, abortRaw, creditRequest);
   }
 
   /**
@@ -7080,6 +7091,32 @@ class Peer extends Service {
   }
 
   /**
+   * Seller: refund height for a new HTLC offer. With a chain tip
+   * (`settings.tipHeight`) it is the tip plus `inventoryHtlcLockBlocks` (at
+   * least `Htlc.minimumLockBlocks()`), so the claim window never shrinks as the
+   * chain grows. Without one it is the fixed `inventoryHtlcLocktimeHeight`,
+   * which mainnet refuses: a fixed height drifts into `claimRefusal` and lets
+   * buyers refund at once.
+   * @returns {number|null} absolute block height, or null when no lock can be given
+   */
+  _sellerHtlcLock () {
+    let tip = null;
+    if (typeof this.settings.tipHeight === 'function') {
+      try {
+        const t = Number(this.settings.tipHeight());
+        if (Number.isFinite(t) && t >= 0) tip = Math.floor(t);
+      } catch (_) { /* tip unknown */ }
+    }
+    if (tip != null) {
+      const relative = Math.floor(Number(this.settings.inventoryHtlcLockBlocks) || 0);
+      return tip + Math.max(Htlc.minimumLockBlocks(), relative);
+    }
+    if (isMainnetNetworkName(this.settings.network)) return null;
+    const fixed = Number(this.settings.inventoryHtlcLocktimeHeight);
+    return Number.isFinite(fixed) && fixed >= 1 ? Math.floor(fixed) : null;
+  }
+
+  /**
    * @param {object} item
    * @param {object} req inventory request object
    * @param {string} contentHashHex
@@ -7096,8 +7133,8 @@ class Peer extends Service {
       }
     } catch (_) { /* ignore */ }
     if (!sellerCompressed) return null;
-    const lock = Number(this.settings.inventoryHtlcLocktimeHeight);
-    if (!Number.isFinite(lock) || lock < 1) return null;
+    const lock = this._sellerHtlcLock();
+    if (lock == null) return null;
     const paymentHash32 = Buffer.from(String(contentHashHex), 'hex');
     if (paymentHash32.length !== 32) return null;
     const built = new Htlc({

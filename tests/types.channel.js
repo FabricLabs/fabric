@@ -1732,6 +1732,41 @@ describe('@fabric/core/types/channel hardening: watchdog', function () {
     assert.deepStrictEqual(r.actions, [{ type: 'forceClose', channelId: A.channelId, reason: 'channel-expiry', deadline: 5000, tip: closeBy }]);
   });
 
+  it('still forces a close before expiry while a cooperative close is unconfirmed', function () {
+    const { A } = opened();
+    A.close();
+    assert.strictEqual(A.state.status, 'closing');
+    const closeBy = 5000 - 144 - 144;
+    assert.strictEqual(A.tick(closeBy - 1).actions.length, 0);
+    assert.strictEqual(A.tick(closeBy).actions[0].reason, 'channel-expiry');
+  });
+
+  it('reaches closed once resolved, and then asks for nothing', function () {
+    const { A } = opened();
+    assert.throws(() => A.resolve(), /funding spend not observed/);
+    const fin = A.finalize();
+    assert.strictEqual(A.observe(fin.txHex).kind, 'local-latest');
+    assert.strictEqual(A.resolve({ txid: 'ab'.repeat(32) }), 'closed');
+    assert.strictEqual(A.state.status, 'closed');
+    assert.deepStrictEqual(A.tick(5000).actions, []);
+  });
+
+  it('records the funder refund leaf spending the funding output', function () {
+    const { A } = opened();
+    const funded = bitcoin.Transaction.fromHex(A.fundedTxHex);
+    const vout = A.funding.fundingVout != null
+      ? Number(A.funding.fundingVout)
+      : funded.outs.findIndex((o) => o.value === A.funding.capacitySats || o.value === BigInt(A.funding.capacitySats || 0));
+    const refundLeaf = A.funding.leaves.find((l) => l.id === 'refund');
+    const tx = new bitcoin.Transaction();
+    tx.addInput(Buffer.from(funded.getId(), 'hex').reverse(), vout >= 0 ? vout : 0);
+    tx.setWitness(0, [Buffer.alloc(64, 1), Buffer.from(refundLeaf.tapscriptHex, 'hex'), Buffer.alloc(33, 0xc0)]);
+    tx.addOutput(Buffer.from('0014' + '00'.repeat(20), 'hex'), typeof funded.outs[0].value === 'bigint' ? 1000n : 1000);
+    assert.strictEqual(A.observe(tx.toHex()).kind, 'funder-refund');
+    assert.strictEqual(A.state.onChain.kind, 'funder-refund');
+    assert.deepStrictEqual(A.tick(5000).actions, [], 'no force close once the funding output is gone');
+  });
+
   it('never auto-fails an HTLC whose preimage is known; times out on chain when the peer will not settle', function () {
     const { A, B, clock } = opened();
     const pre = rnd();

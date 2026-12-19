@@ -182,7 +182,10 @@ describe('types/settlement', function () {
     await ctx.l2.coopSign(psbt, ctx.l2Priv);
     assert.strictEqual(ctx.l2.phase, 'coopSigned');
     await assert.rejects(() => ctx.l2.pay(ctx.a2), /not allowed in phase coopSigned/);
-    await assert.rejects(() => ctx.l2.coopSign(psbt, ctx.l2Priv), /not allowed in phase coopSigned/);
+    const again = await ctx.l2.coopSign(psbt, ctx.l2Priv);
+    assert.ok(Buffer.isBuffer(again), 'the same close can be signed again');
+    const other = await ctx.l1.coopRequest(ctx.a1, { feeSats: 600 });
+    await assert.rejects(() => ctx.l2.coopSign(other, ctx.l2Priv), /a different cooperative close was already signed/);
   });
 
   it('refuses a cooperative signature while a payment is under way', async function () {
@@ -503,5 +506,133 @@ describe('types/settlement observeSpend', function () {
     ctx.chain.mine(144);
     await ctx.l1.refund(ctx.a1, { privateKey: ctx.l1Priv, feeSats: 500 });
     await assert.rejects(() => ctx.l1.observeSpend(ctx.a1, txid), /not allowed in phase refunded/);
+  });
+});
+
+describe('types/settlement review round 3', function () {
+  it('refuses to finish a cooperative close whose destination the counterparty rewrote', async function () {
+    const ctx = pair();
+    await fundAndShare(ctx);
+    await ctx.l1.coopRequest(ctx.a1, { feeSats: 500 });
+    const attacker = await ctx.a2.bitcoin.getNewAddress();
+    const funded = (await ctx.a1.bitcoin.getTransaction(ctx.l1.property('fundingTxid').toString('hex'))).txHex;
+    const rewritten = Buffer.from(ctx.l1.htlc.prepareCoop({ fundedTxHex: funded, fundingVout: ctx.l1.property('fundingVout'), destinationAddress: attacker, feeSats: 500 }).psbt.toBuffer());
+    const signed = await ctx.l2.coopSign(rewritten, ctx.l2Priv);
+    await assert.rejects(() => ctx.l1.coopFinish(ctx.a1, signed, ctx.l1Priv), /not the requested cooperative close/);
+    assert.strictEqual(ctx.chain.broadcasts.length, 0);
+    assert.strictEqual(ctx.l1.phase, 'l1Funded');
+  });
+
+  it('refuses to finish a cooperative close that was never requested', async function () {
+    const ctx = pair();
+    await fundAndShare(ctx);
+    const psbt = await ctx.l1.coopRequest(ctx.a1, { feeSats: 500 });
+    const signed = await ctx.l2.coopSign(psbt, ctx.l2Priv);
+    ctx.l1.assign('coopTxid', Buffer.alloc(32));
+    await assert.rejects(() => ctx.l1.coopFinish(ctx.a1, signed, ctx.l1Priv), /no cooperative close was requested/);
+  });
+
+  it('will not guard an irreversible step with a non-strict persistent Store', async function () {
+    const ctx = pair();
+    await fundAndShare(ctx);
+    ctx.l2.store = new Store({ persistent: true, strict: false });
+    assert.strictEqual(Settlement.isDurableStore(ctx.l2.store), false);
+    let paid = false;
+    ctx.a2.lightning.pay = async () => { paid = true; };
+    await assert.rejects(() => ctx.l2.pay(ctx.a2), /Store must be strict and open/);
+    assert.strictEqual(paid, false);
+  });
+
+  it('does not pay when the Level write under a strict Store fails, and reopens at l1Funded', async function () {
+    const fs = require('fs');
+    const path = `./stores/test-settlement-durable-${process.pid}-${Date.now()}`;
+    try {
+      const ctx = pair();
+      let store = new Store({ path, persistent: true, strict: true });
+      await store.start();
+      ctx.l2.store = store;
+      await fundAndShare(ctx);
+      const put = store.db.put.bind(store.db);
+      store.db.put = async () => { throw new Error('I/O error'); };
+      let paid = false;
+      ctx.a2.lightning.pay = async () => { paid = true; };
+      await assert.rejects(() => ctx.l2.pay(ctx.a2), /could not save paymentStarted.*I\/O error/);
+      assert.strictEqual(paid, false);
+      store.db.put = put;
+      const id = ctx.l2.contractId;
+      await store.stop();
+      store = new Store({ path, persistent: true, strict: true });
+      await store.start();
+      assert.strictEqual((await Settlement.load(store, id)).phase, 'l1Funded');
+      await store.stop();
+    } finally {
+      fs.rmSync(path, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the invoice and escrow fixed once funding has started', async function () {
+    const ctx = pair();
+    await ctx.l1.createInvoice(ctx.a1);
+    const fundAddress = ctx.a1.bitcoin.fundAddress;
+    ctx.a1.bitcoin.fundAddress = async (address, sats) => { const sent = await fundAddress(address, sats); return { txid: sent.txid, txHex: null }; };
+    const getTransaction = ctx.a1.bitcoin.getTransaction;
+    ctx.a1.bitcoin.getTransaction = async () => null;
+    const funding = ctx.l1.fund(ctx.a1);
+    await assert.rejects(() => ctx.l1.createInvoice(ctx.a1), /funding has started/);
+    await assert.rejects(() => funding, /resume the lookup/);
+    await assert.rejects(() => ctx.l1.createInvoice(ctx.a1), /funding has started/);
+    ctx.a1.bitcoin.getTransaction = getTransaction;
+    await ctx.l1.fund(ctx.a1);
+    assert.strictEqual(ctx.l1.phase, 'l1Funded');
+  });
+
+  it('does not let an invoice request in flight replace the terms after funding starts', async function () {
+    const ctx = pair();
+    await ctx.l1.createInvoice(ctx.a1);
+    let release;
+    const create = ctx.a1.lightning.createInvoice;
+    ctx.a1.lightning.createInvoice = async (request) => { await new Promise((resolve) => { release = resolve; }); return create(request); };
+    const second = ctx.l1.createInvoice(ctx.a1);
+    await assert.rejects(() => ctx.l1.fund(ctx.a1), /invoice request is under way/);
+    ctx.l1.assign('fundingTxid', Buffer.alloc(32, 9));
+    release();
+    await assert.rejects(() => second, /funding has started/);
+  });
+
+  it('refuses to resume a payment while the live call can still send it', async function () {
+    const ctx = pair();
+    await fundAndShare(ctx);
+    let release;
+    const pay = ctx.a2.lightning.pay;
+    ctx.a2.lightning.pay = async (b) => { await new Promise((resolve) => { release = resolve; }); return pay(b); };
+    const paying = ctx.l2.pay(ctx.a2);
+    while (ctx.l2.phase !== 'l2Paying') await new Promise((resolve) => setImmediate(resolve));
+    await assert.rejects(() => ctx.l2.resumePayment(ctx.a2), /payment call is still under way/);
+    while (!release) await new Promise((resolve) => setImmediate(resolve));
+    release();
+    await paying;
+    assert.strictEqual(ctx.l2.phase, 'l2Paid');
+  });
+
+  it('returns false for an overlapping observation of the same spend', async function () {
+    const ctx = pair();
+    await fundAndShare(ctx);
+    const { txid } = await spendThrough(ctx, 'claim');
+    confirmBroadcasts(ctx);
+    const results = await Promise.all([ctx.l1.observeSpend(ctx.a1, txid), ctx.l1.observeSpend(ctx.a1, txid)]);
+    assert.deepStrictEqual(results.sort(), [false, true]);
+    assert.strictEqual(ctx.l1.phase, 'l1Claimed');
+  });
+
+  it('reads the leaf past a BIP 341 annex', async function () {
+    const ctx = pair();
+    await fundAndShare(ctx);
+    const { txid } = await spendThrough(ctx, 'refund');
+    const tx = bitcoin.Transaction.fromHex(ctx.chain.broadcasts[0]);
+    tx.ins[0].witness.push(Buffer.from([0x50, 1, 2]));
+    assert.strictEqual(tx.getId(), txid);
+    ctx.chain.txs.set(txid, { txHex: tx.toHex(), confirmations: 1 });
+    await ctx.l2.observeSpend(ctx.a2, txid);
+    assert.strictEqual(ctx.l2.phase, 'refunded');
   });
 });

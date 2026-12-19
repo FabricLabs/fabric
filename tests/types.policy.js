@@ -1548,3 +1548,40 @@ describe('Policy program-run hashlock', function () {
     }), /conflicts with policy\.network/);
   });
 });
+
+describe('mainnet soft tier', function () {
+  const keys = ['11', '22', '33'].map((b) => new Key({ private: b.repeat(32) }).pubkey);
+
+  it('defaults to the full threshold on mainnet', function () {
+    const vault = buildFederationVaultFromPolicy({ validators: keys, threshold: 2, networkName: 'mainnet' });
+    assert.strictEqual(vault.softMode, 'reduced');
+    assert.strictEqual(vault.softTier.threshold, 2);
+    assert.strictEqual(vault.softTier.keys.length, 3);
+  });
+
+  it('refuses a publisher-only soft tier on mainnet unless asked for', function () {
+    assert.throws(
+      () => buildFederationVaultFromPolicy({ validators: keys, threshold: 2, networkName: 'mainnet', softMode: 'publisher' }),
+      /mainnet refuses a publisher-only soft tier/
+    );
+    const optIn = buildFederationVaultFromPolicy({
+      validators: keys, threshold: 2, networkName: 'mainnet', softMode: 'publisher', allowPublisherSoftTier: true
+    });
+    assert.strictEqual(optIn.softMode, 'publisher');
+    assert.strictEqual(optIn.softTier.keys.length, 1);
+  });
+
+  it('keeps a single-signer mainnet vault and test networks as they were', function () {
+    const single = buildFederationVaultFromPolicy({ validators: keys.slice(0, 1), threshold: 1, networkName: 'mainnet', softMode: 'publisher' });
+    assert.strictEqual(single.softTier.threshold, 1);
+    const regtest = buildFederationVaultFromPolicy({ validators: keys, threshold: 2, networkName: 'regtest' });
+    assert.strictEqual(regtest.softMode, 'publisher');
+    assert.strictEqual(regtest.softTier.keys.length, 1);
+  });
+
+  it('keeps allowPublisherSoftTier in a canonical spend policy', function () {
+    const policy = Contract.canonicalSpendPolicy({ validators: keys, threshold: 2, allowPublisherSoftTier: true });
+    assert.strictEqual(policy.allowPublisherSoftTier, true);
+    assert.strictEqual(Contract.canonicalSpendPolicy({ validators: keys, threshold: 2 }).allowPublisherSoftTier, undefined);
+  });
+});

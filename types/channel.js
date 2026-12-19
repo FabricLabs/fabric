@@ -2809,7 +2809,7 @@ class ChannelSession {
     const bodies = [];
     const timeouts = [];
     const actions = [];
-    if (!(tip > 0)) return { bodies, timeouts, actions, status: s.status };
+    if (!(tip > 0) || s.status === 'closed') return { bodies, timeouts, actions, status: s.status };
     const id = this.channelId;
     const delay = Number(this.funding.toSelfDelay);
     const safety = s.policy.htlcSafetyBlocks;
@@ -2849,7 +2849,10 @@ class ChannelSession {
       }
     }
     const closeBy = Number(this.funding.expireAfter.height) - delay - s.policy.closeMarginBlocks;
-    if (!force && s.lastSigned && s.status !== 'closing' && tip >= closeBy) force = { reason: 'channel-expiry', deadline: Number(this.funding.expireAfter.height) };
+    // Also while `closing`: a cooperative close that never confirmed must not
+    // carry the channel past `expireAfter`, where the funder's refund leaf
+    // sweeps the whole funding output whatever the balances.
+    if (!force && s.lastSigned && s.status !== 'closed' && tip >= closeBy) force = { reason: 'channel-expiry', deadline: Number(this.funding.expireAfter.height) };
     if (force && !onChain) actions.unshift({ type: 'forceClose', channelId: id, reason: force.reason, deadline: force.deadline, tip });
     return { bodies, timeouts, actions, status: s.status };
   }
@@ -2901,6 +2904,16 @@ class ChannelSession {
         }).toBody();
         return Object.assign({ kind: 'stale', txid, number: stale.number, justice, fraudProof, inclusion }, justiceSpends ? { justiceSpends } : {});
       }
+      // The funding output is gone either way: stop asking for a force close.
+      const refundLeaf = (this.funding.leaves || []).find((l) => l && l.id === 'refund');
+      const input = tx.ins.find((i) => Buffer.from(i.hash).reverse().toString('hex') === fundingTxid);
+      const witness = input && Array.isArray(input.witness) ? input.witness : [];
+      const leafScript = witness.length >= 2 ? Buffer.from(witness[witness.length - 2]).toString('hex') : null;
+      if (refundLeaf && refundLeaf.tapscriptHex && leafScript === String(refundLeaf.tapscriptHex).toLowerCase()) {
+        mark('funder-refund', null);
+        return { kind: 'funder-refund', txid };
+      }
+      mark('unknown', null);
       return { kind: 'unknown-funding-spend', txid };
     }
     const hashes = s.htlcs.map((h) => h.paymentHashHex)
@@ -2940,6 +2953,27 @@ class ChannelSession {
     const withRemote = Channel.withCommitmentSignature(commitment.psbtBase64, sig, this.funding.remotePubkey, this.network);
     const mine = Channel.signCommitment(withRemote, this.localPrivateKey, this.network);
     return Object.assign({ number: commitment.number, commitment }, Channel.finalizeCommitment(mine, null, this.network));
+  }
+
+  /**
+   * Mark the channel finally resolved (`closed`): the funding spend is on chain
+   * and the host has swept, or given up, every output this side is owed
+   * (delayed `to_local`, HTLC claims and timeouts, justice spends). From then
+   * on {@link ChannelSession#tick} returns no actions.
+   * @param {Object} [opts]
+   * @param {string} [opts.txid] last sweep, kept for the record
+   * @returns {string} the new status
+   */
+  resolve (opts = {}) {
+    const s = this._state;
+    if (s.status === 'closed') return s.status;
+    if (!s.onChain) throw new Error('resolve: funding spend not observed on chain');
+    s.status = 'closed';
+    s.onChain = Object.assign({}, s.onChain, {
+      resolvedAt: Date.now(),
+      resolvedTxid: opts.txid ? String(opts.txid).toLowerCase() : null
+    });
+    return s.status;
   }
 
   /**

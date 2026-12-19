@@ -360,3 +360,16 @@ describe('types/htlc cooperative signatures are checked', function () {
     assert.throws(() => htlc.finalizeCoop(psbt), /does not verify/);
   });
 });
+
+describe('types/htlc cooperative keys', function () {
+  it('refuses a cooperative escrow whose two keys share an x-only key', function () {
+    let priv;
+    do { priv = crypto.randomBytes(32); } while (!ecc.isPrivate(priv));
+    const key = Buffer.from(ecc.pointFromScalar(priv, true));
+    const flipped = Buffer.from(key);
+    flipped[0] = key[0] === 0x02 ? 0x03 : 0x02;
+    const base = { network: 'regtest', claimPubkey: key, refundPubkey: flipped, paymentHash: Buffer.alloc(32, 1), refundLocktime: 500 };
+    assert.throws(() => new Htlc(Object.assign({ cooperative: true }, base)), /two distinct x-only keys/);
+    assert.doesNotThrow(() => new Htlc(base), 'non-cooperative construction is unchanged');
+  });
+});

@@ -8688,6 +8688,7 @@ hold signed and revoked; the answer resends whatever we missed.
         * [.observe(txHex, [opts])](#ChannelSession+observe) ⇒ <code>object</code>
         * [.preimageFor(paymentHashHex)](#ChannelSession+preimageFor)
         * [.finalize()](#ChannelSession+finalize) ⇒ <code>object</code>
+        * [.resolve([opts])](#ChannelSession+resolve) ⇒ <code>string</code>
         * [.close()](#ChannelSession+close) ⇒ <code>object</code>
         * [.penaltyFilings([opts])](#ChannelSession+penaltyFilings) ⇒ <code>Array.&lt;object&gt;</code>
         * [.actionTransactions(actions, [opts])](#ChannelSession+actionTransactions) ⇒ <code>Array.&lt;string&gt;</code>
@@ -9036,6 +9037,22 @@ last countersigned one (mid-round, while our proposal is unanswered).
 
 **Kind**: instance method of [<code>ChannelSession</code>](#ChannelSession)  
 **Returns**: <code>object</code> - `{ txHex, txid, number, commitment }`  
+<a name="ChannelSession+resolve"></a>
+
+### channelSession.resolve([opts]) ⇒ <code>string</code>
+Mark the channel finally resolved (`closed`): the funding spend is on chain
+and the host has swept, or given up, every output this side is owed
+(delayed `to_local`, HTLC claims and timeouts, justice spends). From then
+on [tick](#ChannelSession+tick) returns no actions.
+
+**Kind**: instance method of [<code>ChannelSession</code>](#ChannelSession)  
+**Returns**: <code>string</code> - the new status  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| [opts] | <code>Object</code> |  |
+| [opts.txid] | <code>string</code> | last sweep, kept for the record |
+
 <a name="ChannelSession+close"></a>
 
 ### channelSession.close() ⇒ <code>object</code>
@@ -9127,6 +9144,7 @@ watchtower filing, not one of these).
         * [.observe(txHex, [opts])](#ChannelSession+observe) ⇒ <code>object</code>
         * [.preimageFor(paymentHashHex)](#ChannelSession+preimageFor)
         * [.finalize()](#ChannelSession+finalize) ⇒ <code>object</code>
+        * [.resolve([opts])](#ChannelSession+resolve) ⇒ <code>string</code>
         * [.close()](#ChannelSession+close) ⇒ <code>object</code>
         * [.penaltyFilings([opts])](#ChannelSession+penaltyFilings) ⇒ <code>Array.&lt;object&gt;</code>
         * [.actionTransactions(actions, [opts])](#ChannelSession+actionTransactions) ⇒ <code>Array.&lt;string&gt;</code>
@@ -9475,6 +9493,22 @@ last countersigned one (mid-round, while our proposal is unanswered).
 
 **Kind**: instance method of [<code>ChannelSession</code>](#ChannelSession)  
 **Returns**: <code>object</code> - `{ txHex, txid, number, commitment }`  
+<a name="ChannelSession+resolve"></a>
+
+### channelSession.resolve([opts]) ⇒ <code>string</code>
+Mark the channel finally resolved (`closed`): the funding spend is on chain
+and the host has swept, or given up, every output this side is owed
+(delayed `to_local`, HTLC claims and timeouts, justice spends). From then
+on [tick](#ChannelSession+tick) returns no actions.
+
+**Kind**: instance method of [<code>ChannelSession</code>](#ChannelSession)  
+**Returns**: <code>string</code> - the new status  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| [opts] | <code>Object</code> |  |
+| [opts.txid] | <code>string</code> | last sweep, kept for the record |
+
 <a name="ChannelSession+close"></a>
 
 ### channelSession.close() ⇒ <code>object</code>
@@ -21412,6 +21446,7 @@ names and the opcodes in <code>constants</code>.
     * [.sendDocumentFileToPeer(documentId, peerAddress, [opts])](#Peer+sendDocumentFileToPeer) ⇒ <code>boolean</code>
     * [.requestPeerInventory(peerAddress, [opts])](#Peer+requestPeerInventory) ⇒ <code>boolean</code>
     * [.requestDocument(documentId, [peerAddress], [opts])](#Peer+requestDocument) ⇒ <code>boolean</code>
+    * [._sellerHtlcLock()](#Peer+_sellerHtlcLock) ⇒ <code>number</code> \| <code>null</code>
     * [._attachHtlcOfferToItem(item, req, contentHashHex, amountSats)](#Peer+_attachHtlcOfferToItem) ⇒ <code>object</code> \| <code>null</code>
     * [.listPendingDocumentRequests()](#Peer+listPendingDocumentRequests) ⇒ <code>Array.&lt;object&gt;</code>
     * [.approveDocumentRequest(requestKey)](#Peer+approveDocumentRequest) ⇒ <code>Object</code>
@@ -22686,6 +22721,18 @@ Send a signed `DocumentRequest` to one peer (or broadcast when peerAddress is om
 | [opts.credit] | <code>boolean</code> |  | Ask for the blob key on credit (pay after verify with a channel transfer naming `creditRef`). |
 | [opts.creditRef] | <code>string</code> |  |  |
 
+<a name="Peer+_sellerHtlcLock"></a>
+
+### peer.\_sellerHtlcLock() ⇒ <code>number</code> \| <code>null</code>
+Seller: refund height for a new HTLC offer. With a chain tip
+(`settings.tipHeight`) it is the tip plus `inventoryHtlcLockBlocks` (at
+least `Htlc.minimumLockBlocks()`), so the claim window never shrinks as the
+chain grows. Without one it is the fixed `inventoryHtlcLocktimeHeight`,
+which mainnet refuses: a fixed height drifts into `claimRefusal` and lets
+buyers refund at once.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+**Returns**: <code>number</code> \| <code>null</code> - absolute block height, or null when no lock can be given  
 <a name="Peer+_attachHtlcOfferToItem"></a>
 
 ### peer.\_attachHtlcOfferToItem(item, req, contentHashHex, amountSats) ⇒ <code>object</code> \| <code>null</code>
@@ -23579,6 +23626,7 @@ Parse an Object into a corresponding Fabric state.
     * [.sendDocumentFileToPeer(documentId, peerAddress, [opts])](#Peer+sendDocumentFileToPeer) ⇒ <code>boolean</code>
     * [.requestPeerInventory(peerAddress, [opts])](#Peer+requestPeerInventory) ⇒ <code>boolean</code>
     * [.requestDocument(documentId, [peerAddress], [opts])](#Peer+requestDocument) ⇒ <code>boolean</code>
+    * [._sellerHtlcLock()](#Peer+_sellerHtlcLock) ⇒ <code>number</code> \| <code>null</code>
     * [._attachHtlcOfferToItem(item, req, contentHashHex, amountSats)](#Peer+_attachHtlcOfferToItem) ⇒ <code>object</code> \| <code>null</code>
     * [.listPendingDocumentRequests()](#Peer+listPendingDocumentRequests) ⇒ <code>Array.&lt;object&gt;</code>
     * [.approveDocumentRequest(requestKey)](#Peer+approveDocumentRequest) ⇒ <code>Object</code>
@@ -24853,6 +24901,18 @@ Send a signed `DocumentRequest` to one peer (or broadcast when peerAddress is om
 | [opts.credit] | <code>boolean</code> |  | Ask for the blob key on credit (pay after verify with a channel transfer naming `creditRef`). |
 | [opts.creditRef] | <code>string</code> |  |  |
 
+<a name="Peer+_sellerHtlcLock"></a>
+
+### peer.\_sellerHtlcLock() ⇒ <code>number</code> \| <code>null</code>
+Seller: refund height for a new HTLC offer. With a chain tip
+(`settings.tipHeight`) it is the tip plus `inventoryHtlcLockBlocks` (at
+least `Htlc.minimumLockBlocks()`), so the claim window never shrinks as the
+chain grows. Without one it is the fixed `inventoryHtlcLocktimeHeight`,
+which mainnet refuses: a fixed height drifts into `claimRefusal` and lets
+buyers refund at once.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+**Returns**: <code>number</code> \| <code>null</code> - absolute block height, or null when no lock can be given  
 <a name="Peer+_attachHtlcOfferToItem"></a>
 
 ### peer.\_attachHtlcOfferToItem(item, req, contentHashHex, amountSats) ⇒ <code>object</code> \| <code>null</code>
@@ -28321,6 +28381,7 @@ Closes the [Session](#Session), preventing further interaction.
         * [.quote(opts)](#Settlement.quote) ⇒ <code>Object</code>
         * [.storePath(contractId)](#Settlement.storePath) ⇒ <code>string</code>
         * [.load(store, contractId)](#Settlement.load) ⇒ <code>Promise.&lt;(Settlement\|null)&gt;</code>
+        * [.isDurableStore(store)](#Settlement.isDurableStore) ⇒ <code>boolean</code>
 
 <a name="new_Settlement_new"></a>
 
@@ -28479,7 +28540,8 @@ L1 giver: build a cooperative refund PSBT for the L2 giver to sign. Signatures o
 hands.
 
 **Kind**: instance method of [<code>Settlement</code>](#Settlement)  
-**Returns**: <code>Promise.&lt;Buffer&gt;</code> - Unsigned PSBT bytes (the body of a `SwapCoop`).  
+**Returns**: <code>Promise.&lt;Buffer&gt;</code> - Unsigned PSBT bytes, for the `refundPsbt` field of a `SwapCoop`
+body (which also carries `requestId`, `author`, `createdAt` and `sig`).  
 
 | Param | Type |
 | --- | --- |
@@ -28494,7 +28556,8 @@ hands.
 L2 giver: sign a cooperative refund. Refused once a payment has started (`l2Paying`). The
 settlement enters `coopSigned` and saves it before the signature is returned, so this side
 can never pay afterwards, even after a restart: the signature cannot be taken back. When the
-save fails, the signature is not returned.
+save fails, the signature is not returned; the same close can be signed again from
+`coopSigned` (also to recover a lost response), and no other close can.
 
 **Kind**: instance method of [<code>Settlement</code>](#Settlement)  
 **Returns**: <code>Promise.&lt;Buffer&gt;</code> - PSBT bytes carrying this signature.  
@@ -28581,6 +28644,20 @@ Read a settlement saved by its steps, with its local contract.
 | --- | --- |
 | store | [<code>Store</code>](#Store) | 
 | contractId | <code>string</code> | 
+
+<a name="Settlement.isDurableStore"></a>
+
+### Settlement.isDurableStore(store) ⇒ <code>boolean</code>
+Whether a Store can acknowledge a save that guards an irreversible step: a Fabric
+[Store](#Store) that is open and `strict` (a failed write rejects), or one that is not
+persistent at all (nothing on disk to lose). Other `{ get, set }` stores are taken at their
+word: their `set` must reject when a write fails.
+
+**Kind**: static method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| store | <code>Object</code> | 
 
 <a name="SetupTui"></a>
 
@@ -30297,6 +30374,7 @@ Settings object for a [Store](#Store) with [Codec](#Codec) at-rest encryption
         * [.claim([opts])](#Swap+claim) ⇒ <code>Promise.&lt;string&gt;</code>
         * [.checkPaid()](#Swap+checkPaid) ⇒ <code>Promise.&lt;boolean&gt;</code>
         * [.observeClaim(txHex)](#Swap+observeClaim) ⇒ <code>boolean</code>
+        * [.observeSpend(txHex)](#Swap+observeSpend) ⇒ <code>boolean</code>
         * [.refund([opts])](#Swap+refund) ⇒ <code>Promise.&lt;string&gt;</code>
         * [.abort([reason])](#Swap+abort)
         * [.toJSON([opts])](#Swap+toJSON) ⇒ <code>Object</code>
@@ -30471,6 +30549,23 @@ preimage) and finish.
 | Param | Type |
 | --- | --- |
 | txHex | <code>string</code> | 
+
+<a name="Swap+observeSpend"></a>
+
+### swap.observeSpend(txHex) ⇒ <code>boolean</code>
+Either side: record a spend of the escrow this side did not broadcast (or
+whose local update was lost). The leaf it used decides the state: the
+claim leaf gives `l1Claimed`, the refund leaf `refunded`. A refund seen in
+`l2Paid` means the claim missed the lock and the L1 giver kept both legs;
+it is recorded with `afterPayment: true` so the loss is not silent.
+Nothing is broadcast.
+
+**Kind**: instance method of [<code>Swap</code>](#Swap)  
+**Returns**: <code>boolean</code> - whether the transaction spends this swap's HTLC  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| txHex | <code>string</code> | spend transaction |
 
 <a name="Swap+refund"></a>
 
@@ -35477,7 +35572,8 @@ Build a network-agnostic Beacon ARC genesis.
 | [opts.threshold] | <code>number</code> |  |  |
 | [opts.publisher] | <code>string</code> |  | soft-tier key (defaults to first validator) |
 | [opts.csvBlocks] | <code>number</code> | <code>144</code> | t1-soft CSV delay |
-| [opts.softMode] | <code>string</code> | <code>&quot;&#x27;publisher&#x27;&quot;</code> | `publisher` | `reduced` |
+| [opts.softMode] | <code>string</code> | <code>&quot;&#x27;publisher&#x27;&quot;</code> | `publisher` | `reduced`. A mainnet vault refuses   `publisher` for k > 1 unless `allowPublisherSoftTier` is set, so a mainnet Beacon passes `reduced`. |
+| [opts.allowPublisherSoftTier] | <code>boolean</code> |  | accept a one-key soft tier on mainnet |
 | [opts.internalKeyMode] | <code>string</code> |  | omit from genesis (Actor-id stable). Overlay at Accept. |
 | [opts.version] | <code>number</code> | <code>1</code> |  |
 

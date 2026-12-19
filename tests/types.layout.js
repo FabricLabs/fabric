@@ -121,6 +121,14 @@ describe('Actor declared properties', function () {
     assert.throws(() => { d.state = { nonsense: 1 }; }, /unknown property/);
   });
 
+  it('rejects nonempty bytes when no field is read', function () {
+    class OnlySecret extends Actor { static get properties () { return { preimage: { type: 'bytes32', secret: true } }; } }
+    assert.throws(() => OnlySecret.from(Buffer.from([1])), /trailing bytes/);
+    assert.ok(OnlySecret.from(Buffer.alloc(0)).property('preimage').equals(Buffer.alloc(32)));
+    const sealed = new OnlySecret({ preimage: Buffer.alloc(32, 4) }).toBuffer({ secrets: true });
+    assert.ok(OnlySecret.from(sealed, { secrets: true }).property('preimage').equals(Buffer.alloc(32, 4)));
+  });
+
   it('leaves types without declarations unchanged', function () {
     const a = new Actor({ a: 1 });
     assert.deepStrictEqual(a.state, { a: 1 });

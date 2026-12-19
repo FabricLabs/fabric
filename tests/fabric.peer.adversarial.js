@@ -281,6 +281,30 @@ describe('@fabric/core Peer adversarial hardening', function () {
     assert.strictEqual(htlc.sellerPubkey, htlc.sellerPublicKeyHex);
   });
 
+  it('_attachHtlcOfferToItem derives the refund lock from the chain tip', function () {
+    let tip = 1000;
+    const peer = offlinePeer({
+      inventoryHtlcLocktimeHeight: 500,
+      inventoryHtlcLockBlocks: 144,
+      tipHeight: () => tip,
+      network: 'regtest'
+    });
+    const buyerHex = new Key().public.encodeCompressed('hex');
+    const offer = () => peer._attachHtlcOfferToItem({ id: 'doc1' }, { buyerRefundPublicKey: buyerHex }, 'ab'.repeat(32), 1000);
+    assert.strictEqual(offer().refundLocktimeHeight, 1144, 'tip + lock blocks, not the fixed height');
+    tip = 2000;
+    assert.strictEqual(offer().refundLocktimeHeight, 2144, 'moves with the tip');
+    peer.settings.inventoryHtlcLockBlocks = 1;
+    assert.strictEqual(offer().refundLocktimeHeight, 2000 + Htlc.minimumLockBlocks(), 'never below the claim minimum');
+  });
+
+  it('_attachHtlcOfferToItem refuses a fixed lock on mainnet', function () {
+    const peer = offlinePeer({ inventoryHtlcLocktimeHeight: 900000, network: 'mainnet' });
+    const buyerHex = new Key().public.encodeCompressed('hex');
+    assert.strictEqual(peer._sellerHtlcLock(), null);
+    assert.strictEqual(peer._attachHtlcOfferToItem({ id: 'doc1' }, { buyerRefundPublicKey: buyerHex }, 'ab'.repeat(32), 1000), null);
+  });
+
   it('P2P_RELAY is relay-as-is (foreign AMP author does not pin-ban forwarder)', function () {
     const peer = offlinePeer();
     const attacker = new Key();

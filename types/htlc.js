@@ -174,6 +174,11 @@ class Htlc {
     const refund = buildSpendLeaf({ id: 'refund', keys: [refundPubkeyHex], threshold: 1, after: { type: 'cltv', height: lock } });
     // Optional third leaf: both parties sign to move the funds early (a cooperative close). It
     // takes signatures only, so no private key ever changes hands. It changes the address.
+    // Two compressed keys that differ only in parity share one x-only key: one signature would
+    // then fill both slots of the 2-of-2 leaf.
+    if (settings.cooperative === true && xOnlyOf(settings.claimPubkey).equals(xOnlyOf(settings.refundPubkey))) {
+      throw new Error('A cooperative escrow needs two distinct x-only keys.');
+    }
     const coop = settings.cooperative === true
       ? buildSpendLeaf({ id: 'coop', keys: [claimPubkeyHex, refundPubkeyHex], threshold: 2 })
       : null;

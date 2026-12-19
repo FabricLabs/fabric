@@ -12,6 +12,7 @@ const { offlinePeerSettings } = require('./helpers/peer');
 const secret = crypto.randomBytes(32);
 const author = Buffer.from(schnorr.getPublicKey(secret));
 const market = Buffer.alloc(32, 7);
+const authorKey = new Key({ private: secret.toString('hex') });
 
 function ad (marketId = market) {
   return bodies.SwapAd.sign({
@@ -25,9 +26,10 @@ function ad (marketId = market) {
   }, secret);
 }
 
-function frame (fields, name = 'SwapAd') {
+/** A swap frame, AMP-signed by `signer` (default: the body's author, as a peer sends it). */
+function frame (fields, name = 'SwapAd', signer = authorKey) {
   const m = Message.fromFields(name, fields);
-  m.signWithKey(new Key());
+  m.signWithKey(signer);
   return m.toBuffer();
 }
 
@@ -114,6 +116,25 @@ describe('Peer swap bodies (opt-in gossip)', function () {
     for (const t of ['SWAP_REQUEST', 'SWAP_AGREEMENT', 'SWAP_FUNDED', 'SWAP_CANCEL', 'SWAP_COOP']) {
       assert.strictEqual(isRelayAsIsWireType(t), false, t);
     }
+  });
+
+  it('drops a directed body whose author is not the sending peer', function () {
+    const { peer, seen } = harness();
+    const warnings = [];
+    peer.on('warning', (w) => warnings.push(w));
+    const cancel = bodies.SwapCancel.sign({ swapId: crypto.randomBytes(32), author, reason: 'declined', createdAt: 3n }, secret);
+    peer._handleFabricMessage(frame(cancel, 'SwapCancel', new Key()), { name: 'a:1' }, null);
+    assert.strictEqual(seen.length, 0);
+    assert.ok(warnings.some((w) => /body author is not the sending peer/.test(w)));
+    peer._handleFabricMessage(frame(cancel, 'SwapCancel'), { name: 'a:1' }, null);
+    assert.strictEqual(seen.length, 1);
+  });
+
+  it('still accepts a public ad forwarded by a peer that is not its author', function () {
+    const { peer, seen } = harness();
+    peer.subscribeMarket(market);
+    peer._handleFabricMessage(frame(ad(), 'SwapAd', new Key()), { name: 'a:1' }, null);
+    assert.strictEqual(seen.length, 1);
   });
 
   it('drops a badly signed or malformed body', function () {

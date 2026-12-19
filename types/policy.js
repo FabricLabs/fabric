@@ -38,6 +38,7 @@ const { payments, networks, script, Psbt } = bitcoin;
 const psbtutils = require('bitcoinjs-lib/src/psbt/psbtutils');
 const { toBuffer } = require('../functions/bytes');
 const { aggregateXonly } = require('../functions/musig2');
+const { isMainnetNetwork } = require('../constants');
 const Program = require('./program');
 
 /**
@@ -460,8 +461,9 @@ function resolveKeyList (keysRef, keySets, publisher) {
  * @param {string} [opts.publisher] soft-tier key when softMode=publisher
  * @param {number} [opts.csvBlocks=144] degradation window (BIP68 relative)
  * @param {string} [opts.network]
- * @param {string} [opts.softMode='publisher'] `publisher` | `reduced`
- * @param {number} [opts.softThreshold] when softMode=reduced (default ceil(k/2))
+ * @param {string} [opts.softMode] `publisher` | `reduced` (default `reduced` on mainnet, `publisher` elsewhere)
+ * @param {number} [opts.softThreshold] when softMode=reduced (default k on mainnet, ceil(k/2) elsewhere)
+ * @param {boolean} [opts.allowPublisherSoftTier] accept a publisher-only soft tier on mainnet
  * @param {object} [opts.hashlock] optional L1 hashlock leaf (`commitmentHex` / `runCommitmentHex`)
  * @param {object[]} [opts.extraLeaves] additional composable leaves (script / spend / hashlock)
  * @param {string} [opts.internalKeyMode] `musig2` (default when n≥2) | `nums` (legacy script-path-only).
@@ -489,12 +491,25 @@ function synthesizeDefaultLadder (opts = {}) {
   }
   if (!publisher) throw new Error('synthesizeDefaultLadder requires publisher');
 
-  const softMode = String(opts.softMode || 'publisher').toLowerCase();
+  // CSV is relative to each coin, so the soft tier can spend every coin
+  // `csvBlocks` after it confirms. On mainnet the default keeps the full
+  // threshold there, and a publisher-only tier (one key for k-of-n coins)
+  // must be asked for by name.
+  const mainnet = isMainnetNetwork(network);
+  const softMode = String(opts.softMode || (mainnet ? 'reduced' : 'publisher')).toLowerCase();
+  const reducedSoft = softMode === 'reduced' || softMode === 'threshold';
+  if (mainnet && !reducedSoft && threshold > 1 && opts.allowPublisherSoftTier !== true) {
+    throw new Error(
+      `synthesizeDefaultLadder: mainnet refuses a publisher-only soft tier for a ${threshold}-of-${sorted.length} vault ` +
+      '(use softMode "reduced", or pass allowPublisherSoftTier: true to accept one-key recovery)'
+    );
+  }
   let softTier;
-  if (softMode === 'reduced' || softMode === 'threshold') {
+  if (reducedSoft) {
+    const defaultSoftThreshold = mainnet ? threshold : Math.max(1, Math.ceil(threshold / 2));
     const softThr = Math.max(
       1,
-      Math.floor(Number(opts.softThreshold) || Math.max(1, Math.ceil(threshold / 2)))
+      Math.floor(Number(opts.softThreshold) || defaultSoftThreshold)
     );
     if (softThr > sorted.length) {
       throw new Error(`softThreshold ${softThr} exceeds unique key count ${sorted.length}`);
@@ -1924,6 +1939,7 @@ function buildFederationVaultFromPolicy (opts = {}) {
       csvBlocks: csvBlocks != null ? csvBlocks : DEFAULT_CSV_BLOCKS,
       softMode,
       softThreshold,
+      allowPublisherSoftTier: opts.allowPublisherSoftTier === true,
       internalKeyMode
     }));
     const t0 = built.leaves.find((l) => l.kind === 'spend' && (l.id === 't0-authority' || l.id === 't0-federation'))
@@ -1931,6 +1947,10 @@ function buildFederationVaultFromPolicy (opts = {}) {
     const soft = built.policy && built.policy.tiers
       ? built.policy.tiers.find((t) => t.id === 't1-soft' || t.id === 't1-publisher')
       : null;
+    // Report the tier actually built (the mainnet default differs from the argument).
+    const builtSoftMode = pks.length > 1
+      ? ((soft && soft.threshold === 1 && Array.isArray(soft.keys) && soft.keys.length === 1) ? 'publisher' : 'reduced')
+      : (softMode && String(softMode).toLowerCase() === 'reduced' ? 'reduced' : 'publisher');
     return {
       address: built.address,
       // Alias aligned with ARC / tracked summaries.
@@ -1942,9 +1962,7 @@ function buildFederationVaultFromPolicy (opts = {}) {
       validators: pks.map((b) => b.toString('hex')),
       validatorsSortedHex: pks.map((b) => b.toString('hex')),
       publisher: String(publisher || pks[0].toString('hex')).toLowerCase(),
-      softMode: softMode
-        ? (String(softMode).toLowerCase() === 'reduced' ? 'reduced' : 'publisher')
-        : 'publisher',
+      softMode: builtSoftMode,
       internalPubkeyHex: built.internalPubkeyHex,
       depositMaturityBlocks: csvBlocks != null ? Number(csvBlocks) : DEFAULT_CSV_BLOCKS,
       csvBlocks: soft && soft.after && soft.after.blocks != null
@@ -1959,9 +1977,7 @@ function buildFederationVaultFromPolicy (opts = {}) {
         csvBlocks: soft && soft.after && soft.after.blocks != null
           ? Number(soft.after.blocks)
           : (csvBlocks != null ? Number(csvBlocks) : DEFAULT_CSV_BLOCKS),
-        softMode: softMode
-          ? (String(softMode).toLowerCase() === 'reduced' ? 'reduced' : 'publisher')
-          : 'publisher',
+        softMode: builtSoftMode,
         network,
         internalKeyMode: built.internalPubkeyHex === TAPROOT_INTERNAL_NUMS.toString('hex')
           ? 'nums'

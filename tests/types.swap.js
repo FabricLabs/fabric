@@ -236,6 +236,38 @@ describe('types/swap', function () {
     assert.strictEqual(refundTx.locktime, ctx.maker.terms.refundLockHeight);
   });
 
+  it('records a refund seen after payment, so a missed claim is not silent', async function () {
+    const ctx = setup('ask');
+    await negotiate(ctx);
+    const funded = await ctx.maker.fund();
+    ctx.chain.mine(1);
+    assert.strictEqual((await ctx.taker.applyFunded(funded)).ok, true);
+    await ctx.taker.payInvoice();
+    assert.strictEqual(ctx.taker.status, 'l2Paid');
+    // The taker never claims; the maker refunds after the lock.
+    ctx.chain.mine(144);
+    await ctx.maker.refund();
+    const refundHex = ctx.chain.broadcasts[ctx.chain.broadcasts.length - 1];
+    assert.strictEqual(ctx.taker.observeSpend(refundHex), true);
+    assert.strictEqual(ctx.taker.status, 'refunded');
+    const last = ctx.taker.toJSON().history.slice(-1)[0];
+    assert.strictEqual(last.afterPayment, true);
+    assert.strictEqual(last.observed, true);
+    assert.strictEqual(ctx.maker.status, 'refunded');
+  });
+
+  it('observeSpend records the counterparty claim on the L1 side', async function () {
+    const ctx = setup('ask');
+    await negotiate(ctx);
+    const funded = await ctx.maker.fund();
+    ctx.chain.mine(1);
+    await ctx.taker.applyFunded(funded);
+    await ctx.taker.payInvoice();
+    await ctx.taker.claim();
+    assert.strictEqual(ctx.maker.observeSpend(ctx.chain.broadcasts[ctx.chain.broadcasts.length - 1]), true);
+    assert.strictEqual(ctx.maker.status, 'l1Claimed');
+  });
+
   it('refuses a funding notice for the wrong address or amount', async function () {
     const ctx = setup('ask');
     await negotiate(ctx);
