@@ -66,6 +66,61 @@ describe('Actor declared properties', function () {
     assert.strictEqual(a.assign('amount', 2n).property('amount'), 2n);
   });
 
+  it('refuses a layer that changes an inherited list\'s elements or key', function () {
+    const of = [{ name: 'id', type: 'u8' }, { name: 'n', type: 'u32' }];
+    class Listed extends Actor { static get properties () { return { rows: { type: 'list', max: 4, key: 'id', of } }; } }
+    class Same extends Listed { static get properties () { return { rows: { type: 'list', max: 4, key: 'id', of: of.map((e) => Object.assign({}, e)) } }; } }
+    assert.doesNotThrow(() => new Same());
+    class Reorder extends Listed { static get properties () { return { rows: { type: 'list', max: 4, key: 'id', of: [of[1], of[0]] } }; } }
+    assert.throws(() => new Reorder(), /changes the type/);
+    class Widen extends Listed { static get properties () { return { rows: { type: 'list', max: 4, key: 'id', of: [of[0], { name: 'n', type: 'u64' }] } }; } }
+    assert.throws(() => new Widen(), /changes the type/);
+    class Rekey extends Listed { static get properties () { return { rows: { type: 'list', max: 4, key: 'n', of } }; } }
+    assert.throws(() => new Rekey(), /changes the type/);
+  });
+
+  it('detaches buffers at assign and property, including inside list entries', function () {
+    class Rows extends Actor { static get properties () { return { owner: { type: 'bytes32' }, rows: { type: 'list', max: 2, of: [{ name: 'k', type: 'bytes32' }] } }; } }
+    const owner = Buffer.alloc(32, 1);
+    const k = Buffer.alloc(32, 2);
+    const a = new Rows();
+    a.assign('owner', owner).assign('rows', [{ k }]);
+    owner.fill(9);
+    k.fill(9);
+    assert.ok(a.property('owner').equals(Buffer.alloc(32, 1)));
+    assert.ok(a.property('rows')[0].k.equals(Buffer.alloc(32, 2)));
+    a.property('owner').fill(7);
+    a.property('rows')[0].k.fill(7);
+    assert.ok(a.property('owner').equals(Buffer.alloc(32, 1)));
+    assert.ok(a.property('rows')[0].k.equals(Buffer.alloc(32, 2)));
+    a.assign('owner', new Uint8Array(32).fill(3));
+    assert.ok(Buffer.isBuffer(a.property('owner')));
+  });
+
+  it('routes get, set, the state setter and commit through typed state', function () {
+    const d = new Deeper({ amount: 1n });
+    d.set('/amount', 2n);
+    assert.strictEqual(d.property('amount'), 2n);
+    assert.strictEqual(d.get('/amount'), '2');
+    assert.throws(() => d.get('/preimage'), /Invalid reference token/);
+    assert.throws(() => d.set('/amount/deep', 1n), /one property at a time/);
+    assert.throws(() => d.set('/nonsense', 1), /unknown property/);
+    assert.throws(() => d.set('/amount', 1.5), TypeError);
+
+    const commits = [];
+    d.on('commit', (c) => commits.push(c));
+    d.assign('phase', 'done');
+    d.assign('preimage', Buffer.alloc(32, 5));
+    d.commit();
+    const changes = commits[0].state.changes;
+    assert.deepStrictEqual(changes, [{ op: 'replace', path: '/phase', value: 'done' }]);
+
+    d.state = { amount: 9n };
+    assert.strictEqual(d.property('amount'), 9n);
+    assert.strictEqual(d.property('phase'), 'open');
+    assert.throws(() => { d.state = { nonsense: 1 }; }, /unknown property/);
+  });
+
   it('leaves types without declarations unchanged', function () {
     const a = new Actor({ a: 1 });
     assert.deepStrictEqual(a.state, { a: 1 });

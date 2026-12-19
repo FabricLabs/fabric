@@ -2279,8 +2279,9 @@ class Peer extends Service {
   }
 
   /**
-   * Opt in to a swap market's public gossip (ads and advisories). Nothing is accepted or relayed
-   * for a market until it is subscribed.
+   * Opt in to a swap market's public gossip (ads and advisories). No public body is accepted or
+   * relayed for a market until it is subscribed. The subscription gates public bodies only: a
+   * valid direct swap body still emits `swap:message` for a market this peer has not subscribed.
    * @param {Buffer|string} marketId 32-byte market id.
    * @returns {Peer}
    */
@@ -2321,6 +2322,44 @@ class Peer extends Service {
    */
   _swapRelayEnabled () {
     return !!(this.settings.swap && this.settings.swap.relay === true);
+  }
+
+  /**
+   * Typed fields of a swap body that is well formed, valid and signed by its author, or null.
+   * @private
+   * @param {Message} message
+   * @returns {Object|null}
+   */
+  _swapBodyFields (message) {
+    if (!message || !message.raw || !Buffer.isBuffer(message.raw.type)) return null;
+    const def = Message.SWAP_BODIES.byOpcode.get(message.raw.type.readUInt32BE(0));
+    if (!def) return null;
+    let fields = null;
+    try {
+      fields = message.toFields();
+    } catch (_) {
+      return null;
+    }
+    if (!fields || !def.verify(fields) || !Message.SWAP_BODIES.validate(def.name, fields).ok) return null;
+    return fields;
+  }
+
+  /**
+   * May this swap body be forwarded to other peers? Only public bodies (ads, advisories),
+   * only when valid and signed, only for a subscribed market, and only with swap relay on.
+   * Used both for a bare swap frame and for one inside a `P2P_RELAY` envelope.
+   * @private
+   * @param {Message} message
+   * @param {Object} [checked] Fields already returned by {@link Peer#_swapBodyFields}.
+   * @returns {boolean}
+   */
+  _swapMayRelay (message, checked = null) {
+    if (!this._swapRelayEnabled()) return false;
+    const opcode = message && message.raw && Buffer.isBuffer(message.raw.type) ? message.raw.type.readUInt32BE(0) : null;
+    if (!Message.SWAP_BODIES.PUBLIC.includes(opcode)) return false;
+    const fields = checked || this._swapBodyFields(message);
+    if (!fields) return false;
+    return this.isSubscribedMarket(fields.marketId ? fields.marketId.toString('hex') : null);
   }
 
   /**
@@ -3893,8 +3932,8 @@ class Peer extends Service {
         // for that market. Every other body is point to point and is never relayed.
         const opcode = message.raw.type.readUInt32BE(0);
         const def = Message.SWAP_BODIES.byOpcode.get(opcode);
-        const swapFields = def ? message.toFields() : null;
-        if (!swapFields || !def.verify(swapFields) || !Message.SWAP_BODIES.validate(def.name, swapFields).ok) {
+        const swapFields = this._swapBodyFields(message);
+        if (!swapFields) {
           this.emit('warning', `[FABRIC:PEER] ${message.type} rejected: malformed, invalid or badly signed`);
           break;
         }
@@ -3909,7 +3948,7 @@ class Peer extends Service {
           signer: swapFields.author,
           wireMessage: message
         });
-        if (isPublic && delivery.allowMeshRelay && origin && origin.name && this._swapRelayEnabled()) {
+        if (delivery.allowMeshRelay && origin && origin.name && this._swapMayRelay(message, swapFields)) {
           this.relayFrom(origin.name, message);
         }
         break;
@@ -4626,6 +4665,9 @@ class Peer extends Service {
       const type = decoded.type;
       if (typeof type !== 'string' || Message.DEPRECATED_WIRE_TYPES.includes(type)) return false;
       if (/^(PASSPORT|DELEGATION)_/.test(type)) return false;
+      // Swap bodies follow the swap policy inside an envelope too: directed bodies never,
+      // public ones only when valid, for a subscribed market, with swap relay on.
+      if (Message.SWAP_BODIES.byOpcode.has(decoded.raw.type.readUInt32BE(0))) return this._swapMayRelay(decoded);
       if (type !== 'P2P_RELAY') return true;
       buffer = body;
     }

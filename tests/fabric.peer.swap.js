@@ -83,6 +83,39 @@ describe('Peer swap bodies (opt-in gossip)', function () {
     assert.deepStrictEqual(relayed, []);
   });
 
+  it('applies the swap relay policy to bodies inside a P2P_RELAY envelope', function () {
+    const envelope = (inner) => Message.fromVector(['P2P_RELAY', inner]).signWithKey(new Key()).toBuffer();
+    const cancel = bodies.SwapCancel.sign({ swapId: crypto.randomBytes(32), author, reason: 'declined', createdAt: 3n }, secret);
+
+    const directed = harness({ swap: { relay: true } });
+    directed.peer.subscribeMarket(market);
+    directed.peer._handleFabricMessage(envelope(frame(cancel, 'SwapCancel')), { name: 'a:1' }, null);
+    assert.deepStrictEqual(directed.relayed, []);
+
+    const off = harness();
+    off.peer.subscribeMarket(market);
+    off.peer._handleFabricMessage(envelope(frame(ad())), { name: 'a:1' }, null);
+    assert.deepStrictEqual(off.relayed, []);
+
+    const unsubscribed = harness({ swap: { relay: true } });
+    unsubscribed.peer._handleFabricMessage(envelope(frame(ad())), { name: 'a:1' }, null);
+    assert.deepStrictEqual(unsubscribed.relayed, []);
+
+    const on = harness({ swap: { relay: true } });
+    on.peer.subscribeMarket(market);
+    on.peer._handleFabricMessage(envelope(frame(ad())), { name: 'a:1' }, null);
+    assert.deepStrictEqual(on.relayed, ['P2P_RELAY']);
+  });
+
+  it('exempts public swap bodies, and only those, from connection-key pinning', function () {
+    const { isRelayAsIsWireType } = require('../types/network');
+    assert.strictEqual(isRelayAsIsWireType('SWAP_AD'), true);
+    assert.strictEqual(isRelayAsIsWireType('SWAP_ADVISORY'), true);
+    for (const t of ['SWAP_REQUEST', 'SWAP_AGREEMENT', 'SWAP_FUNDED', 'SWAP_CANCEL', 'SWAP_COOP']) {
+      assert.strictEqual(isRelayAsIsWireType(t), false, t);
+    }
+  });
+
   it('drops a badly signed or malformed body', function () {
     const { peer, seen } = harness();
     peer.subscribeMarket(market);

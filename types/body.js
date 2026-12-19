@@ -28,7 +28,12 @@ const TYPES = Object.freeze(['u8', 'u16', 'u32', 'i32', 'u64', 'bytes32', 'bytes
 /** @private */
 const SCALARS = Object.freeze(['u8', 'u16', 'u32', 'i32', 'u64', 'bytes32', 'bytes', 'string', 'enum']);
 /** @private */
-const decoder = new TextDecoder('utf-8', { fatal: true });
+// ignoreBOM keeps a leading U+FEFF: decoding must give back the exact string that was encoded.
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+/** @private */
+const I32_MIN = -(2 ** 31);
+/** @private */
+const I32_MAX = 2 ** 31 - 1;
 
 /** @private */
 function checkField (def, inList) {
@@ -92,7 +97,7 @@ function encodeScalar (def, value) {
     case 'u16': { const b = Buffer.alloc(2); b.writeUInt16BE(Number(uint(value, 16, def.name))); return b; }
     case 'u32': { const b = Buffer.alloc(4); b.writeUInt32BE(Number(uint(value, 32, def.name))); return b; }
     case 'i32': {
-      if (typeof value !== 'number' || !Number.isInteger(value) || value < -2147483648 || value > 2147483647) {
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < I32_MIN || value > I32_MAX) {
         throw new RangeError(`${def.name}: signed 32-bit integer required`);
       }
       const b = Buffer.alloc(4);
@@ -130,6 +135,16 @@ function encodeScalar (def, value) {
   }
 }
 
+/**
+ * A list entry's key as its canonical encoded bytes (hex), so a Buffer and a Uint8Array with
+ * the same bytes, or any two values that encode alike, are the same key.
+ * @private
+ */
+function listKey (def, entry) {
+  const keyDef = def.of.find((e) => e.name === def.key);
+  return encodeScalar(keyDef, entry[def.key]).toString('hex');
+}
+
 /** @private */
 function encodeField (def, value) {
   if (def.type === 'list') {
@@ -143,7 +158,7 @@ function encodeField (def, value) {
       assertKeys(entry, def.of, `${def.name} entry`);
       for (const e of def.of) parts.push(encodeScalar(e, entry[e.name]));
       if (def.key != null) {
-        const k = Buffer.isBuffer(entry[def.key]) ? entry[def.key].toString('hex') : String(entry[def.key]);
+        const k = listKey(def, entry);
         if (keys.has(k)) throw new RangeError(`${def.name}: duplicate ${def.key}`);
         keys.add(k);
       }
@@ -255,7 +270,7 @@ function decode (schema, buffer) {
         const row = {};
         for (const e of def.of) row[e.name] = decodeScalar(e, buf, state);
         if (def.key != null) {
-          const k = Buffer.isBuffer(row[def.key]) ? row[def.key].toString('hex') : String(row[def.key]);
+          const k = listKey(def, row);
           if (keys.has(k)) throw new RangeError(`${def.name}: duplicate ${def.key}`);
           keys.add(k);
         }
@@ -307,6 +322,8 @@ class Body {
     this.opcode = settings.opcode;
     this.tag = settings.tag;
     this.author = signed ? settings.author : undefined;
+    // Name of the trailing `sig` field (any name a schema declares, not only `sig`).
+    this.signature = signed ? schema[schema.length - 1].name : undefined;
     this.schema = schema;
     this.signed = signed;
     Object.defineProperty(this, '_opcodeBytes', { value: op });
@@ -360,7 +377,7 @@ class Body {
    */
   unsignedBytes (fields) {
     const copy = Object.assign({}, fields);
-    if (this.signed) delete copy.sig;
+    if (this.signed) delete copy[this.signature];
     return encode(this.schema, copy, { unsigned: this.signed });
   }
 
@@ -373,7 +390,8 @@ class Body {
   }
 
   /**
-   * Body id: 32 raw bytes, the hash of the unsigned bytes. Stable across scheme changes.
+   * Body id: 32 raw bytes, the same tagged hash as {@link Body#signingHash}: the body's tag over
+   * the 4-byte opcode followed by the unsigned bytes. Stable across signature schemes.
    * @param {Object} fields
    * @returns {Buffer}
    */
@@ -382,32 +400,33 @@ class Body {
   }
 
   /**
-   * @param {Object} fields Fields without `sig` (a `sig` present is replaced).
+   * @param {Object} fields Fields without the signature field (one present is replaced).
    * @param {Buffer} secretKey
    * @param {number} [schemeId] Defaults to BIP340.
-   * @returns {Object} The fields with `sig` set.
+   * @returns {Object} The fields with the signature field set.
    */
   sign (fields, secretKey, schemeId = SignatureScheme.BIP340) {
     if (!this.signed) throw new TypeError(`${this.name} is not a signed body`);
     const scheme = SignatureScheme.get(schemeId);
     if (!scheme) throw new RangeError('unknown signature scheme');
     const unsigned = Object.assign({}, fields);
-    delete unsigned.sig;
+    delete unsigned[this.signature];
     const hash = this.signingHash(unsigned);
-    return Object.assign({}, unsigned, { sig: { scheme: schemeId, bytes: scheme.sign(hash, secretKey) } });
+    return Object.assign({}, unsigned, { [this.signature]: { scheme: schemeId, bytes: scheme.sign(hash, secretKey) } });
   }
 
   /**
    * @param {Object} fields Signed fields.
-   * @returns {boolean} Whether `sig` is the author's signature over the rest.
+   * @returns {boolean} Whether the signature field is the author's signature over the rest.
    */
   verify (fields) {
-    if (!this.signed || !fields || !fields.sig) return false;
-    const scheme = SignatureScheme.get(fields.sig.scheme);
+    const sig = this.signed && fields ? fields[this.signature] : null;
+    if (!sig || typeof sig !== 'object') return false;
+    const scheme = SignatureScheme.get(sig.scheme);
     if (!scheme) return false;
     let hash;
     try { hash = this.signingHash(fields); } catch { return false; }
-    return scheme.verify(fields.sig.bytes, hash, fields[this.author]);
+    return scheme.verify(sig.bytes, hash, fields[this.author]);
   }
 }
 

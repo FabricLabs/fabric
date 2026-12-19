@@ -1312,7 +1312,7 @@ class Swap extends EventEmitter {
   /**
    * Lightning adapter over `services/lightning` (Core Lightning).
    * @param {Object} lightning a `Lightning` service instance
-   * @returns {Object} `{ createInvoice, decodeInvoice, pay, isInvoicePaid }`
+   * @returns {Object} `{ createInvoice, decodeInvoice, pay, isInvoicePaid, paymentStatus }`
    */
   static lightningAdapter (lightning) {
     return {
@@ -1337,6 +1337,16 @@ class Swap extends EventEmitter {
         const result = await lightning.callRpc('listinvoices', { payment_hash: paymentHashHex });
         const invoices = (result && result.invoices) || [];
         return invoices.some((inv) => inv.status === 'paid');
+      },
+      async paymentStatus (paymentHashHex) {
+        // `listpays` keeps every attempt for a payment hash: one complete attempt settles it.
+        const result = await lightning.callRpc('listpays', { payment_hash: paymentHashHex });
+        const pays = (result && result.pays) || [];
+        const complete = pays.find((p) => p.status === 'complete');
+        if (complete) return { status: 'complete', preimage: complete.preimage || complete.payment_preimage || null };
+        if (pays.some((p) => p.status === 'pending')) return { status: 'pending', preimage: null };
+        if (pays.some((p) => p.status === 'failed')) return { status: 'failed', preimage: null };
+        return { status: 'none', preimage: null };
       }
     };
   }

@@ -98,6 +98,13 @@ engines:
       - "types/directory.js"
       - "types/federation.js"
       - "types/circuit.js"
+      # PR 207: detect-object-injection only. Every index is a declared property name
+      # (checked with Layout#has or taken from a frozen schema), a list element name, a
+      # frozen transition table key, or an output index into a decoded transaction.
+      - "types/actor.js"
+      - "types/body.js"
+      - "types/layout.js"
+      - "types/settlement.js"
   eslint-8:
     exclude_paths:
       - "types/environment/home.js"
@@ -125,6 +132,10 @@ engines:
       - "types/directory.js"
       - "types/federation.js"
       - "types/circuit.js"
+      - "types/actor.js"
+      - "types/body.js"
+      - "types/layout.js"
+      - "types/settlement.js"
   # PMD InaccurateNumericLiteral on BIP173 polymod constants (also fixed at source
   # via Number('0x…') in types/bech32.js). Live tool is pmd-7.
   pmd:
@@ -189,5 +200,12 @@ exclude_paths:
   - "types/directory.js"
   - "types/federation.js"
   - "types/circuit.js"
+  # PR 207: same detect-object-injection false positive on declared property names,
+  # frozen schemas and tables, and transaction output indexes (see the eslint list).
+  # The PMD i32 bound in types/body.js is fixed at source (2 ** 31 - 1).
+  - "types/actor.js"
+  - "types/body.js"
+  - "types/layout.js"
+  - "types/settlement.js"
   # Optional native addon load paths (bounded; FABRIC_ADDON_PATH / Release binary only).
   - "functions/fabricNativeAccel.js"

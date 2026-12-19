@@ -134,4 +134,38 @@ describe('types/body', function () {
     assert.ok(bip340.fits(64) && !bip340.fits(65));
     assert.throws(() => SignatureScheme.register({ id: SignatureScheme.BIP340, name: 'x', signatureBytes: 1, sign () {}, verify () {} }), /already registered/);
   });
+
+  it('keeps a leading U+FEFF through encode and decode', function () {
+    const schema = [{ name: 'text', type: 'string', max: 16 }];
+    const text = '\uFEFFhello';
+    const bytes = Body.encode(schema, { text });
+    const back = Body.decode(schema, bytes);
+    assert.strictEqual(back.text, text);
+    assert.ok(Body.encode(schema, back).equals(bytes));
+  });
+
+  it('treats list keys with the same encoded bytes as duplicates', function () {
+    const schema = [{ name: 'rows', type: 'list', max: 4, key: 'id', of: [{ name: 'id', type: 'bytes32' }] }];
+    const id = crypto.randomBytes(32);
+    assert.throws(() => Body.encode(schema, { rows: [{ id }, { id: new Uint8Array(id) }] }), /duplicate id/);
+  });
+
+  it('signs and verifies under the declared signature field name', function () {
+    const secret = crypto.randomBytes(32);
+    const author = Buffer.from(schnorr.getPublicKey(secret));
+    const named = new Body({
+      name: 'Named',
+      opcode: 0x5301,
+      tag: 'Fabric/Test/v1/Named',
+      author: 'author',
+      fields: [{ name: 'author', type: 'bytes32' }, { name: 'n', type: 'u8' }, { name: 'signature', type: 'sig' }]
+    });
+    assert.strictEqual(named.signature, 'signature');
+    const signed = named.sign({ author, n: 3 }, secret);
+    assert.ok(signed.signature && !('sig' in signed));
+    assert.strictEqual(named.verify(signed), true);
+    assert.ok(named.decode(named.encode(signed)).signature);
+    assert.ok(named.unsignedBytes(signed).equals(named.unsignedBytes({ author, n: 3 })));
+    assert.strictEqual(named.verify(Object.assign({}, signed, { n: 4 })), false);
+  });
 });

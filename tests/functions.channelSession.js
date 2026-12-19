@@ -173,6 +173,53 @@ describe('@fabric/core/functions/channelSession', function () {
     assert.strictEqual(named.established, false);
   });
 
+  it('returns an error, never throws, on object-valued fields in a signed offer', function () {
+    const { aKey, bKey, aFp, bFp } = pair();
+    const binding = { kind: 'dtls', local: bFp, remote: aFp };
+    const hostile = { toString: null };
+    function offer (object, actor) {
+      return Message.fromLegacyBody('P2P_SESSION_OFFER', {
+        type: 'P2P_SESSION_OFFER',
+        actor: Object.assign({ id: xOnlyHex(bKey.pubkey), pubkey: bKey.pubkey }, actor),
+        object: Object.assign({ challenge: 'ab'.repeat(32), maxFrameBytes: 1000, channelBinding: binding, at: Date.now() }, object)
+      }).signWithKey(bKey).toBuffer();
+    }
+    const cases = [
+      [offer({ at: hostile }), /too old or from the future/],
+      [offer({ challenge: hostile }), /no usable challenge/],
+      [offer({ channelBinding: { kind: 'dtls', local: hostile, remote: aFp } }), /malformed DTLS/],
+      [offer({}, { pubkey: hostile }), /not signed by the key it names/]
+    ];
+    for (const [frame, error] of cases) {
+      const listener = new ChannelSession({ key: aKey, localFingerprint: aFp, remoteFingerprint: bFp });
+      let step;
+      assert.doesNotThrow(() => { step = listener.receive(frame); });
+      assert.match(step.error, error);
+      assert.strictEqual(listener.failed, step.error);
+    }
+    const odd = new ChannelSession({ key: aKey, localFingerprint: aFp, remoteFingerprint: bFp });
+    const step = odd.receive(offer({ maxFrameBytes: hostile }, { id: hostile }));
+    assert.strictEqual(step.error, null);
+    assert.strictEqual(odd.remote.id, xOnlyHex(bKey.pubkey));
+    assert.strictEqual(odd.remote.maxFrameBytes, null);
+  });
+
+  it('refuses a frame over the frame limit before checking its signature', function () {
+    const { a, b } = pair();
+    const capped = new ChannelSession({ key: a.key, localFingerprint: a.localFingerprint, remoteFingerprint: a.remoteFingerprint, maxFrameBytes: 200 });
+    const offer = b.start();
+    assert.ok(offer.length > 200);
+    const original = Message.verifyFrameAuthor;
+    let called = false;
+    Message.verifyFrameAuthor = (...args) => { called = true; return original.apply(Message, args); };
+    try {
+      assert.match(capped.receive(offer).error, /exceeds the frame limit/);
+    } finally {
+      Message.verifyFrameAuthor = original;
+    }
+    assert.strictEqual(called, false);
+  });
+
   it('refuses a bad offer, a second offer, and an open from the wrong party', function () {
     const { aKey, bKey, aFp, bFp } = pair();
     const binding = { kind: 'dtls', local: bFp, remote: aFp };

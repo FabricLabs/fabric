@@ -292,7 +292,11 @@ const RELAY_AS_IS_TYPES = new Set([
   'INVENTORY_REQUEST',
   'INVENTORY_RESPONSE',
   'P2P_FORWARD',
-  'P2P_RELAY'
+  'P2P_RELAY',
+  // Public swap bodies: the opt-in relay forwards the author's bare frame. Directed swap
+  // bodies are not here, so they keep signer continuity with the pinned connection.
+  'SWAP_AD',
+  'SWAP_ADVISORY'
 ]);
 
 const RELAY_AS_IS_NUMERIC = new Set([
@@ -310,7 +314,9 @@ const RELAY_AS_IS_NUMERIC = new Set([
   P2P_DOCUMENT_BID,
   P2P_DOCUMENT_ASK,
   P2P_FORWARD,
-  P2P_RELAY
+  P2P_RELAY,
+  SWAP_AD_TYPE,
+  SWAP_ADVISORY_TYPE
 ]);
 
 const FIRST_CLASS_OPCODE_ONLY_TYPES = new Set([

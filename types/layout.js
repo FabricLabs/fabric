@@ -39,14 +39,20 @@ function ownDeclaration (Class) {
 function sameShape (a, b) {
   if (a.type !== b.type) return false;
   if (a.max !== b.max) return false;
+  if (a.key !== b.key) return false;
   const av = a.values || [];
   const bv = b.values || [];
-  return av.length === bv.length && av.every((v, i) => v === bv[i]);
+  if (av.length !== bv.length || !av.every((v, i) => v === bv[i])) return false;
+  // List elements: same names, in the same order, each of the same shape.
+  const ao = a.of || [];
+  const bo = b.of || [];
+  return ao.length === bo.length && ao.every((e, i) => e.name === bo[i].name && sameShape(e, bo[i]));
 }
 
 /** @private */
 function clone (v) {
-  if (Buffer.isBuffer(v)) return Buffer.from(v);
+  // Buffer and Uint8Array alike come back as a fresh Buffer, never shared with the caller.
+  if (v instanceof Uint8Array) return Buffer.from(v);
   if (Array.isArray(v)) return v.map(clone);
   if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, clone(x)]));
   return v;
@@ -100,6 +106,16 @@ class Layout extends Map {
     }
     cache.set(Class, out);
     return out;
+  }
+
+  /**
+   * A detached copy of a typed value: buffers (also inside list entries) are copied, so a
+   * caller that keeps or changes the original cannot reach stored state.
+   * @param {*} value
+   * @returns {*}
+   */
+  static clone (value) {
+    return clone(value);
   }
 
   /**

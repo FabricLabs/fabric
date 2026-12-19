@@ -78,9 +78,35 @@ function sdpFingerprint (sdp) {
  * @private
  */
 function normalizeFingerprint (value) {
-  const text = String(value || '').trim().toLowerCase();
+  const text = scalarText(value).trim().toLowerCase();
   const m = /^([a-z0-9-]+):([0-9a-f]{64,128})$/.exec(text);
   return m && FINGERPRINT_ALGORITHMS.includes(m[1]) ? `${m[1]}:${m[2]}` : null;
+}
+
+/**
+ * A remote field as text: strings as they are, finite numbers in decimal, anything else
+ * (objects, arrays, booleans, null) as the empty string. Signed bodies are peer input, and
+ * `String()` on an object with a hostile `toString` throws.
+ * @private
+ * @param {*} value
+ * @returns {string}
+ */
+function scalarText (value) {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return '';
+}
+
+/**
+ * A remote field as a finite number, or `NaN` for any other shape.
+ * @private
+ * @param {*} value
+ * @returns {number}
+ */
+function scalarNumber (value) {
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value.trim())) return Number(value);
+  return NaN;
 }
 
 /**
@@ -89,7 +115,7 @@ function normalizeFingerprint (value) {
  * @returns {string|null}
  */
 function xOnlyHex (value) {
-  const v = String(value == null ? '' : value).trim().toLowerCase();
+  const v = scalarText(value).trim().toLowerCase();
   if (/^[0-9a-f]{64}$/.test(v)) return v;
   if (/^0[23][0-9a-f]{64}$/.test(v)) return v.slice(2);
   return null;
@@ -115,10 +141,14 @@ function keyPubkey (key) {
  * @param {string} expect.remoteFingerprint The peer's fingerprint.
  * @param {number} [expect.now]
  * @param {number} [expect.maxSkewMs]
+ * @param {number} [expect.maxFrameBytes] Largest frame read (default `MAX_FRAME_BYTES`).
  * @returns {{ ok: true, type: string, author: string, pubkey: string, body: object }|{ ok: false, error: string }}
  */
 function readSessionFrame (frame, expect) {
   const buffer = Buffer.isBuffer(frame) ? frame : Buffer.from(frame || []);
+  // Size gate before any hashing: the direct `receive()` path does not pass through Peer's.
+  const maxFrameBytes = Number.isFinite(expect.maxFrameBytes) ? expect.maxFrameBytes : MAX_FRAME_BYTES;
+  if (buffer.length > maxFrameBytes) return { ok: false, error: 'session frame exceeds the frame limit' };
   const checked = Message.verifyFrameAuthor(buffer);
   if (!checked.ok) return { ok: false, error: checked.reason || 'frame signature invalid' };
   const type = Message.canonicalTypeName(checked.type);
@@ -136,11 +166,12 @@ function readSessionFrame (frame, expect) {
   const actor = body && body.actor;
   const object = body && body.object;
   if (!actor || !object || typeof object !== 'object') return { ok: false, error: 'session body has no actor or object' };
-  const pubkey = String(actor.pubkey || '').toLowerCase();
+  if (typeof actor !== 'object') return { ok: false, error: 'session body has no actor or object' };
+  const pubkey = scalarText(actor.pubkey).toLowerCase();
   if (xOnlyHex(pubkey) !== checked.author) return { ok: false, error: 'session frame is not signed by the key it names' };
 
   const binding = object.channelBinding;
-  if (!binding || binding.kind !== CHANNEL_BINDING_DTLS) return { ok: false, error: 'session frame has no DTLS channel binding' };
+  if (!binding || typeof binding !== 'object' || binding.kind !== CHANNEL_BINDING_DTLS) return { ok: false, error: 'session frame has no DTLS channel binding' };
   const theirLocal = normalizeFingerprint(binding.local);
   const theirRemote = normalizeFingerprint(binding.remote);
   if (!theirLocal || !theirRemote) return { ok: false, error: 'malformed DTLS channel binding' };
@@ -148,7 +179,7 @@ function readSessionFrame (frame, expect) {
     return { ok: false, error: 'DTLS channel binding does not match this connection (relayed handshake)' };
   }
 
-  const at = Number(object.at);
+  const at = scalarNumber(object.at);
   const now = Number.isFinite(expect.now) ? expect.now : Date.now();
   const skew = Number.isFinite(expect.maxSkewMs) ? expect.maxSkewMs : CHANNEL_SESSION_MAX_SKEW_MS;
   if (!Number.isFinite(at) || Math.abs(now - at) > skew) return { ok: false, error: 'session frame is too old or from the future' };
@@ -252,16 +283,22 @@ class ChannelSession {
       localFingerprint: this.localFingerprint,
       remoteFingerprint: this.remoteFingerprint,
       now: this.now(),
-      maxSkewMs: this.maxSkewMs
+      maxSkewMs: this.maxSkewMs,
+      maxFrameBytes: this.maxFrameBytes
     });
     if (!read.ok) return this._fail(read.error);
     if (read.author === xOnlyHex(this.pubkey)) return this._fail('session frame from our own key');
 
     if (read.type === 'P2P_SESSION_OFFER') {
       if (this.remote) return this._fail('second session offer on one channel');
-      const challenge = String(read.body.object.challenge || '');
+      const challenge = scalarText(read.body.object.challenge);
       if (!/^[0-9a-f]{32,128}$/.test(challenge)) return this._fail('session offer has no usable challenge');
-      this.remote = { pubkey: read.pubkey, id: String(read.body.actor.id || read.author), maxFrameBytes: Number(read.body.object.maxFrameBytes) || null };
+      const remoteFrameBytes = scalarNumber(read.body.object.maxFrameBytes);
+      this.remote = {
+        pubkey: read.pubkey,
+        id: scalarText(read.body.actor.id) || read.author,
+        maxFrameBytes: Number.isSafeInteger(remoteFrameBytes) && remoteFrameBytes > 0 ? remoteFrameBytes : null
+      };
       const open = {
         type: 'P2P_SESSION_OPEN',
         actor: this._actor(),
@@ -282,7 +319,7 @@ class ChannelSession {
     if (!this.remote) return this._fail('session open before the peer\'s offer');
     if (read.author !== xOnlyHex(this.remote.pubkey)) return this._fail('session open signed by another key than the offer');
     if (this.remoteOpened) return this._fail('second session open on one channel');
-    if (String(read.body.object.solution || '') !== this.challenge) return this._fail('session open does not answer our challenge');
+    if (scalarText(read.body.object.solution) !== this.challenge) return this._fail('session open does not answer our challenge');
     if (xOnlyHex(read.body.object.initiator) !== xOnlyHex(this.pubkey)) return this._fail('session open names another initiator');
     this.remoteOpened = true;
     return { send: [], established: this.established, error: null };

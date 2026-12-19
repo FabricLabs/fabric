@@ -93,6 +93,8 @@ class Actor extends EventEmitter {
       const given = {};
       for (const name of layout.keys()) if (actor && actor[name] !== undefined) given[name] = actor[name];
       Object.defineProperty(this, '_typed', { value: layout.build(given), enumerable: false, writable: true });
+      // Secret-filtered view at the last commit: typed commits are diffs of this view.
+      Object.defineProperty(this, '_committedView', { value: layout.view(this._typed), enumerable: false, writable: true });
     }
 
     // TODO: evaluate disabling by default
@@ -238,6 +240,11 @@ class Actor extends EventEmitter {
   }
 
   set state (value) {
+    // Typed actors: replace every declared property, validated (undeclared names throw).
+    if (this._typed) {
+      this._typed = this.constructor.layout.build(value || {});
+      return;
+    }
     this._state.content = value;
   }
 
@@ -292,7 +299,15 @@ class Actor extends EventEmitter {
   commit () {
     const now = new Date();
     const state = new Actor(this.state);
-    const changes = monitor.generate(this.observer);
+    let changes;
+    if (this._typed) {
+      // Typed state lives outside `_state.content`: diff the secret-filtered view instead.
+      const view = this.constructor.layout.view(this._typed);
+      changes = monitor.compare(this._committedView || {}, view);
+      this._committedView = view;
+    } else {
+      changes = monitor.generate(this.observer);
+    }
     const parent = (this.history.length) ? this.history[this.history.length - 1].state : null;
     const commit = new Actor({
       changes: changes,
@@ -339,9 +354,8 @@ class Actor extends EventEmitter {
    * @returns {*}
    */
   property (name) {
-    if (!this._typed || !(name in this._typed)) throw new TypeError(`unknown property ${name}`);
-    const v = this._typed[name];
-    return Buffer.isBuffer(v) ? Buffer.from(v) : v;
+    if (!this._typed || !this.constructor.layout.has(name)) throw new TypeError(`unknown property ${name}`);
+    return Layout.clone(this._typed[name]);
   }
 
   /**
@@ -353,7 +367,7 @@ class Actor extends EventEmitter {
   assign (name, value) {
     const layout = this.constructor.layout;
     if (!this._typed || !layout.has(name)) throw new TypeError(`unknown property ${name}`);
-    const next = Object.assign({}, this._typed, { [name]: value });
+    const next = Object.assign({}, this._typed, { [name]: Layout.clone(value) });
     layout.check(next);
     this._typed = next;
     return this;
@@ -365,6 +379,8 @@ class Actor extends EventEmitter {
    * @returns {Object} Value of the path in the Actor's state.
    */
   get (path) {
+    // Typed actors read their secret-filtered view (the same as `state`).
+    if (this._typed) return pointer.get(this.constructor.layout.view(this._typed), path);
     return pointer.get(this._state.content, path);
   }
 
@@ -392,6 +408,14 @@ class Actor extends EventEmitter {
    * @returns {Object} Value of the path in the Actor's state.
    */
   set (path, value) {
+    if (this._typed) {
+      // Typed actors: `/name` sets one declared property, validated like {@link Actor#assign}.
+      const tokens = pointer.parse(path);
+      if (tokens.length !== 1) throw new TypeError(`typed actors set one property at a time, not ${path}`);
+      this.assign(tokens[0], value);
+      this.commit();
+      return this;
+    }
     pointer.set(this._state.content, path, value);
     this.commit();
     return this;

@@ -98,8 +98,19 @@ function xOnlyOf (pubkey33) {
 function fundedOutput (opts) {
   const network = networkForFabricName(opts.networkName);
   const tx = bitcoin.Transaction.fromHex(String(opts.fundedTxHex || '').trim());
-  const vout = Htlc.findVout(tx, opts.paymentAddress, network, opts.minimumFundingSats);
-  if (vout < 0) throw new Error('Funding tx has no output matching paymentAddress.');
+  let vout;
+  if (opts.fundingVout !== undefined && opts.fundingVout !== null) {
+    // A recorded outpoint: spend exactly that output, never the first one paying the address.
+    vout = Number(opts.fundingVout);
+    const want = Buffer.from(bitcoin.address.toOutputScript(String(opts.paymentAddress || '').trim(), network));
+    const at = Number.isInteger(vout) && vout >= 0 ? tx.outs[vout] : null;
+    if (!at || !Buffer.from(at.script).equals(want) || at.value < (opts.minimumFundingSats || 0)) {
+      throw new Error('Funding output at fundingVout does not pay paymentAddress.');
+    }
+  } else {
+    vout = Htlc.findVout(tx, opts.paymentAddress, network, opts.minimumFundingSats);
+    if (vout < 0) throw new Error('Funding tx has no output matching paymentAddress.');
+  }
   const out = tx.outs[vout];
   const inputSats = Number(out.value);
   if (!Number.isFinite(inputSats) || inputSats <= 0) throw new Error('Invalid HTLC output value.');
@@ -141,6 +152,9 @@ class Htlc {
    * @param {Buffer|string} settings.paymentHash SHA256(preimage), 32 bytes
    * @param {number} [settings.minimumFundingSats] Minimum value of a matching funding output.
    * @param {number} settings.refundLocktime CLTV block height for the refund leaf
+   * @param {boolean} [settings.cooperative] Add the 2-of-2 cooperative leaf. Set it before
+   * funding: the leaf changes the address, so an escrow funded without it cannot use
+   * {@link Htlc#prepareCoop}.
    */
   constructor (settings = {}) {
     const networkName = settings.network;
@@ -227,7 +241,7 @@ class Htlc {
 
   /**
    * Unsigned claim PSBT (see {@link Htlc.prepareClaimPsbt}).
-   * @param {Object} opts `{ fundedTxHex, preimage, destinationAddress, feeSats }`
+   * @param {Object} opts `{ fundedTxHex, fundingVout?, preimage, destinationAddress, feeSats }`
    * @returns {Object}
    */
   prepareClaim (opts = {}) {
@@ -236,7 +250,7 @@ class Htlc {
 
   /**
    * Unsigned refund PSBT (see {@link Htlc.prepareRefundPsbt}).
-   * @param {Object} opts `{ fundedTxHex, destinationAddress, feeSats }`
+   * @param {Object} opts `{ fundedTxHex, fundingVout?, destinationAddress, feeSats }`
    * @returns {Object}
    */
   prepareRefund (opts = {}) {
@@ -247,7 +261,7 @@ class Htlc {
    * Unsigned cooperative spend (needs `cooperative: true`): moves the funded output to
    * `destinationAddress` through the 2-of-2 leaf, with no timelock. The L1 giver builds it for
    * a refund; the claimer signs it (a signature only), and the builder signs and finalizes.
-   * @param {Object} opts `{ fundedTxHex, destinationAddress, feeSats }`
+   * @param {Object} opts `{ fundedTxHex, fundingVout?, destinationAddress, feeSats }`
    * @returns {{ psbt: Object, vout: number, inputSats: number, destSats: number, fee: number }}
    */
   prepareCoop (opts = {}) {

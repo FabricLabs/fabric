@@ -499,6 +499,8 @@ resources, and lifecycle (<code>start</code>/<code>stop</code> patterns — see 
 <dt><a href="#Session">Session</a></dt>
 <dd><p>The <a href="#Session">Session</a> type describes a connection between <a href="#Peer">Peer</a> objects, and includes its own lifecycle.</p>
 </dd>
+<dt><a href="#Settlement">Settlement</a></dt>
+<dd></dd>
 <dt><a href="#SetupTui">SetupTui</a></dt>
 <dd></dd>
 <dt><a href="#SignatureScheme">SignatureScheme</a></dt>
@@ -5513,7 +5515,8 @@ Define a signed or unsigned body.
 <a name="Body+id"></a>
 
 ### body.id(fields) ⇒ <code>Buffer</code>
-Body id: 32 raw bytes, the hash of the unsigned bytes. Stable across scheme changes.
+Body id: 32 raw bytes, the same tagged hash as [signingHash](#Body+signingHash): the body's tag over
+the 4-byte opcode followed by the unsigned bytes. Stable across signature schemes.
 
 **Kind**: instance method of [<code>Body</code>](#Body)  
 
@@ -5525,11 +5528,11 @@ Body id: 32 raw bytes, the hash of the unsigned bytes. Stable across scheme chan
 
 ### body.sign(fields, secretKey, [schemeId]) ⇒ <code>Object</code>
 **Kind**: instance method of [<code>Body</code>](#Body)  
-**Returns**: <code>Object</code> - The fields with `sig` set.  
+**Returns**: <code>Object</code> - The fields with the signature field set.  
 
 | Param | Type | Description |
 | --- | --- | --- |
-| fields | <code>Object</code> | Fields without `sig` (a `sig` present is replaced). |
+| fields | <code>Object</code> | Fields without the signature field (one present is replaced). |
 | secretKey | <code>Buffer</code> |  |
 | [schemeId] | <code>number</code> | Defaults to BIP340. |
 
@@ -5537,7 +5540,7 @@ Body id: 32 raw bytes, the hash of the unsigned bytes. Stable across scheme chan
 
 ### body.verify(fields) ⇒ <code>boolean</code>
 **Kind**: instance method of [<code>Body</code>](#Body)  
-**Returns**: <code>boolean</code> - Whether `sig` is the author's signature over the rest.  
+**Returns**: <code>boolean</code> - Whether the signature field is the author's signature over the rest.  
 
 | Param | Type | Description |
 | --- | --- | --- |
@@ -17247,6 +17250,7 @@ HKDF-Expand: `T(1) ‖ T(2) ‖ …` with `T(i) = HMAC-Hash(PRK, T(i-1) ‖ info
 | settings.paymentHash | <code>Buffer</code> \| <code>string</code> | SHA256(preimage), 32 bytes |
 | [settings.minimumFundingSats] | <code>number</code> | Minimum value of a matching funding output. |
 | settings.refundLocktime | <code>number</code> | CLTV block height for the refund leaf |
+| [settings.cooperative] | <code>boolean</code> | Add the 2-of-2 cooperative leaf. Set it before funding: the leaf changes the address, so an escrow funded without it cannot use [prepareCoop](#Htlc+prepareCoop). |
 
 <a name="Htlc+paymentHashHex"></a>
 
@@ -17295,7 +17299,7 @@ Unsigned claim PSBT (see [prepareClaimPsbt](#Htlc.prepareClaimPsbt)).
 
 | Param | Type | Description |
 | --- | --- | --- |
-| opts | <code>Object</code> | `{ fundedTxHex, preimage, destinationAddress, feeSats }` |
+| opts | <code>Object</code> | `{ fundedTxHex, fundingVout?, preimage, destinationAddress, feeSats }` |
 
 <a name="Htlc+prepareRefund"></a>
 
@@ -17306,7 +17310,7 @@ Unsigned refund PSBT (see [prepareRefundPsbt](#Htlc.prepareRefundPsbt)).
 
 | Param | Type | Description |
 | --- | --- | --- |
-| opts | <code>Object</code> | `{ fundedTxHex, destinationAddress, feeSats }` |
+| opts | <code>Object</code> | `{ fundedTxHex, fundingVout?, destinationAddress, feeSats }` |
 
 <a name="Htlc+prepareCoop"></a>
 
@@ -17319,7 +17323,7 @@ a refund; the claimer signs it (a signature only), and the builder signs and fin
 
 | Param | Type | Description |
 | --- | --- | --- |
-| opts | <code>Object</code> | `{ fundedTxHex, destinationAddress, feeSats }` |
+| opts | <code>Object</code> | `{ fundedTxHex, fundingVout?, destinationAddress, feeSats }` |
 
 <a name="Htlc+signCoop"></a>
 
@@ -18471,6 +18475,7 @@ A Map from property name to its definition, in declaration order, base layer fir
         * [.view(values)](#Layout+view) ⇒ <code>Object</code>
     * _static_
         * [.of(Class)](#Layout.of) ⇒ [<code>Layout</code>](#Layout)
+        * [.clone(value)](#Layout.clone) ⇒ <code>\*</code>
         * [.zero(def)](#Layout.zero) ⇒ <code>\*</code>
 
 <a name="Layout+build"></a>
@@ -18565,6 +18570,18 @@ The folded layout of a class. Cached per class.
 | Param | Type | Description |
 | --- | --- | --- |
 | Class | <code>function</code> | A class, usually an Actor subclass. |
+
+<a name="Layout.clone"></a>
+
+### Layout.clone(value) ⇒ <code>\*</code>
+A detached copy of a typed value: buffers (also inside list entries) are copied, so a
+caller that keeps or changes the original cannot reach stored state.
+
+**Kind**: static method of [<code>Layout</code>](#Layout)  
+
+| Param | Type |
+| --- | --- |
+| value | <code>\*</code> | 
 
 <a name="Layout.zero"></a>
 
@@ -21948,8 +21965,9 @@ Write a [Buffer](Buffer) to all connected peers.
 <a name="Peer+subscribeMarket"></a>
 
 ### peer.subscribeMarket(marketId) ⇒ [<code>Peer</code>](#Peer)
-Opt in to a swap market's public gossip (ads and advisories). Nothing is accepted or relayed
-for a market until it is subscribed.
+Opt in to a swap market's public gossip (ads and advisories). No public body is accepted or
+relayed for a market until it is subscribed. The subscription gates public bodies only: a
+valid direct swap body still emits `swap:message` for a market this peer has not subscribed.
 
 **Kind**: instance method of [<code>Peer</code>](#Peer)  
 
@@ -24114,8 +24132,9 @@ Write a [Buffer](Buffer) to all connected peers.
 <a name="Peer+subscribeMarket"></a>
 
 ### peer.subscribeMarket(marketId) ⇒ [<code>Peer</code>](#Peer)
-Opt in to a swap market's public gossip (ads and advisories). Nothing is accepted or relayed
-for a market until it is subscribed.
+Opt in to a swap market's public gossip (ads and advisories). No public body is accepted or
+relayed for a market until it is subscribed. The subscription gates public bodies only: a
+valid direct swap body still emits `swap:message` for a market this peer has not subscribed.
 
 **Kind**: instance method of [<code>Peer</code>](#Peer)  
 
@@ -28273,6 +28292,296 @@ Opens the [Session](#Session) for interaction.
 Closes the [Session](#Session), preventing further interaction.
 
 **Kind**: instance method of [<code>Session</code>](#Session)  
+<a name="Settlement"></a>
+
+## Settlement
+**Kind**: global class  
+
+* [Settlement](#Settlement)
+    * [new Settlement([settings])](#new_Settlement_new)
+    * _instance_
+        * [.phase](#Settlement+phase) ⇒ <code>string</code>
+        * [.contractId](#Settlement+contractId) ⇒ <code>string</code>
+        * [.htlc](#Settlement+htlc) ⇒ [<code>Htlc</code>](#Htlc)
+        * [.advance(to, [patch])](#Settlement+advance) ⇒ [<code>Settlement</code>](#Settlement)
+        * [.createInvoice(adapters, [opts])](#Settlement+createInvoice) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+        * [.fund(adapters)](#Settlement+fund) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+        * [.recordFunding(funding)](#Settlement+recordFunding) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+        * [.pay(adapters, [opts])](#Settlement+pay) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+        * [.resumePayment(adapters)](#Settlement+resumePayment) ⇒ <code>Promise.&lt;string&gt;</code>
+        * [.checkPaid(adapters)](#Settlement+checkPaid) ⇒ <code>Promise.&lt;boolean&gt;</code>
+        * [.claim(adapters, opts)](#Settlement+claim) ⇒ <code>Promise.&lt;{txid: string}&gt;</code>
+        * [.refund(adapters, opts)](#Settlement+refund) ⇒ <code>Promise.&lt;{txid: string}&gt;</code>
+        * [.coopRequest(adapters, [opts])](#Settlement+coopRequest) ⇒ <code>Promise.&lt;Buffer&gt;</code>
+        * [.coopSign(psbtBytes, privateKey)](#Settlement+coopSign) ⇒ <code>Promise.&lt;Buffer&gt;</code>
+        * [.coopFinish(adapters, psbtBytes, privateKey)](#Settlement+coopFinish) ⇒ <code>Promise.&lt;{txid: string}&gt;</code>
+        * [.observeSpend(adapters, txid, [opts])](#Settlement+observeSpend) ⇒ <code>Promise.&lt;boolean&gt;</code>
+        * [.abort()](#Settlement+abort) ⇒ [<code>Settlement</code>](#Settlement)
+    * _static_
+        * [.quote(opts)](#Settlement.quote) ⇒ <code>Object</code>
+        * [.storePath(contractId)](#Settlement.storePath) ⇒ <code>string</code>
+        * [.load(store, contractId)](#Settlement.load) ⇒ <code>Promise.&lt;(Settlement\|null)&gt;</code>
+
+<a name="new_Settlement_new"></a>
+
+### new Settlement([settings])
+
+| Param | Type | Description |
+| --- | --- | --- |
+| [settings] | <code>Object</code> | Declared property values, plus: |
+| [settings.store] | [<code>Store</code>](#Store) | Fabric Store the settlement and its contract persist to. |
+| [settings.contract] | [<code>Contract</code>](#Contract) | Local contract to update (one is made when absent). |
+
+<a name="Settlement+phase"></a>
+
+### settlement.phase ⇒ <code>string</code>
+**Kind**: instance property of [<code>Settlement</code>](#Settlement)  
+<a name="Settlement+contractId"></a>
+
+### settlement.contractId ⇒ <code>string</code>
+Stable id of this settlement's contract: a tagged hash of the escrow output script, so it is
+fixed by the keys, payment hash and refund lock, and does not change with the phase.
+
+**Kind**: instance property of [<code>Settlement</code>](#Settlement)  
+**Returns**: <code>string</code> - 64 hex characters.  
+<a name="Settlement+htlc"></a>
+
+### settlement.htlc ⇒ [<code>Htlc</code>](#Htlc)
+**Kind**: instance property of [<code>Settlement</code>](#Settlement)  
+**Returns**: [<code>Htlc</code>](#Htlc) - The cooperative escrow for the current keys, hash and lock.  
+<a name="Settlement+advance"></a>
+
+### settlement.advance(to, [patch]) ⇒ [<code>Settlement</code>](#Settlement)
+Move to a phase the table allows, optionally setting properties in the same step.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| to | <code>string</code> | 
+| [patch] | <code>Object</code> | 
+
+<a name="Settlement+createInvoice"></a>
+
+### settlement.createInvoice(adapters, [opts]) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+L1 giver: make the invoice and keep the preimage.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| adapters | <code>Object</code> | 
+| [opts] | <code>Object</code> | 
+| [opts.label] | <code>string</code> | 
+| [opts.description] | <code>string</code> | 
+| [opts.expirySeconds] | <code>number</code> | 
+
+<a name="Settlement+fund"></a>
+
+### settlement.fund(adapters) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+L1 giver: fund the escrow.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| adapters | <code>Object</code> | 
+
+<a name="Settlement+recordFunding"></a>
+
+### settlement.recordFunding(funding) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+L2 giver: record the funding the L1 giver announced (a `SwapFunded` body). [pay](#Settlement+pay)
+checks it against the chain before any payment.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| funding | <code>Object</code> | 
+
+<a name="Settlement+pay"></a>
+
+### settlement.pay(adapters, [opts]) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+L2 giver: check the funded escrow and the invoice, pay, and keep the preimage that comes back.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| adapters | <code>Object</code> |  |
+| [opts] | <code>Object</code> |  |
+| [opts.nodeId] | <code>string</code> | Expected payee node id (hex). |
+| [opts.minConfirmations] | <code>number</code> |  |
+| [opts.minClaimBlocks] | <code>number</code> |  |
+| [opts.secondsPerBlock] | <code>number</code> |  |
+| [opts.marginSeconds] | <code>number</code> |  |
+| [opts.nowSeconds] | <code>number</code> |  |
+
+<a name="Settlement+resumePayment"></a>
+
+### settlement.resumePayment(adapters) ⇒ <code>Promise.&lt;string&gt;</code>
+L2 giver: settle a payment left in `l2Paying` (after a restart or an error from the node) by
+asking the Lightning node how it ended: complete moves to `l2Paid` with the preimage, failed
+or never started moves back to `l1Funded`, and pending stays.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+**Returns**: <code>Promise.&lt;string&gt;</code> - The phase afterwards.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| adapters | <code>Object</code> | `lightning.paymentStatus(paymentHashHex)` resolves `{ status: 'complete'|'pending'|'failed'|'none', preimage }`. |
+
+<a name="Settlement+checkPaid"></a>
+
+### settlement.checkPaid(adapters) ⇒ <code>Promise.&lt;boolean&gt;</code>
+L1 giver: note that the invoice was paid.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| adapters | <code>Object</code> | 
+
+<a name="Settlement+claim"></a>
+
+### settlement.claim(adapters, opts) ⇒ <code>Promise.&lt;{txid: string}&gt;</code>
+L2 giver: claim the escrow with the preimage and the claim key.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| adapters | <code>Object</code> | 
+| opts | <code>Object</code> | 
+| opts.privateKey | <code>Buffer</code> | 
+| [opts.destinationAddress] | <code>string</code> | 
+| [opts.feeSats] | <code>number</code> | 
+
+<a name="Settlement+refund"></a>
+
+### settlement.refund(adapters, opts) ⇒ <code>Promise.&lt;{txid: string}&gt;</code>
+L1 giver: take the funds back once the refund lock height is reached.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| adapters | <code>Object</code> | 
+| opts | <code>Object</code> | 
+| opts.privateKey | <code>Buffer</code> | 
+| [opts.destinationAddress] | <code>string</code> | 
+| [opts.feeSats] | <code>number</code> | 
+
+<a name="Settlement+coopRequest"></a>
+
+### settlement.coopRequest(adapters, [opts]) ⇒ <code>Promise.&lt;Buffer&gt;</code>
+L1 giver: build a cooperative refund PSBT for the L2 giver to sign. Signatures only change
+hands.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+**Returns**: <code>Promise.&lt;Buffer&gt;</code> - Unsigned PSBT bytes (the body of a `SwapCoop`).  
+
+| Param | Type |
+| --- | --- |
+| adapters | <code>Object</code> | 
+| [opts] | <code>Object</code> | 
+| [opts.destinationAddress] | <code>string</code> | 
+| [opts.feeSats] | <code>number</code> | 
+
+<a name="Settlement+coopSign"></a>
+
+### settlement.coopSign(psbtBytes, privateKey) ⇒ <code>Promise.&lt;Buffer&gt;</code>
+L2 giver: sign a cooperative refund. Refused once a payment has started (`l2Paying`). The
+settlement enters `coopSigned` and saves it before the signature is returned, so this side
+can never pay afterwards, even after a restart: the signature cannot be taken back. When the
+save fails, the signature is not returned.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+**Returns**: <code>Promise.&lt;Buffer&gt;</code> - PSBT bytes carrying this signature.  
+
+| Param | Type |
+| --- | --- |
+| psbtBytes | <code>Buffer</code> | 
+| privateKey | <code>Buffer</code> | 
+
+<a name="Settlement+coopFinish"></a>
+
+### settlement.coopFinish(adapters, psbtBytes, privateKey) ⇒ <code>Promise.&lt;{txid: string}&gt;</code>
+L1 giver: add the second signature, finalize and broadcast.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| adapters | <code>Object</code> |  |
+| psbtBytes | <code>Buffer</code> | PSBT carrying the L2 giver's signature. |
+| privateKey | <code>Buffer</code> |  |
+
+<a name="Settlement+observeSpend"></a>
+
+### settlement.observeSpend(adapters, txid, [opts]) ⇒ <code>Promise.&lt;boolean&gt;</code>
+Either side: record a confirmed spend of the escrow that this actor did not broadcast, or
+whose local update was lost. The spend must use the recorded funding outpoint; the leaf it
+used decides the phase: the claim leaf gives `l1Claimed` (and the preimage it reveals), the
+refund leaf `refunded`, the cooperative leaf `closed`. Nothing is broadcast.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+**Returns**: <code>Promise.&lt;boolean&gt;</code> - `true` when the phase moved, `false` when this spend was already recorded.  
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| adapters | <code>Object</code> |  |  |
+| txid | <code>string</code> |  | Spend transaction id (hex). |
+| [opts] | <code>Object</code> |  |  |
+| [opts.minConfirmations] | <code>number</code> | <code>1</code> |  |
+
+<a name="Settlement+abort"></a>
+
+### settlement.abort() ⇒ [<code>Settlement</code>](#Settlement)
+Either side: mark the swap aborted before any funds are at risk.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+<a name="Settlement.quote"></a>
+
+### Settlement.quote(opts) ⇒ <code>Object</code>
+[Swap.quote](Swap.quote) in the typed values a Settlement holds: the amounts for filling
+`amountSats` of L1, with the maker's fee reaching the maker.
+
+**Kind**: static method of [<code>Settlement</code>](#Settlement)  
+**Returns**: <code>Object</code> - `{ l1Sats, l2Msat }` as bigint.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> |  |
+| opts.side | <code>string</code> | `ask` or `bid`. |
+| opts.premiumPpm | <code>number</code> |  |
+| [opts.feeSats] | <code>bigint</code> |  |
+| opts.amountSats | <code>bigint</code> |  |
+
+<a name="Settlement.storePath"></a>
+
+### Settlement.storePath(contractId) ⇒ <code>string</code>
+Store key of a settlement's record.
+
+**Kind**: static method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| contractId | <code>string</code> | 
+
+<a name="Settlement.load"></a>
+
+### Settlement.load(store, contractId) ⇒ <code>Promise.&lt;(Settlement\|null)&gt;</code>
+Read a settlement saved by its steps, with its local contract.
+
+**Kind**: static method of [<code>Settlement</code>](#Settlement)  
+**Returns**: <code>Promise.&lt;(Settlement\|null)&gt;</code> - `null` when nothing is stored under that id.  
+
+| Param | Type |
+| --- | --- |
+| store | [<code>Store</code>](#Store) | 
+| contractId | <code>string</code> | 
+
 <a name="SetupTui"></a>
 
 ## SetupTui
@@ -30223,7 +30532,7 @@ fund, claim, or refund its HTLC.
 Lightning adapter over `services/lightning` (Core Lightning).
 
 **Kind**: static method of [<code>Swap</code>](#Swap)  
-**Returns**: <code>Object</code> - `{ createInvoice, decodeInvoice, pay, isInvoicePaid }`  
+**Returns**: <code>Object</code> - `{ createInvoice, decodeInvoice, pay, isInvoicePaid, paymentStatus }`  
 
 | Param | Type | Description |
 | --- | --- | --- |
