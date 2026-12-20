@@ -461,7 +461,7 @@ function resolveKeyList (keysRef, keySets, publisher) {
  * @param {string} [opts.publisher] soft-tier key when softMode=publisher
  * @param {number} [opts.csvBlocks=144] degradation window (BIP68 relative)
  * @param {string} [opts.network]
- * @param {string} [opts.softMode] `publisher` | `reduced` (default `reduced` on mainnet, `publisher` elsewhere)
+ * @param {string} [opts.softMode] `publisher` or `reduced` (default `reduced` on mainnet, `publisher` elsewhere)
  * @param {number} [opts.softThreshold] when softMode=reduced (default k on mainnet, ceil(k/2) elsewhere)
  * @param {boolean} [opts.allowPublisherSoftTier] accept a publisher-only soft tier on mainnet
  * @param {object} [opts.hashlock] optional L1 hashlock leaf (`commitmentHex` / `runCommitmentHex`)
@@ -495,7 +495,10 @@ function synthesizeDefaultLadder (opts = {}) {
   // `csvBlocks` after it confirms. On mainnet the default keeps the full
   // threshold there, and a publisher-only tier (one key for k-of-n coins)
   // must be asked for by name.
-  const mainnet = isMainnetNetwork(network);
+  // Judge by the chain the address is built for: any name that
+  // `networkForFabricName` maps to Bitcoin mainnet (an alias such as
+  // `test`, or an unknown name) gets the mainnet rule.
+  const mainnet = isMainnetNetwork(network) || networkForFabricName(network) === networks.bitcoin;
   const softMode = String(opts.softMode || (mainnet ? 'reduced' : 'publisher')).toLowerCase();
   const reducedSoft = softMode === 'reduced' || softMode === 'threshold';
   if (mainnet && !reducedSoft && threshold > 1 && opts.allowPublisherSoftTier !== true) {
@@ -1978,6 +1981,10 @@ function buildFederationVaultFromPolicy (opts = {}) {
           ? Number(soft.after.blocks)
           : (csvBlocks != null ? Number(csvBlocks) : DEFAULT_CSV_BLOCKS),
         softMode: builtSoftMode,
+        // Keep the opt-in so the summary rebuilds the same vault.
+        ...(opts.allowPublisherSoftTier === true && builtSoftMode === 'publisher' && thr > 1
+          ? { allowPublisherSoftTier: true }
+          : {}),
         network,
         internalKeyMode: built.internalPubkeyHex === TAPROOT_INTERNAL_NUMS.toString('hex')
           ? 'nums'

@@ -298,6 +298,15 @@ describe('@fabric/core Peer adversarial hardening', function () {
     assert.strictEqual(offer().refundLocktimeHeight, 2000 + Htlc.minimumLockBlocks(), 'never below the claim minimum');
   });
 
+  it('_sellerHtlcLock treats a missing tip as unknown, not height 0', function () {
+    for (const missing of [null, undefined, '']) {
+      const regtest = offlinePeer({ inventoryHtlcLocktimeHeight: 500, tipHeight: () => missing, network: 'regtest' });
+      assert.strictEqual(regtest._sellerHtlcLock(), 500, 'falls back to the fixed height');
+      const mainnet = offlinePeer({ inventoryHtlcLocktimeHeight: 900000, tipHeight: () => missing, network: 'mainnet' });
+      assert.strictEqual(mainnet._sellerHtlcLock(), null);
+    }
+  });
+
   it('_attachHtlcOfferToItem refuses a fixed lock on mainnet', function () {
     const peer = offlinePeer({ inventoryHtlcLocktimeHeight: 900000, network: 'mainnet' });
     const buyerHex = new Key().public.encodeCompressed('hex');

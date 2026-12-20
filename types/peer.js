@@ -3943,6 +3943,12 @@ class Peer extends Service {
           break;
         }
         const isPublic = Message.SWAP_BODIES.PUBLIC.includes(opcode);
+        // A directed body must come straight from its author's connection: one peeled from a
+        // P2P_FORWARD or unwrapped from a P2P_RELAY reached us through another peer.
+        if (!isPublic && (!delivery.allowTcpOriginSideEffects || (Number(opts.relayDepth) || 0) > 0)) {
+          this.emit('warning', `[FABRIC:PEER] ${message.type} rejected: directed swap body not delivered by its author`);
+          break;
+        }
         // Directed bodies keep signer continuity: the pin check above ties the AMP signer to the
         // connection, so the body's author must be that same key.
         if (!isPublic && swapFields.author.toString('hex') !== normalizePeerPubkeyHex(signerPubkeyHex)) {
@@ -7103,8 +7109,10 @@ class Peer extends Service {
     let tip = null;
     if (typeof this.settings.tipHeight === 'function') {
       try {
-        const t = Number(this.settings.tipHeight());
-        if (Number.isFinite(t) && t >= 0) tip = Math.floor(t);
+        const raw = this.settings.tipHeight();
+        // A missing tip (null, '') is unknown, not height 0.
+        const t = (raw == null || raw === '') ? NaN : Number(raw);
+        if (Number.isFinite(t) && t > 0) tip = Math.floor(t);
       } catch (_) { /* tip unknown */ }
     }
     if (tip != null) {

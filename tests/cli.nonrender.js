@@ -60,6 +60,18 @@ describe('@fabric/core/types/cli (non-render guards)', function () {
     assert.strictEqual(messages.length, 1);
   });
 
+  it('keeps a wallet-observed refund refunding until it confirms', async function () {
+    const cli = Object.create(CLI.prototype);
+    cli._appendMessage = () => {};
+    const session = { status: 'refunding', settlementId: 's1', refundTxid: null };
+    cli.purchaseSessions = new Map([['s1', session]]);
+    await cli._handleWalletHtlcRefund({ settlementId: 's1', txid: 'ab'.repeat(32), height: null });
+    assert.strictEqual(session.status, 'refunding');
+    assert.strictEqual(session.refundTxid, 'ab'.repeat(32));
+    await cli._handleWalletHtlcRefund({ settlementId: 's1', txid: 'ab'.repeat(32), height: 210 });
+    assert.strictEqual(session.status, 'refunded');
+  });
+
   it('reads a handshake timeout without a backtracking match', function () {
     const cli = Object.create(CLI.prototype);
     cli._hasDialOutcome = () => false;

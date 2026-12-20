@@ -184,7 +184,16 @@ describe('types/settlement', function () {
     await assert.rejects(() => ctx.l2.pay(ctx.a2), /not allowed in phase coopSigned/);
     const again = await ctx.l2.coopSign(psbt, ctx.l2Priv);
     assert.ok(Buffer.isBuffer(again), 'the same close can be signed again');
-    const other = await ctx.l1.coopRequest(ctx.a1, { feeSats: 600 });
+    // A retry returns the request already made, whatever the new options.
+    const retry = await ctx.l1.coopRequest(ctx.a1, { feeSats: 600 });
+    assert.ok(retry.equals(psbt));
+    const funding = await ctx.a1.bitcoin.getTransaction(ctx.l1.property('fundingTxid').toString('hex'));
+    const other = ctx.l1.htlc.prepareCoop({
+      fundedTxHex: funding.txHex,
+      fundingVout: ctx.l1.property('fundingVout'),
+      destinationAddress: await ctx.a1.bitcoin.getNewAddress(),
+      feeSats: 600
+    }).psbt.toBuffer();
     await assert.rejects(() => ctx.l2.coopSign(other, ctx.l2Priv), /a different cooperative close was already signed/);
   });
 
@@ -314,7 +323,7 @@ describe('types/settlement persistence', function () {
     assert.ok(/^[0-9a-f]{64}$/.test(id));
     assert.strictEqual(ctx.l1.contractId, ctx.l2.contractId);
     const events = ctx.l1.contract._state.content.events.map((e) => e.type);
-    assert.deepStrictEqual(events, ['fundingSent', 'funded']);
+    assert.deepStrictEqual(events, ['fundingAttempt', 'fundingSent', 'funded']);
     assert.strictEqual(ctx.l1.contract._state.content.settlement.phase, 'l1Funded');
 
     const record = await store.get(Settlement.storePath(id));
@@ -602,16 +611,168 @@ describe('types/settlement review round 3', function () {
   it('refuses to resume a payment while the live call can still send it', async function () {
     const ctx = pair();
     await fundAndShare(ctx);
+    // Gate the required paymentStarted write; signal once it has begun.
     let release;
+    let started;
+    const saving = new Promise((resolve) => { started = resolve; });
+    const records = new Map();
+    ctx.l2.store = {
+      get: async (k) => records.get(k),
+      set: async (k, v) => {
+        const events = v.contract.events;
+        if (events[events.length - 1].type === 'paymentStarted' && !release) {
+          await new Promise((resolve) => { release = resolve; started(); });
+        }
+        records.set(k, v);
+      }
+    };
+    let payCalls = 0;
     const pay = ctx.a2.lightning.pay;
-    ctx.a2.lightning.pay = async (b) => { await new Promise((resolve) => { release = resolve; }); return pay(b); };
+    ctx.a2.lightning.pay = async (b) => { payCalls++; return pay(b); };
     const paying = ctx.l2.pay(ctx.a2);
-    while (ctx.l2.phase !== 'l2Paying') await new Promise((resolve) => setImmediate(resolve));
-    await assert.rejects(() => ctx.l2.resumePayment(ctx.a2), /payment call is still under way/);
-    while (!release) await new Promise((resolve) => setImmediate(resolve));
-    release();
+    try {
+      await saving;
+      await assert.rejects(() => ctx.l2.resumePayment(ctx.a2), /payment call is still under way/);
+      assert.strictEqual(payCalls, 0);
+    } finally {
+      if (release) release();
+    }
     await paying;
+    assert.strictEqual(payCalls, 1);
     assert.strictEqual(ctx.l2.phase, 'l2Paid');
+  });
+
+  it('runs one payment recovery at a time and drops a stale answer', async function () {
+    const ctx = pair();
+    await fundAndShare(ctx);
+    ctx.a2.lightning.pay = async () => { throw new Error('node timeout'); };
+    await assert.rejects(() => ctx.l2.pay(ctx.a2), /node timeout/);
+    assert.strictEqual(ctx.l2.phase, 'l2Paying');
+    let answer;
+    ctx.a2.lightning.paymentStatus = () => new Promise((resolve) => { answer = resolve; });
+    const first = ctx.l2.resumePayment(ctx.a2);
+    await assert.rejects(() => ctx.l2.resumePayment(ctx.a2), /recovery is already under way/);
+    // A newer attempt (as after a restart that retried) makes the pending answer stale.
+    ctx.l2._paymentAttempt += 1;
+    answer({ status: 'failed', preimage: null });
+    assert.strictEqual(await first, 'l2Paying');
+    assert.strictEqual(ctx.l2.phase, 'l2Paying');
+  });
+
+  it('checks the claim margin again after the paymentStarted save', async function () {
+    const ctx = pair();
+    await fundAndShare(ctx);
+    const records = new Map();
+    ctx.l2.store = {
+      get: async (k) => records.get(k),
+      set: async (k, v) => {
+        const events = v.contract.events;
+        // Blocks arrive while the save is under way.
+        if (events[events.length - 1].type === 'paymentStarted') ctx.chain.height = ctx.l2.property('refundLockHeight') - 3;
+        records.set(k, v);
+      }
+    };
+    let payCalls = 0;
+    ctx.a2.lightning.pay = async () => { payCalls++; return {}; };
+    await assert.rejects(() => ctx.l2.pay(ctx.a2), /refund lock too close/);
+    assert.strictEqual(payCalls, 0);
+    assert.strictEqual(ctx.l2.phase, 'l1Funded');
+  });
+
+  it('never sends a funding again while an earlier send has an unknown outcome', async function () {
+    const ctx = pair();
+    await ctx.l1.createInvoice(ctx.a1);
+    const fundAddress = ctx.a1.bitcoin.fundAddress;
+    let sends = 0;
+    let lost;
+    ctx.a1.bitcoin.fundAddress = async (address, sats) => {
+      sends++;
+      lost = await fundAddress(address, sats);
+      throw new Error('sendtoaddress timed out');
+    };
+    await assert.rejects(() => ctx.l1.fund(ctx.a1), /timed out/);
+    await assert.rejects(() => ctx.l1.fund(ctx.a1), /unknown outcome/);
+    await assert.rejects(() => ctx.l1.createInvoice(ctx.a1), /funding has started/);
+    assert.throws(() => ctx.l1.abort(), /outcome is unknown/);
+    assert.strictEqual(sends, 1);
+    // The wallet shows the send: fund resumes from it and sends nothing.
+    ctx.a1.bitcoin.findFunding = async () => ({ txid: lost.txid });
+    await ctx.l1.fund(ctx.a1);
+    assert.strictEqual(sends, 1);
+    assert.strictEqual(ctx.l1.phase, 'l1Funded');
+    assert.strictEqual(ctx.l1.property('fundingTxid').toString('hex'), lost.txid);
+  });
+
+  it('sends again only when the earlier send is shown not to have happened', async function () {
+    const ctx = pair();
+    await ctx.l1.createInvoice(ctx.a1);
+    const fundAddress = ctx.a1.bitcoin.fundAddress;
+    ctx.a1.bitcoin.fundAddress = async () => { throw new Error('connection refused'); };
+    await assert.rejects(() => ctx.l1.fund(ctx.a1), /connection refused/);
+    ctx.a1.bitcoin.fundAddress = fundAddress;
+    await ctx.l1.fund(ctx.a1, { notSent: true });
+    assert.strictEqual(ctx.l1.phase, 'l1Funded');
+
+    const other = pair();
+    await other.l1.createInvoice(other.a1);
+    const realFund = other.a1.bitcoin.fundAddress;
+    other.a1.bitcoin.fundAddress = async () => { throw Object.assign(new Error('insufficient funds'), { notSent: true }); };
+    await assert.rejects(() => other.l1.fund(other.a1), /insufficient funds/);
+    other.a1.bitcoin.fundAddress = realFund;
+    await other.l1.fund(other.a1);
+    assert.strictEqual(other.l1.phase, 'l1Funded');
+  });
+
+  it('keeps an unknown funding outcome across a restart', async function () {
+    const ctx = pair();
+    const store = new Store({ persistent: false });
+    ctx.l1.store = store;
+    await ctx.l1.createInvoice(ctx.a1);
+    ctx.a1.bitcoin.fundAddress = async () => { throw new Error('timed out'); };
+    await assert.rejects(() => ctx.l1.fund(ctx.a1), /timed out/);
+    const restarted = await Settlement.load(store, ctx.l1.contractId);
+    await assert.rejects(() => restarted.fund(ctx.a1), /unknown outcome/);
+    // The wallet has no send to the escrow: one new send.
+    ctx.a1.bitcoin.findFunding = async () => null;
+    ctx.a1.bitcoin.fundAddress = ctx.chain.adapter().fundAddress;
+    await restarted.fund(ctx.a1);
+    assert.strictEqual(restarted.phase, 'l1Funded');
+  });
+
+  it('saves the cooperative request before releasing it, and returns it unchanged on retry', async function () {
+    const ctx = pair();
+    await fundAndShare(ctx);
+    const records = new Map();
+    let failWrites = true;
+    ctx.l1.store = {
+      get: async (k) => records.get(k),
+      set: async (k, v) => { if (failWrites) throw new Error('disk full'); records.set(k, v); }
+    };
+    await assert.rejects(() => ctx.l1.coopRequest(ctx.a1, { feeSats: 500 }), /disk full/);
+    assert.ok(ctx.l1.property('coopTxid').equals(Buffer.alloc(32)), 'a failed save leaves no request');
+    failWrites = false;
+    const psbt = await ctx.l1.coopRequest(ctx.a1, { feeSats: 500 });
+    const again = await ctx.l1.coopRequest(ctx.a1, { feeSats: 900 });
+    assert.ok(again.equals(psbt));
+    const signed = await ctx.l2.coopSign(psbt, ctx.l2Priv);
+    // After a restart the saved request still matches the L2 giver's response.
+    const restarted = await Settlement.load(ctx.l1.store, ctx.l1.contractId);
+    assert.ok((await restarted.coopRequest(ctx.a1)).equals(psbt));
+    await restarted.coopFinish(ctx.a1, signed, ctx.l1Priv);
+    assert.strictEqual(restarted.phase, 'closed');
+  });
+
+  it('reports a closed Store as not durable and takes a custom store at its word', async function () {
+    assert.strictEqual(Settlement.isDurableStore({ get () {}, set () {}, settings: {} }), true);
+    assert.strictEqual(Settlement.isDurableStore({ get () {}, set () {} }), true);
+    assert.strictEqual(Settlement.isDurableStore(new Store({ persistent: false })), true);
+    const dir = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'settlement-store-'));
+    const store = new Store({ path: dir, strict: true });
+    await store.open();
+    assert.strictEqual(Settlement.isDurableStore(store), true);
+    await store.close();
+    assert.strictEqual(Settlement.isDurableStore(store), false);
+    assert.strictEqual(Settlement.isDurableStore(new Store({ path: dir })), false, 'non-strict');
   });
 
   it('returns false for an overlapping observation of the same spend', async function () {

@@ -216,17 +216,22 @@ class Settlement extends Actor {
   /**
    * Whether a Store can acknowledge a save that guards an irreversible step: a Fabric
    * {@link Store} that is open and `strict` (a failed write rejects), or one that is not
-   * persistent at all (nothing on disk to lose). Other `{ get, set }` stores are taken at their
-   * word: their `set` must reject when a write fails.
+   * persistent at all (nothing on disk to lose). A closed Store is not durable. Any other
+   * `{ get, set }` store, with or without a `settings` object, is taken at its word: its `set`
+   * must reject when a write fails. A Fabric Store is told apart by a `db` handle or a
+   * `strict` / `persistent` setting.
    * @param {Object} store
    * @returns {boolean}
    */
   static isDurableStore (store) {
     if (!store) return false;
-    const settings = store.settings;
-    if (!settings || typeof settings !== 'object') return true;
+    const settings = store.settings && typeof store.settings === 'object' ? store.settings : {};
+    const fabricStore = 'db' in store || 'strict' in settings || 'persistent' in settings;
+    if (!fabricStore) return true;
     if (settings.persistent === false) return true;
-    return settings.strict === true && !!store.db;
+    if (settings.strict !== true || !store.db) return false;
+    const status = store.db.status || store.db._status;
+    return status === 'open' || status === 'opening';
   }
 
   /**
@@ -317,7 +322,28 @@ class Settlement extends Actor {
 
   /** @private */
   _refuseOnceFunding () {
-    if (this._funding || !this.property('fundingTxid').equals(ZERO32)) fail('funding has started; the escrow terms are fixed');
+    if (this._funding || this._fundingUnresolved() || !this.property('fundingTxid').equals(ZERO32)) {
+      fail('funding has started; the escrow terms are fixed');
+    }
+  }
+
+  /**
+   * Whether a funding send was started and its outcome is not known: no txid came back, and the
+   * adapter did not say the send failed before it happened. Read from this process, or after a
+   * restart from the saved contract events.
+   * @private
+   * @returns {boolean}
+   */
+  _fundingUnresolved () {
+    if (!this.property('fundingTxid').equals(ZERO32)) return false;
+    if (this._fundingAttempt) return true;
+    const events = (this.contract && this.contract._state.content && this.contract._state.content.events) || [];
+    for (let i = events.length - 1; i >= 0; i--) {
+      const type = events[i] && events[i].type;
+      if (type === 'fundingAttempt') return true;
+      if (type === 'fundingNotSent' || type === 'fundingSent' || type === 'funded') return false;
+    }
+    return false;
   }
 
   _need (role, phases) {
@@ -371,10 +397,18 @@ class Settlement extends Actor {
 
   /**
    * L1 giver: fund the escrow.
+   *
+   * A send whose outcome is unknown (the adapter threw without `error.notSent`, or the process
+   * stopped before a txid came back) is never repeated blindly. The next call asks
+   * `bitcoin.findFunding(address, amountSats)` (resolves `{ txid, txHex? }` for a wallet send to
+   * the escrow, or `null` when the wallet has none) and resumes from a send it finds. With no
+   * `findFunding`, pass `opts.notSent: true` once the wallet shows the first send never happened.
    * @param {{ bitcoin: Object }} adapters
+   * @param {Object} [opts]
+   * @param {boolean} [opts.notSent] the operator checked: the earlier send did not happen
    * @returns {Promise<Settlement>}
    */
-  async fund (adapters) {
+  async fund (adapters, opts = {}) {
     this._need('l1Giver', ['accepted', 'prepaid']);
     // Reserved before the first await: a second call or an abort cannot overlap a send.
     if (this._funding) fail('funding is already under way');
@@ -382,15 +416,48 @@ class Settlement extends Actor {
     this._funding = true;
     try {
       const escrow = this.htlc;
+      const sats = safeNumber(this.property('l1Sats'), 'l1Sats');
       let txid = this.property('fundingTxid');
       let txHex = null;
+      if (txid.equals(ZERO32) && this._fundingUnresolved()) {
+        const finder = adapters.bitcoin && typeof adapters.bitcoin.findFunding === 'function'
+          ? adapters.bitcoin.findFunding.bind(adapters.bitcoin)
+          : null;
+        const found = finder ? await finder(escrow.address, sats) : undefined;
+        const foundTxid = String((found && found.txid) || '');
+        if (/^[0-9a-f]{64}$/i.test(foundTxid)) {
+          txid = Buffer.from(foundTxid, 'hex');
+          this.assign('fundingTxid', txid);
+          this._fundingAttempt = false;
+          await this._save('fundingSent', { txid: foundTxid.toLowerCase(), recovered: true });
+          txHex = (found && found.txHex) || null;
+        } else if (found === null || opts.notSent === true) {
+          this._fundingAttempt = false;
+          await this._save('fundingNotSent', { checkedBy: found === null ? 'findFunding' : 'operator' });
+        } else {
+          fail('an earlier funding send has an unknown outcome; check the wallet and pass { notSent: true } only if it never happened');
+        }
+      }
       if (txid.equals(ZERO32)) {
-        const sent = await adapters.bitcoin.fundAddress(escrow.address, safeNumber(this.property('l1Sats'), 'l1Sats'));
+        // Marked before the send: a lost answer must not lead to a second send.
+        this._fundingAttempt = true;
+        await this._save('fundingAttempt', { address: escrow.address, sats });
+        let sent;
+        try {
+          sent = await adapters.bitcoin.fundAddress(escrow.address, sats);
+        } catch (error) {
+          if (error && error.notSent === true) {
+            this._fundingAttempt = false;
+            await this._save('fundingNotSent', { checkedBy: 'adapter' });
+          }
+          throw error;
+        }
         const sentTxid = String((sent && sent.txid) || '');
         if (!/^[0-9a-f]{64}$/i.test(sentTxid)) fail('funding returned no transaction id');
         txid = Buffer.from(sentTxid, 'hex');
         // Keep the receipt before any lookup: a retry resumes here and never sends again.
         this.assign('fundingTxid', txid);
+        this._fundingAttempt = false;
         await this._save('fundingSent', { txid: sentTxid.toLowerCase() });
         txHex = sent.txHex || null;
       }
@@ -469,11 +536,24 @@ class Settlement extends Actor {
     this._need('l2Giver', ['l1Funded']);
     this.advance('l2Paying');
     // Held from before the save until the node answers: recovery must not reopen l1Funded while
-    // this call can still send the payment.
+    // this call can still send the payment. Each attempt has its own number, so a recovery
+    // result for an earlier attempt is never applied to this one.
     this._paymentLive = true;
+    this._paymentAttempt = (this._paymentAttempt || 0) + 1;
     let paid;
     try {
       await this._save('paymentStarted', {}, { required: true });
+      if (this.phase !== 'l2Paying') fail(`the payment attempt was taken over (phase ${this.phase})`);
+      // A block may have come during the save: check the claim margin again before paying.
+      const minClaimBlocks = opts.minClaimBlocks != null ? Number(opts.minClaimBlocks) : Swap.DEFAULT_MIN_CLAIM_BLOCKS;
+      const tipNow = Number(await adapters.bitcoin.getTipHeight());
+      if (!Number.isFinite(tipNow) || this.property('refundLockHeight') - tipNow < minClaimBlocks) {
+        if (this.phase === 'l2Paying') {
+          this.advance('l1Funded');
+          await this._save('paymentFailed', { status: 'none', reason: 'claim margin' });
+        }
+        fail('refund lock too close to claim safely');
+      }
       if (this.phase !== 'l2Paying') fail(`the payment attempt was taken over (phase ${this.phase})`);
       try {
         paid = await adapters.lightning.pay(this.property('invoice'));
@@ -503,7 +583,18 @@ class Settlement extends Actor {
   async resumePayment (adapters) {
     this._need('l2Giver', ['l2Paying']);
     if (this._paymentLive) fail('a payment call is still under way');
-    const result = await adapters.lightning.paymentStatus(this.property('paymentHash').toString('hex'));
+    // One recovery at a time, bound to the attempt it asked about.
+    if (this._resuming) fail('a payment recovery is already under way');
+    this._resuming = true;
+    const attempt = this._paymentAttempt || 0;
+    let result;
+    try {
+      result = await adapters.lightning.paymentStatus(this.property('paymentHash').toString('hex'));
+    } finally {
+      this._resuming = false;
+    }
+    // A newer attempt started (or this one moved on) while the node answered: the answer is stale.
+    if (this._paymentLive || (this._paymentAttempt || 0) !== attempt || this.phase !== 'l2Paying') return this.phase;
     const status = result && result.status;
     if (status === 'complete') {
       const preimage = this._checkedPreimage(result.preimage);
@@ -606,13 +697,49 @@ class Settlement extends Actor {
    */
   async coopRequest (adapters, opts = {}) {
     this._need('l1Giver', ['l1Funded']);
+    // Once a request may have reached the L2 giver it is the only close either side will finish:
+    // a retry returns the same PSBT (the L2 giver signs one close only).
+    const requested = this.property('coopTxid');
+    if (!requested.equals(ZERO32)) {
+      const kept = this._keptCoopRequest();
+      if (kept) return kept;
+    }
     const fundedTx = await this._fundedTxHex(adapters);
     const destinationAddress = opts.destinationAddress || await adapters.bitcoin.getNewAddress();
     const bundle = this.htlc.prepareCoop({ fundedTxHex: fundedTx, fundingVout: this.property('fundingVout'), destinationAddress, feeSats: opts.feeSats });
+    const txid = unsignedTxid(bundle.psbt);
+    if (!requested.equals(ZERO32) && requested.toString('hex') !== txid) {
+      fail('a cooperative close was already requested and its PSBT is not kept; rebuild it with the same destination and fee, or wait for the refund lock');
+    }
+    const bytes = Buffer.from(bundle.psbt.toBuffer());
     // The close this side will finish: coopFinish refuses any other destination or amount.
-    this.assign('coopTxid', Buffer.from(unsignedTxid(bundle.psbt), 'hex'));
-    await this._save('coopRequested', { txid: unsignedTxid(bundle.psbt) });
-    return Buffer.from(bundle.psbt.toBuffer());
+    // Saved (with the PSBT) before it is returned: after a restart the response still matches.
+    const content = this._contract()._state.content;
+    const previous = content.coopRequest;
+    this.assign('coopTxid', Buffer.from(txid, 'hex'));
+    content.coopRequest = { txid, psbtHex: bytes.toString('hex') };
+    try {
+      await this._save('coopRequested', { txid }, { required: true });
+    } catch (error) {
+      this.assign('coopTxid', requested);
+      if (previous) content.coopRequest = previous;
+      else delete content.coopRequest;
+      throw error;
+    }
+    return bytes;
+  }
+
+  /**
+   * The cooperative request already made, as saved with its txid.
+   * @private
+   * @returns {(Buffer|null)}
+   */
+  _keptCoopRequest () {
+    const content = this.contract && this.contract._state.content;
+    const kept = content && content.coopRequest;
+    if (!kept || typeof kept.psbtHex !== 'string') return null;
+    if (kept.txid !== this.property('coopTxid').toString('hex')) return null;
+    return Buffer.from(kept.psbtHex, 'hex');
   }
 
   /**
@@ -727,7 +854,9 @@ class Settlement extends Actor {
    * @returns {Settlement}
    */
   abort () {
-    if (this._funding || !this.property('fundingTxid').equals(ZERO32)) fail('funding was sent; the escrow can only be refunded');
+    if (this._funding || this._fundingUnresolved() || !this.property('fundingTxid').equals(ZERO32)) {
+      fail('funding was sent (or its outcome is unknown); the escrow can only be refunded');
+    }
     return this.advance('aborted');
   }
 

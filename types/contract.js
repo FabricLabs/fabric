@@ -1192,6 +1192,10 @@ class Contract extends Service {
         threshold,
         csvBlocks: resolvedCsv,
         softMode: builtSoftMode,
+        // Keep the opt-in so the summary rebuilds the same vault.
+        ...(policyInput.allowPublisherSoftTier === true && builtSoftMode === 'publisher' && threshold > 1
+          ? { allowPublisherSoftTier: true }
+          : {}),
         network: built.network,
         // Effective mode (one-validator musig2 still builds NUMS).
         internalKeyMode: built.internalPubkeyHex === Policy.TAPROOT_INTERNAL_NUMS.toString('hex')

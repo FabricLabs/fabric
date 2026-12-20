@@ -256,6 +256,29 @@ describe('types/swap', function () {
     assert.strictEqual(ctx.maker.status, 'refunded');
   });
 
+  it('observeSpend reads the escrow input when the funding change is spent first', async function () {
+    const ctx = setup('ask');
+    await negotiate(ctx);
+    const funded = await ctx.maker.fund();
+    ctx.chain.mine(1);
+    await ctx.taker.applyFunded(funded);
+    await ctx.taker.payInvoice();
+    ctx.chain.mine(144);
+    await ctx.maker.refund();
+    const tx = bitcoin.Transaction.fromHex(ctx.chain.broadcasts[ctx.chain.broadcasts.length - 1]);
+    const escrowIn = tx.ins[0];
+    // A second input on the same funding txid (its change), placed first.
+    tx.ins.unshift({
+      hash: Buffer.from(escrowIn.hash),
+      index: funded.vout === 0 ? 1 : 0,
+      script: Buffer.alloc(0),
+      sequence: 0xffffffff,
+      witness: [Buffer.alloc(64, 1), Buffer.from('51', 'hex'), Buffer.from('c0' + '00'.repeat(32), 'hex')]
+    });
+    assert.strictEqual(ctx.taker.observeSpend(tx.toHex()), true);
+    assert.strictEqual(ctx.taker.status, 'refunded');
+  });
+
   it('observeSpend records the counterparty claim on the L1 side', async function () {
     const ctx = setup('ask');
     await negotiate(ctx);

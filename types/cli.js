@@ -1707,10 +1707,12 @@ class CLI extends FabricShell {
   async _handleWalletHtlcRefund (ev) {
     if (!ev || !ev.settlementId) return;
     const session = findSession(this.purchaseSessions, ev.settlementId);
-    if (!session || session.status === 'complete') return;
-    session.status = 'refunded';
+    if (!session || session.status === 'complete' || session.status === 'refunded') return;
     session.refundTxid = ev.txid || session.refundTxid;
-    this._appendMessage(`HTLC refund observed for ${session.settlementId}: ${ev.txid}`);
+    // Seen in a block: it confirmed. Seen in the mempool: `refunding` until
+    // /refund finds it confirmed (or rebuilds one that was dropped or replaced).
+    session.status = ev.height != null ? 'refunded' : 'refunding';
+    this._appendMessage(`HTLC refund observed for ${session.settlementId}: ${ev.txid}${ev.height != null ? ` (block ${ev.height})` : ' (unconfirmed)'}`);
   }
 
   /**

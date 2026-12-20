@@ -193,8 +193,10 @@ function readSessionFrame (frame, expect) {
  * ```js
  * const session = new ChannelSession({ key, localFingerprint, remoteFingerprint });
  * channel.send(session.start());
- * channel.onmessage = (bytes) => {
- *   const step = session.receive(bytes);
+ * channel.binaryType = 'arraybuffer';
+ * channel.onmessage = (event) => {
+ *   // RTCDataChannel hands over a MessageEvent; the frame is its `data`.
+ *   const step = session.receive(new Uint8Array(event.data));
  *   for (const frame of step.send) channel.send(frame);
  *   if (step.error) channel.close();
  *   if (step.established) onPeer(session.remotePubkey);

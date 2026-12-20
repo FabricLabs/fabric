@@ -1194,7 +1194,10 @@ class Swap extends EventEmitter {
     const fundingTxid = this._state.fundingTxid || (this._state.funded && this._state.funded.txid);
     if (!escrow || !fundingTxid) throw this._fail('escrow funding not recorded');
     const tx = bitcoin.Transaction.fromHex(String(txHex).trim());
-    const input = tx.ins.find((i) => Buffer.from(i.hash).reverse().toString('hex') === String(fundingTxid).toLowerCase());
+    const vout = this._fundingVout(escrow);
+    // Match the whole outpoint: a spend of the funding change shares the txid.
+    const input = tx.ins.find((i) => Buffer.from(i.hash).reverse().toString('hex') === String(fundingTxid).toLowerCase() &&
+      (vout == null || i.index === vout));
     if (!input) return false;
     // BIP 341: with two or more elements, a last one starting 0x50 is the annex.
     const raw = input.witness || [];
@@ -1214,6 +1217,26 @@ class Swap extends EventEmitter {
       return true;
     }
     return false;
+  }
+
+  /**
+   * The escrow's output index: from the funding notice, else found in the
+   * recorded funding transaction. `null` when neither is known.
+   * @param {Object} escrow
+   * @returns {(number|null)}
+   * @private
+   */
+  _fundingVout (escrow) {
+    const funded = this._state.funded;
+    if (funded && Number.isInteger(funded.vout)) return funded.vout;
+    if (this._state.fundingTxHex) {
+      try {
+        const tx = bitcoin.Transaction.fromHex(this._state.fundingTxHex);
+        const vout = Htlc.findVout(tx, escrow.paymentAddress, networkForFabricName(this.order.network));
+        if (vout >= 0) return vout;
+      } catch (_) { /* unreadable: fall back to the txid */ }
+    }
+    return null;
   }
 
   /**
@@ -1397,11 +1420,12 @@ class Swap extends EventEmitter {
    * mempool or `txindex=1`. `fundAddress` rejects only when `sendtoaddress`
    * fails; once it returns a txid, a failed transaction lookup yields
    * `{ txid, txHex: null }` and the swap reads the transaction by txid later.
-   * A timeout on `sendtoaddress` itself still leaves the outcome unknown.
+   * A timeout on `sendtoaddress` itself leaves the outcome unknown; `findFunding` then reads
+   * the wallet's sends so the settlement resumes from that send instead of paying twice.
    * @param {Object} service a `Bitcoin` service instance
    * @param {Object} [options]
    * @param {String} [options.wallet] named bitcoind wallet for funding and addresses (default: the node's default wallet)
-   * @returns {Object} `{ getTipHeight, fundAddress, getTransaction, broadcast, getNewAddress }`
+   * @returns {Object} `{ getTipHeight, fundAddress, findFunding, getTransaction, broadcast, getNewAddress }`
    */
   static bitcoinAdapter (service, options = {}) {
     const wallet = options && options.wallet;
@@ -1423,6 +1447,14 @@ class Swap extends EventEmitter {
           txHex = (tx && tx.hex) || null;
         } catch {}
         return { txid, txHex };
+      },
+      async findFunding (address) {
+        // A wallet send to the escrow that may have gone out without its answer (a timeout):
+        // `{ txid }` when the wallet shows one, `null` when it shows none.
+        const list = await walletRpc('listtransactions', ['*', 1000, 0, true]);
+        const sent = (list || []).find((t) => t && t.category === 'send' && t.address === address &&
+          t.abandoned !== true && Number(t.confirmations) >= 0);
+        return sent ? { txid: sent.txid } : null;
       },
       async getTransaction (txid) {
         try {

@@ -373,3 +373,20 @@ describe('types/htlc cooperative keys', function () {
     assert.doesNotThrow(() => new Htlc(base), 'non-cooperative construction is unchanged');
   });
 });
+
+describe('types/htlc fee by spend path', function () {
+  it('charges a cooperative escrow for its deeper claim and two-signature leaf', function () {
+    const claimer = randomKeyPair();
+    const refunder = randomKeyPair();
+    const base = { network: 'regtest', claimPubkey: claimer.publicKey, refundPubkey: refunder.publicKey, paymentHash: Buffer.alloc(32, 1), refundLocktime: 500 };
+    const plain = new Htlc(base);
+    const coop = new Htlc(Object.assign({ cooperative: true }, base));
+    assert.strictEqual(Htlc.spendFeeSats({ feerate: 10, controlBlock: plain.controlBlock('claim') }), 1620);
+    // One level deeper: 32 control-block bytes, 8 vB, so 170 vB at 10 sat/vB.
+    assert.strictEqual(Htlc.spendFeeSats({ feerate: 10, controlBlock: coop.controlBlock('claim') }), 1700);
+    assert.strictEqual(Htlc.spendFeeSats({ feerate: 10, controlBlock: coop.controlBlock('coop'), extraWitnessBytes: 32 }), 1700);
+    // An explicit fee and the plain two-leaf estimate are unchanged.
+    assert.strictEqual(Htlc.spendFeeSats({ feeSats: 1234, controlBlock: coop.controlBlock('claim') }), 1234);
+    assert.strictEqual(Htlc.spendFeeSats({ feerate: 10 }), 1620);
+  });
+});

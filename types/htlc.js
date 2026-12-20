@@ -271,7 +271,11 @@ class Htlc {
    */
   prepareCoop (opts = {}) {
     if (!this.cooperative) throw new Error('Htlc: not a cooperative escrow');
-    const { network, tx, vout, out, inputSats, fee, destSats } = fundedOutput(Object.assign({}, this._spendBase(), opts));
+    const { network, tx, vout, out, inputSats, fee, destSats } = fundedOutput(Object.assign({}, this._spendBase(), opts, {
+      controlBlock: this.controlBlock('coop'),
+      // Two signatures in place of a signature and a 32-byte preimage.
+      extraWitnessBytes: 32
+    }));
     const psbt = new bitcoin.Psbt({ network });
     psbt.addInput({
       hash: tx.getId(),
@@ -656,11 +660,15 @@ class Htlc {
    */
   /**
    * Fee for a claim or refund. An explicit `feeSats` wins. Otherwise
-   * `feerate` (sat/vB) times the measured 162 vB claim. Neither falls back
-   * to {@link Htlc.DEFAULT_FEE_SATS}.
+   * `feerate` (sat/vB) times the measured 162 vB claim, plus 8 vB for each
+   * level the spent leaf sits below the two-leaf tree (a `controlBlock`
+   * longer than 65 bytes: the cooperative escrow's claim is one level
+   * deeper). With neither, {@link Htlc.DEFAULT_FEE_SATS}.
    * @param {Object} [opts]
    * @param {number} [opts.feeSats]
    * @param {number} [opts.feerate]
+   * @param {Buffer|string} [opts.controlBlock] control block of the leaf spent
+   * @param {number} [opts.extraWitnessBytes] witness bytes beyond the claim's (a second signature)
    * @returns {number}
    */
   static spendFeeSats (opts = {}) {
@@ -669,7 +677,19 @@ class Htlc {
       if (!Number.isFinite(fee) || fee < 1) throw new Error('feeSats must be a positive integer');
       return fee;
     }
-    if (opts.feerate != null && opts.feerate !== '') return Htlc.claimFeeSats(opts.feerate);
+    if (opts.feerate != null && opts.feerate !== '') {
+      const rate = Number(opts.feerate);
+      const base = Htlc.claimFeeSats(rate);
+      let cbLen = 0;
+      if (opts.controlBlock) {
+        cbLen = Buffer.isBuffer(opts.controlBlock)
+          ? opts.controlBlock.length
+          : String(opts.controlBlock).length / 2;
+      }
+      const extraWitness = Math.max(0, cbLen - 65) + Math.max(0, Number(opts.extraWitnessBytes) || 0);
+      const extraVbytes = Math.ceil(extraWitness / 4);
+      return extraVbytes ? Math.ceil(rate * (HTLC_CLAIM_MEASURED_VBYTES + extraVbytes)) : base;
+    }
     return DEFAULT_FEE_SATS;
   }
 

@@ -130,6 +130,21 @@ describe('Peer swap bodies (opt-in gossip)', function () {
     assert.strictEqual(seen.length, 1);
   });
 
+  it('drops a directed body that arrives inside another peer\'s envelope', function () {
+    const envelope = (inner) => Message.fromVector(['P2P_RELAY', inner]).signWithKey(new Key()).toBuffer();
+    const { peer, seen } = harness();
+    const warnings = [];
+    peer.on('warning', (w) => warnings.push(w));
+    peer.subscribeMarket(market);
+    const cancel = bodies.SwapCancel.sign({ swapId: crypto.randomBytes(32), author, reason: 'declined', createdAt: 3n }, secret);
+    peer._handleFabricMessage(envelope(frame(cancel, 'SwapCancel')), { name: 'a:1' }, null);
+    assert.strictEqual(seen.length, 0);
+    assert.ok(warnings.some((w) => /not delivered by its author/.test(w)));
+    // A public ad in the same kind of envelope is still accepted.
+    peer._handleFabricMessage(envelope(frame(ad())), { name: 'a:1' }, null);
+    assert.strictEqual(seen.length, 1);
+  });
+
   it('still accepts a public ad forwarded by a peer that is not its author', function () {
     const { peer, seen } = harness();
     peer.subscribeMarket(market);

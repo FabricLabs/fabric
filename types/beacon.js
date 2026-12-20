@@ -1799,7 +1799,7 @@ function normalizeValidatorPubkeys (list) {
  * @param {number} [opts.threshold]
  * @param {string} [opts.publisher] soft-tier key (defaults to first validator)
  * @param {number} [opts.csvBlocks=144] t1-soft CSV delay
- * @param {string} [opts.softMode='publisher'] `publisher` | `reduced`. A mainnet vault refuses
+ * @param {string} [opts.softMode='publisher'] `publisher` or `reduced`. A mainnet vault refuses
  *   `publisher` for k > 1 unless `allowPublisherSoftTier` is set, so a mainnet Beacon passes `reduced`.
  * @param {boolean} [opts.allowPublisherSoftTier] accept a one-key soft tier on mainnet
  * @param {string} [opts.internalKeyMode] omit from genesis (Actor-id stable). Overlay at Accept.

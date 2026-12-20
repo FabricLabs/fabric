@@ -272,6 +272,7 @@ describe('functions/cliDocumentExchange path & publish edges', function () {
 
     const broadcasts = [];
     let refundDepth = null;
+    let inMempool = true;
     const bitcoinOk = {
       async _makeRPCRequest (method, params) {
         if (method === 'getblockchaininfo') return { blocks: 200 };
@@ -280,6 +281,10 @@ describe('functions/cliDocumentExchange path & publish edges', function () {
           return 'ee'.repeat(32);
         }
         if (method === 'getrawtransaction') return refundDepth == null ? null : { confirmations: refundDepth };
+        if (method === 'getmempoolentry') {
+          if (inMempool) return {};
+          throw new Error('Transaction not in mempool');
+        }
         return null;
       },
       async getUnusedAddress () { return destAddr; }
@@ -311,6 +316,14 @@ describe('functions/cliDocumentExchange path & publish edges', function () {
     assert.match(waiting.message, /waiting for its first confirmation/);
     assert.strictEqual(session.status, 'refunding');
     assert.strictEqual(broadcasts.length, 2, 'not broadcast again while in the mempool');
+
+    // Still known to the wallet at depth 0, but the mempool dropped it: rebuilt.
+    inMempool = false;
+    const dropped = await exchange.refund(session.settlementId);
+    assert.ok(dropped.ok, dropped.error);
+    assert.strictEqual(broadcasts.length, 3);
+    assert.strictEqual(session.status, 'refunding');
+    inMempool = true;
 
     refundDepth = 1;
     const confirmed = await exchange.refund(session.settlementId);

@@ -3778,7 +3778,8 @@ class CliDocumentExchange {
 
   /**
    * Confirmations of a refund transaction: a number (0 = in the mempool), or
-   * null when bitcoind knows nothing of it (replaced, dropped) or is absent.
+   * null when bitcoind knows nothing of it, the wallet saw it replaced, the
+   * mempool no longer holds an unconfirmed one, or bitcoind is absent.
    * @param {string} txid
    * @returns {Promise<number|null>}
    * @private
@@ -3794,7 +3795,16 @@ class CliDocumentExchange {
         if (!tx) continue;
         const depth = Math.floor(Number(tx.confirmations) || 0);
         // Negative: the wallet saw it conflicted (replaced), so rebuild it.
-        return depth < 0 ? null : depth;
+        if (depth < 0) return null;
+        if (depth > 0) return depth;
+        // Zero: the wallet keeps a refund it sent even after the mempool
+        // dropped it. Count it as waiting only while the mempool holds it.
+        try {
+          await bitcoin._makeRPCRequest('getmempoolentry', [String(txid)]);
+          return 0;
+        } catch (_) {
+          return null;
+        }
       } catch (_) { /* try the next source */ }
     }
     return null;

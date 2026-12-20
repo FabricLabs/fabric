@@ -28650,8 +28650,10 @@ Read a settlement saved by its steps, with its local contract.
 ### Settlement.isDurableStore(store) ⇒ <code>boolean</code>
 Whether a Store can acknowledge a save that guards an irreversible step: a Fabric
 [Store](#Store) that is open and `strict` (a failed write rejects), or one that is not
-persistent at all (nothing on disk to lose). Other `{ get, set }` stores are taken at their
-word: their `set` must reject when a write fails.
+persistent at all (nothing on disk to lose). A closed Store is not durable. Any other
+`{ get, set }` store, with or without a `settings` object, is taken at its word: its `set`
+must reject when a write fails. A Fabric Store is told apart by a `db` handle or a
+`strict` / `persistent` setting.
 
 **Kind**: static method of [<code>Settlement</code>](#Settlement)  
 
@@ -35572,7 +35574,7 @@ Build a network-agnostic Beacon ARC genesis.
 | [opts.threshold] | <code>number</code> |  |  |
 | [opts.publisher] | <code>string</code> |  | soft-tier key (defaults to first validator) |
 | [opts.csvBlocks] | <code>number</code> | <code>144</code> | t1-soft CSV delay |
-| [opts.softMode] | <code>string</code> | <code>&quot;&#x27;publisher&#x27;&quot;</code> | `publisher` | `reduced`. A mainnet vault refuses   `publisher` for k > 1 unless `allowPublisherSoftTier` is set, so a mainnet Beacon passes `reduced`. |
+| [opts.softMode] | <code>string</code> | <code>&quot;&#x27;publisher&#x27;&quot;</code> | `publisher` or `reduced`. A mainnet vault refuses   `publisher` for k > 1 unless `allowPublisherSoftTier` is set, so a mainnet Beacon passes `reduced`. |
 | [opts.allowPublisherSoftTier] | <code>boolean</code> |  | accept a one-key soft tier on mainnet |
 | [opts.internalKeyMode] | <code>string</code> |  | omit from genesis (Actor-id stable). Overlay at Accept. |
 | [opts.version] | <code>number</code> | <code>1</code> |  |

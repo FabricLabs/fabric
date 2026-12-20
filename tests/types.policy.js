@@ -1584,4 +1584,44 @@ describe('mainnet soft tier', function () {
     assert.strictEqual(policy.allowPublisherSoftTier, true);
     assert.strictEqual(Contract.canonicalSpendPolicy({ validators: keys, threshold: 2 }).allowPublisherSoftTier, undefined);
   });
+
+  it('applies the mainnet rule to any name that builds a mainnet address', function () {
+    for (const name of ['test', 'testnet3', 'bitcoin']) {
+      assert.throws(
+        () => buildFederationVaultFromPolicy({ validators: keys, threshold: 2, networkName: name, softMode: 'publisher' }),
+        /mainnet refuses a publisher-only soft tier/,
+        name
+      );
+      assert.strictEqual(buildFederationVaultFromPolicy({ validators: keys, threshold: 2, networkName: name }).softMode, 'reduced', name);
+    }
+    for (const name of ['regtest', 'signet', 'testnet', 'testnet4']) {
+      assert.strictEqual(buildFederationVaultFromPolicy({ validators: keys, threshold: 2, networkName: name }).softMode, 'publisher', name);
+    }
+  });
+
+  it('rebuilds an opted-in vault from its spend policy summary', function () {
+    const optIn = buildFederationVaultFromPolicy({
+      validators: keys, threshold: 2, networkName: 'mainnet', softMode: 'publisher', allowPublisherSoftTier: true
+    });
+    assert.strictEqual(optIn.spendPolicy.allowPublisherSoftTier, true);
+    const again = buildFederationVaultFromPolicy({ ...optIn.spendPolicy, networkName: optIn.spendPolicy.network });
+    assert.strictEqual(again.address, optIn.address);
+    const reduced = buildFederationVaultFromPolicy({ validators: keys, threshold: 2, networkName: 'mainnet' });
+    assert.strictEqual(reduced.spendPolicy.allowPublisherSoftTier, undefined);
+  });
+
+  it('rebuilds a stored descriptor that names a publisher tier', function () {
+    const descriptor = {
+      validators: keys.slice().sort(),
+      threshold: 2,
+      network: 'mainnet',
+      publisher: keys[0],
+      internalKeyMode: 'nums',
+      ladder: { softMode: 'publisher', csvBlocks: 144 }
+    };
+    const vault = Federation.vaultForDescriptor(descriptor);
+    assert.strictEqual(vault.softMode, 'publisher');
+    const canonical = Federation.buildDescriptor({ validators: keys, threshold: 2, network: 'mainnet', publisher: keys[0] });
+    assert.strictEqual(Federation.vaultForDescriptor(canonical).softMode, 'reduced');
+  });
 });
