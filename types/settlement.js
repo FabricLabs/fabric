@@ -266,13 +266,15 @@ class Settlement extends Actor {
     content.contractId = this.contractId;
     content.settlement = this.toObject();
     if (!Array.isArray(content.events)) content.events = [];
-    content.events.push(Object.assign({ type, phase: this.phase, at: Date.now() }, details));
+    const event = Object.assign({ type, phase: this.phase, at: Date.now() }, details);
+    content.events.push(event);
     contract.commit();
     if (!this.store) return this;
     const sealed = !!this.store.codec;
     // A non-strict Store resolves a failed disk write as if it had succeeded; only a strict,
     // open Store (or one with no disk at all) can vouch for a save that guards an irreversible step.
     if (opts.required && !Settlement.isDurableStore(this.store)) {
+      this._dropEvent(event);
       fail(`could not save ${type} for ${this.contractId}: the Store must be strict and open (or not persistent)`);
     }
     try {
@@ -286,10 +288,24 @@ class Settlement extends Actor {
       });
     } catch (error) {
       const message = `settlement: could not save ${type} for ${this.contractId}: ${error && error.message ? error.message : error}`;
-      if (opts.required) throw new Error(message);
+      if (opts.required) {
+        this._dropEvent(event);
+        throw new Error(message);
+      }
       this.emit(this.listenerCount('error') ? 'error' : 'warning', message);
     }
     return this;
+  }
+
+  /**
+   * Take back an event whose required save failed: the step it announces does not happen.
+   * @private
+   * @param {Object} event
+   */
+  _dropEvent (event) {
+    const content = this.contract._state.content;
+    content.events = content.events.filter((e) => e !== event);
+    this.contract.commit();
   }
 
   /** @returns {Htlc} The cooperative escrow for the current keys, hash and lock. */
@@ -396,7 +412,8 @@ class Settlement extends Actor {
   }
 
   /**
-   * L1 giver: fund the escrow.
+   * L1 giver: fund the escrow. With a Store, the attempt is saved before the send, and a failed
+   * save refuses the send.
    *
    * A send whose outcome is unknown (the adapter threw without `error.notSent`, or the process
    * stopped before a txid came back) is never repeated blindly. The next call asks
@@ -441,7 +458,13 @@ class Settlement extends Actor {
       if (txid.equals(ZERO32)) {
         // Marked before the send: a lost answer must not lead to a second send.
         this._fundingAttempt = true;
-        await this._save('fundingAttempt', { address: escrow.address, sats });
+        try {
+          await this._save('fundingAttempt', { address: escrow.address, sats }, { required: true });
+        } catch (error) {
+          // Nothing was sent: without this record a restart could send twice.
+          this._fundingAttempt = false;
+          throw error;
+        }
         let sent;
         try {
           sent = await adapters.bitcoin.fundAddress(escrow.address, sats);
@@ -626,7 +649,8 @@ class Settlement extends Actor {
   async checkPaid (adapters) {
     if (this.phase !== 'l1Funded') return this.phase === 'l2Paid' || this.phase === 'l1Claimed';
     const paid = await adapters.lightning.isInvoicePaid(this.property('paymentHash').toString('hex'));
-    if (paid) {
+    // Another call may have moved the phase while the node answered.
+    if (paid && this.phase === 'l1Funded') {
       this.advance('l2Paid');
       await this._save('invoicePaid');
     }
@@ -697,6 +721,15 @@ class Settlement extends Actor {
    */
   async coopRequest (adapters, opts = {}) {
     this._need('l1Giver', ['l1Funded']);
+    // Overlapping calls share one request: two would differ in address, and only one can finish.
+    if (!this._coopRequesting) {
+      this._coopRequesting = this._makeCoopRequest(adapters, opts).finally(() => { this._coopRequesting = null; });
+    }
+    return Buffer.from(await this._coopRequesting);
+  }
+
+  /** @private */
+  async _makeCoopRequest (adapters, opts) {
     // Once a request may have reached the L2 giver it is the only close either side will finish:
     // a retry returns the same PSBT (the L2 giver signs one close only).
     const requested = this.property('coopTxid');
@@ -708,6 +741,8 @@ class Settlement extends Actor {
     const destinationAddress = opts.destinationAddress || await adapters.bitcoin.getNewAddress();
     const bundle = this.htlc.prepareCoop({ fundedTxHex: fundedTx, fundingVout: this.property('fundingVout'), destinationAddress, feeSats: opts.feeSats });
     const txid = unsignedTxid(bundle.psbt);
+    // Checked again after the awaits above: a refund may have gone out meanwhile.
+    this._need('l1Giver', ['l1Funded']);
     if (!requested.equals(ZERO32) && requested.toString('hex') !== txid) {
       fail('a cooperative close was already requested and its PSBT is not kept; rebuild it with the same destination and fee, or wait for the refund lock');
     }
@@ -850,14 +885,19 @@ class Settlement extends Actor {
   }
 
   /**
-   * Either side: mark the swap aborted before any funds are at risk.
-   * @returns {Settlement}
+   * Either side: mark the swap aborted before any funds are at risk. The phase changes at once
+   * (a refusal throws, it does not reject); the promise settles when the Store has the record,
+   * so an aborted swap is not funded after a restart.
+   * @returns {Promise<Settlement>}
    */
   abort () {
     if (this._funding || this._fundingUnresolved() || !this.property('fundingTxid').equals(ZERO32)) {
       fail('funding was sent (or its outcome is unknown); the escrow can only be refunded');
     }
-    return this.advance('aborted');
+    this.advance('aborted');
+    // Before the terms are known there is no escrow, so no contract id to save under.
+    if (this.property('paymentHash').equals(ZERO32) || this.property('refundLockHeight') < 1) return Promise.resolve(this);
+    return this._save('aborted');
   }
 
   /** @private */

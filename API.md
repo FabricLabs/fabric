@@ -9018,7 +9018,7 @@ reveals preimages we are owed.
 | Param | Type | Description |
 | --- | --- | --- |
 | txHex | <code>string</code> |  |
-| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput?, inclusion?: { blockHeaderHex, txids } }` — `excludeVouts` skips stale outputs already spent; `perOutput` also returns one justice tx per output (`justiceSpends`); `inclusion` lets a stale-commitment proof carry an SPV branch binding the broadcast to a block header |
+| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput?, confirmations?, inclusion?: { blockHeaderHex, txids } }` — `excludeVouts` skips stale outputs already spent; `perOutput` also returns one justice tx per output (`justiceSpends`); `confirmations` is the spend's depth: a funding spend that is not one of the channel's commitments (the funder's refund, a cooperative close, anything else) is recorded only once it is confirmed, so a mempool transaction that is later dropped cannot switch off the expiry force close; `inclusion` lets a stale-commitment proof carry an SPV branch binding the broadcast to a block header |
 
 <a name="ChannelSession+preimageFor"></a>
 
@@ -9474,7 +9474,7 @@ reveals preimages we are owed.
 | Param | Type | Description |
 | --- | --- | --- |
 | txHex | <code>string</code> |  |
-| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput?, inclusion?: { blockHeaderHex, txids } }` — `excludeVouts` skips stale outputs already spent; `perOutput` also returns one justice tx per output (`justiceSpends`); `inclusion` lets a stale-commitment proof carry an SPV branch binding the broadcast to a block header |
+| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput?, confirmations?, inclusion?: { blockHeaderHex, txids } }` — `excludeVouts` skips stale outputs already spent; `perOutput` also returns one justice tx per output (`justiceSpends`); `confirmations` is the spend's depth: a funding spend that is not one of the channel's commitments (the funder's refund, a cooperative close, anything else) is recorded only once it is confirmed, so a mempool transaction that is later dropped cannot switch off the expiry force close; `inclusion` lets a stale-commitment proof carry an SPV branch binding the broadcast to a block header |
 
 <a name="ChannelSession+preimageFor"></a>
 
@@ -9687,7 +9687,7 @@ transactions the host hands over (mempool / block bodies).
 
 | Param | Type | Description |
 | --- | --- | --- |
-| opts | <code>object</code> | `{ height, txHexes?, blockHeaderHex?, txids?, destinationAddress?, feeSats? }` — `blockHeaderHex` + `txids` (block order) let stale-commitment proofs carry an inclusion branch |
+| opts | <code>object</code> | `{ height, txHexes?, blockHeaderHex?, txids?, confirmations?, destinationAddress?, feeSats? }` — `blockHeaderHex` + `txids` (block order) let stale-commitment proofs carry an inclusion branch. A transaction listed in `txids` counts as confirmed; `confirmations` states the depth of every `txHexes` entry when no `txids` are given. With neither, they are treated as mempool transactions |
 
 <a name="ChannelBook+tipHeight"></a>
 
@@ -9971,7 +9971,7 @@ Hand an observed transaction to every session (mempool / block hook).
 | Param | Type | Description |
 | --- | --- | --- |
 | txHex | <code>string</code> |  |
-| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput? }` |
+| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput?, confirmations? }` (see [observe](#ChannelSession+observe)) |
 
 <a name="ChannelBook+penaltyFilings"></a>
 
@@ -10106,7 +10106,7 @@ transactions the host hands over (mempool / block bodies).
 
 | Param | Type | Description |
 | --- | --- | --- |
-| opts | <code>object</code> | `{ height, txHexes?, blockHeaderHex?, txids?, destinationAddress?, feeSats? }` — `blockHeaderHex` + `txids` (block order) let stale-commitment proofs carry an inclusion branch |
+| opts | <code>object</code> | `{ height, txHexes?, blockHeaderHex?, txids?, confirmations?, destinationAddress?, feeSats? }` — `blockHeaderHex` + `txids` (block order) let stale-commitment proofs carry an inclusion branch. A transaction listed in `txids` counts as confirmed; `confirmations` states the depth of every `txHexes` entry when no `txids` are given. With neither, they are treated as mempool transactions |
 
 <a name="ChannelBook+tipHeight"></a>
 
@@ -10390,7 +10390,7 @@ Hand an observed transaction to every session (mempool / block hook).
 | Param | Type | Description |
 | --- | --- | --- |
 | txHex | <code>string</code> |  |
-| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput? }` |
+| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput?, confirmations? }` (see [observe](#ChannelSession+observe)) |
 
 <a name="ChannelBook+penaltyFilings"></a>
 
@@ -17557,16 +17557,20 @@ Scan a claim transaction for the preimage (the content key for sealed sales).
 
 ### Htlc.spendFeeSats([opts]) ⇒ <code>number</code>
 Fee for a claim or refund. An explicit `feeSats` wins. Otherwise
-`feerate` (sat/vB) times the measured 162 vB claim. Neither falls back
-to [Htlc.DEFAULT_FEE_SATS](Htlc.DEFAULT_FEE_SATS).
+`feerate` (sat/vB) times the measured 162 vB claim, plus 8 vB for each
+level the spent leaf sits below the two-leaf tree (a `controlBlock`
+longer than 65 bytes: the cooperative escrow's claim is one level
+deeper). With neither, [Htlc.DEFAULT_FEE_SATS](Htlc.DEFAULT_FEE_SATS).
 
 **Kind**: static method of [<code>Htlc</code>](#Htlc)  
 
-| Param | Type |
-| --- | --- |
-| [opts] | <code>Object</code> | 
-| [opts.feeSats] | <code>number</code> | 
-| [opts.feerate] | <code>number</code> | 
+| Param | Type | Description |
+| --- | --- | --- |
+| [opts] | <code>Object</code> |  |
+| [opts.feeSats] | <code>number</code> |  |
+| [opts.feerate] | <code>number</code> |  |
+| [opts.controlBlock] | <code>Buffer</code> \| <code>string</code> | control block of the leaf spent |
+| [opts.extraWitnessBytes] | <code>number</code> | witness bytes beyond the claim's (a second signature) |
 
 <a name="Htlc.claimFeeSats"></a>
 
@@ -28365,7 +28369,7 @@ Closes the [Session](#Session), preventing further interaction.
         * [.htlc](#Settlement+htlc) ⇒ [<code>Htlc</code>](#Htlc)
         * [.advance(to, [patch])](#Settlement+advance) ⇒ [<code>Settlement</code>](#Settlement)
         * [.createInvoice(adapters, [opts])](#Settlement+createInvoice) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
-        * [.fund(adapters)](#Settlement+fund) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+        * [.fund(adapters, [opts])](#Settlement+fund) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
         * [.recordFunding(funding)](#Settlement+recordFunding) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
         * [.pay(adapters, [opts])](#Settlement+pay) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
         * [.resumePayment(adapters)](#Settlement+resumePayment) ⇒ <code>Promise.&lt;string&gt;</code>
@@ -28376,7 +28380,7 @@ Closes the [Session](#Session), preventing further interaction.
         * [.coopSign(psbtBytes, privateKey)](#Settlement+coopSign) ⇒ <code>Promise.&lt;Buffer&gt;</code>
         * [.coopFinish(adapters, psbtBytes, privateKey)](#Settlement+coopFinish) ⇒ <code>Promise.&lt;{txid: string}&gt;</code>
         * [.observeSpend(adapters, txid, [opts])](#Settlement+observeSpend) ⇒ <code>Promise.&lt;boolean&gt;</code>
-        * [.abort()](#Settlement+abort) ⇒ [<code>Settlement</code>](#Settlement)
+        * [.abort()](#Settlement+abort) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
     * _static_
         * [.quote(opts)](#Settlement.quote) ⇒ <code>Object</code>
         * [.storePath(contractId)](#Settlement.storePath) ⇒ <code>string</code>
@@ -28439,14 +28443,23 @@ L1 giver: make the invoice and keep the preimage.
 
 <a name="Settlement+fund"></a>
 
-### settlement.fund(adapters) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
-L1 giver: fund the escrow.
+### settlement.fund(adapters, [opts]) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+L1 giver: fund the escrow. With a Store, the attempt is saved before the send, and a failed
+save refuses the send.
+
+A send whose outcome is unknown (the adapter threw without `error.notSent`, or the process
+stopped before a txid came back) is never repeated blindly. The next call asks
+`bitcoin.findFunding(address, amountSats)` (resolves `{ txid, txHex? }` for a wallet send to
+the escrow, or `null` when the wallet has none) and resumes from a send it finds. With no
+`findFunding`, pass `opts.notSent: true` once the wallet shows the first send never happened.
 
 **Kind**: instance method of [<code>Settlement</code>](#Settlement)  
 
-| Param | Type |
-| --- | --- |
-| adapters | <code>Object</code> | 
+| Param | Type | Description |
+| --- | --- | --- |
+| adapters | <code>Object</code> |  |
+| [opts] | <code>Object</code> |  |
+| [opts.notSent] | <code>boolean</code> | the operator checked: the earlier send did not happen |
 
 <a name="Settlement+recordFunding"></a>
 
@@ -28600,8 +28613,10 @@ refund leaf `refunded`, the cooperative leaf `closed`. Nothing is broadcast.
 
 <a name="Settlement+abort"></a>
 
-### settlement.abort() ⇒ [<code>Settlement</code>](#Settlement)
-Either side: mark the swap aborted before any funds are at risk.
+### settlement.abort() ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+Either side: mark the swap aborted before any funds are at risk. The phase changes at once
+(a refusal throws, it does not reject); the promise settles when the Store has the record,
+so an aborted swap is not funded after a restart.
 
 **Kind**: instance method of [<code>Settlement</code>](#Settlement)  
 <a name="Settlement.quote"></a>
@@ -30376,7 +30391,7 @@ Settings object for a [Store](#Store) with [Codec](#Codec) at-rest encryption
         * [.claim([opts])](#Swap+claim) ⇒ <code>Promise.&lt;string&gt;</code>
         * [.checkPaid()](#Swap+checkPaid) ⇒ <code>Promise.&lt;boolean&gt;</code>
         * [.observeClaim(txHex)](#Swap+observeClaim) ⇒ <code>boolean</code>
-        * [.observeSpend(txHex)](#Swap+observeSpend) ⇒ <code>boolean</code>
+        * [.observeSpend(txHex, [opts])](#Swap+observeSpend) ⇒ <code>boolean</code>
         * [.refund([opts])](#Swap+refund) ⇒ <code>Promise.&lt;string&gt;</code>
         * [.abort([reason])](#Swap+abort)
         * [.toJSON([opts])](#Swap+toJSON) ⇒ <code>Object</code>
@@ -30496,6 +30511,10 @@ its node reports the prepay invoice paid. Funding happens at most once:
 the escrow is recorded before the send, and once the send returns the
 swap is `l1Funded` (refundable, no longer abortable) even if the funding
 notice cannot be built — that error is thrown after the transition.
+When the send fails without `error.notSent` and the adapter has
+`findFunding`, the coins may have moved anyway (a timeout): the swap stays
+started, and the next `fund` resumes from the send the wallet shows, or
+sends again when it shows none.
 
 **Kind**: instance method of [<code>Swap</code>](#Swap)  
 **Returns**: <code>Promise.&lt;Object&gt;</code> - signed `LiquiditySwapFunded` body to send  
@@ -30554,20 +30573,24 @@ preimage) and finish.
 
 <a name="Swap+observeSpend"></a>
 
-### swap.observeSpend(txHex) ⇒ <code>boolean</code>
+### swap.observeSpend(txHex, [opts]) ⇒ <code>boolean</code>
 Either side: record a spend of the escrow this side did not broadcast (or
 whose local update was lost). The leaf it used decides the state: the
 claim leaf gives `l1Claimed`, the refund leaf `refunded`. A refund seen in
 `l2Paid` means the claim missed the lock and the L1 giver kept both legs;
 it is recorded with `afterPayment: true` so the loss is not silent.
-Nothing is broadcast.
+Both states are final, so a spend is recorded only once `confirmations`
+is at least 1: a mempool transaction can be replaced, and raw bytes alone
+do not show that a signature is valid. Nothing is broadcast.
 
 **Kind**: instance method of [<code>Swap</code>](#Swap)  
 **Returns**: <code>boolean</code> - whether the transaction spends this swap's HTLC  
 
-| Param | Type | Description |
-| --- | --- | --- |
-| txHex | <code>string</code> | spend transaction |
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| txHex | <code>string</code> |  | spend transaction |
+| [opts] | <code>Object</code> |  |  |
+| [opts.confirmations] | <code>number</code> | <code>0</code> | depth of the spend, from the caller's own node |
 
 <a name="Swap+refund"></a>
 
@@ -30643,10 +30666,12 @@ loaded). Reading the counterparty's funding transaction needs it in the
 mempool or `txindex=1`. `fundAddress` rejects only when `sendtoaddress`
 fails; once it returns a txid, a failed transaction lookup yields
 `{ txid, txHex: null }` and the swap reads the transaction by txid later.
-A timeout on `sendtoaddress` itself still leaves the outcome unknown.
+A timeout on `sendtoaddress` itself leaves the outcome unknown; `findFunding` then reads
+the wallet's sends so the swap or settlement resumes from that send instead of paying twice.
+`getTransaction` falls back to the wallet for a transaction the node does not index.
 
 **Kind**: static method of [<code>Swap</code>](#Swap)  
-**Returns**: <code>Object</code> - `{ getTipHeight, fundAddress, getTransaction, broadcast, getNewAddress }`  
+**Returns**: <code>Object</code> - `{ getTipHeight, fundAddress, findFunding, getTransaction, broadcast, getNewAddress }`  
 
 | Param | Type | Description |
 | --- | --- | --- |

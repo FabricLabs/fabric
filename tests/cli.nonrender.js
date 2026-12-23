@@ -72,6 +72,15 @@ describe('@fabric/core/types/cli (non-render guards)', function () {
     assert.strictEqual(session.status, 'refunded');
   });
 
+  it('gives the Peer a live chain tip for its seller refund lock', async function () {
+    const cli = new CLI({ render: false, bitcoin: { enable: false }, lightning: { enable: false } });
+    assert.strictEqual(cli.node.settings.tipHeight(), null);
+    cli._syncChainDisplay = () => {};
+    await cli._handleBitcoinBlock({ height: 800 });
+    assert.strictEqual(cli.node.settings.tipHeight(), 800);
+    assert.ok(cli.node._sellerHtlcLock() >= 800 + 144);
+  });
+
   it('reads a handshake timeout without a backtracking match', function () {
     const cli = Object.create(CLI.prototype);
     cli._hasDialOutcome = () => false;

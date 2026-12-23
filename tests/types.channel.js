@@ -1785,6 +1785,23 @@ describe('@fabric/core/types/channel hardening: watchdog', function () {
     return tx;
   }
 
+  it('ChannelBook#onBlock records a mined funding spend, and not one from the mempool', function () {
+    const { A } = opened();
+    const book = new ChannelBook({ localPrivateKey: crypto.randomBytes(32), network: 'regtest' });
+    book._rows = () => [A];
+    const tx = fundingSpend(A);
+    book.onBlock({ height: 300, txHexes: [tx.toHex()] });
+    assert.strictEqual(A.state.onChain, null, 'no depth given');
+    book.onBlock({ height: 300, txHexes: [tx.toHex()], txids: ['ab'.repeat(32)] });
+    assert.strictEqual(A.state.onChain, null, 'not in the block');
+    book.onBlock({ height: 301, txHexes: [tx.toHex()], txids: [tx.getId()] });
+    assert.strictEqual(A.state.onChain.kind, 'unknown');
+    const other = opened().A;
+    book._rows = () => [other];
+    book.onBlock({ height: 301, txHexes: [fundingSpend(other).toHex()], confirmations: 1 });
+    assert.strictEqual(other.state.onChain.kind, 'unknown');
+  });
+
   it('keeps the expiry force close when an unknown funding spend leaves the mempool', function () {
     const { A } = opened();
     const closeBy = 5000 - 144 - 144;

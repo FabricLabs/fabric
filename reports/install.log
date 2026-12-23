@@ -3,7 +3,7 @@ npm notice run @fabric/core@0.1.0 install
 npm notice run node scripts/install-native.js
 [@fabric/core] Skipping native addon build (JS is the canonical protocol). Optional: FABRIC_BUILD_NATIVE=1 or npm run build:c
 
-added 313 packages, and audited 314 packages in 10s
+added 313 packages, and audited 314 packages in 6s
 
 55 packages are looking for funding
   run `npm fund` for details

@@ -407,6 +407,8 @@ class CLI extends FabricShell {
       relayPrivateDocumentRequests: this.settings.relayPrivateDocumentRequests !== false,
       attachInventoryHtlc: !!this.settings.attachInventoryHtlc,
       inventoryHtlcLocktimeHeight: this.settings.inventoryHtlcLocktimeHeight || null,
+      // Live tip for the seller's refund lock. Mainnet makes no HTLC offer without one.
+      tipHeight: () => this._bitcoinTip || null,
       documentRelayFeeSats: this.settings.documentRelayFeeSats != null ? this.settings.documentRelayFeeSats : null,
       documentRelayFeeBps: this.settings.documentRelayFeeBps != null ? this.settings.documentRelayFeeBps : 100,
       documentRelayMaxHops: this.settings.documentRelayMaxHops != null ? this.settings.documentRelayMaxHops : 4
@@ -1652,10 +1654,22 @@ class CLI extends FabricShell {
     }
   }
 
+  /**
+   * Remember the chain height for the Peer's `tipHeight`. The latest report wins, so a reorg
+   * can lower it.
+   * @param {number|string} height
+   * @private
+   */
+  _noteBitcoinTip (height) {
+    const tip = Math.floor(Number(height));
+    if (Number.isFinite(tip) && tip > 0) this._bitcoinTip = tip;
+  }
+
   async _handleBitcoinBlock (_block) {
     // Wallet ingest is handled by `this.wallet.trust(this.bitcoin)`.
     this._syncChainDisplay();
     if (_block && _block.height != null) {
+      this._noteBitcoinTip(_block.height);
       await this._checkRefundMaturity(_block.height);
     }
   }
@@ -3154,6 +3168,7 @@ class CLI extends FabricShell {
       // Update height immediately when available
       try {
         const height = await this.bitcoin._makeRPCRequest('getblockcount');
+        this._noteBitcoinTip(height);
         if (this.elements && this.elements['heightValue']) {
           this.elements['heightValue'].setContent(`${height}`);
           if (this.elements['progressStatus']) {

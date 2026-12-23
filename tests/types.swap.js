@@ -248,7 +248,7 @@ describe('types/swap', function () {
     ctx.chain.mine(144);
     await ctx.maker.refund();
     const refundHex = ctx.chain.broadcasts[ctx.chain.broadcasts.length - 1];
-    assert.strictEqual(ctx.taker.observeSpend(refundHex), true);
+    assert.strictEqual(ctx.taker.observeSpend(refundHex, { confirmations: 1 }), true);
     assert.strictEqual(ctx.taker.status, 'refunded');
     const last = ctx.taker.toJSON().history.slice(-1)[0];
     assert.strictEqual(last.afterPayment, true);
@@ -275,7 +275,7 @@ describe('types/swap', function () {
       sequence: 0xffffffff,
       witness: [Buffer.alloc(64, 1), Buffer.from('51', 'hex'), Buffer.from('c0' + '00'.repeat(32), 'hex')]
     });
-    assert.strictEqual(ctx.taker.observeSpend(tx.toHex()), true);
+    assert.strictEqual(ctx.taker.observeSpend(tx.toHex(), { confirmations: 1 }), true);
     assert.strictEqual(ctx.taker.status, 'refunded');
   });
 
@@ -287,7 +287,7 @@ describe('types/swap', function () {
     await ctx.taker.applyFunded(funded);
     await ctx.taker.payInvoice();
     await ctx.taker.claim();
-    assert.strictEqual(ctx.maker.observeSpend(ctx.chain.broadcasts[ctx.chain.broadcasts.length - 1]), true);
+    assert.strictEqual(ctx.maker.observeSpend(ctx.chain.broadcasts[ctx.chain.broadcasts.length - 1], { confirmations: 1 }), true);
     assert.strictEqual(ctx.maker.status, 'l1Claimed');
   });
 
@@ -430,6 +430,95 @@ describe('types/swap', function () {
     ctx.maker.adapters.bitcoin.fundAddress = fundAddress;
     await ctx.maker.fund();
     assert.strictEqual(ctx.maker.status, 'l1Funded');
+  });
+
+  it('observeSpend leaves an unconfirmed spend unrecorded', async function () {
+    const ctx = setup('ask');
+    await negotiate(ctx);
+    const funded = await ctx.maker.fund();
+    ctx.chain.mine(1);
+    await ctx.taker.applyFunded(funded);
+    await ctx.taker.payInvoice();
+    ctx.chain.mine(144);
+    await ctx.maker.refund();
+    const refundHex = ctx.chain.broadcasts[ctx.chain.broadcasts.length - 1];
+    assert.strictEqual(ctx.taker.observeSpend(refundHex), true, 'it does spend the HTLC');
+    assert.strictEqual(ctx.taker.status, 'l2Paid', 'the claim is still open');
+    ctx.taker.observeSpend(refundHex, { confirmations: 1 });
+    assert.strictEqual(ctx.taker.status, 'refunded');
+  });
+
+  it('never pays the HTLC twice when a send times out after moving the coins', async function () {
+    const ctx = setup('ask');
+    await negotiate(ctx);
+    const adapter = ctx.maker.adapters.bitcoin;
+    const fundAddress = adapter.fundAddress;
+    let sends = 0;
+    let sent = null;
+    let walletUp = false;
+    adapter.fundAddress = async (address, sats) => { sends++; sent = await fundAddress(address, sats); throw new Error('timeout'); };
+    adapter.findFunding = async () => { if (!walletUp) throw new Error('unreachable'); return sent; };
+    await assert.rejects(ctx.maker.fund(), /timeout/);
+    await assert.rejects(ctx.maker.fund(), /unreachable/);
+    assert.throws(() => ctx.maker.abort(), /funding already started/);
+    walletUp = true;
+    const funded = await ctx.maker.fund();
+    assert.strictEqual(funded.txid, sent.txid);
+    assert.strictEqual(ctx.maker.status, 'l1Funded');
+    assert.strictEqual(sends, 1);
+  });
+
+  it('sends again when the wallet shows no earlier send, and allows an abort after a known refusal', async function () {
+    const ctx = setup('ask');
+    await negotiate(ctx);
+    const adapter = ctx.maker.adapters.bitcoin;
+    const fundAddress = adapter.fundAddress;
+    adapter.findFunding = async () => null;
+    adapter.fundAddress = async () => { throw new Error('timeout'); };
+    await assert.rejects(ctx.maker.fund(), /timeout/);
+    adapter.fundAddress = fundAddress;
+    await ctx.maker.fund();
+    assert.strictEqual(ctx.maker.status, 'l1Funded');
+
+    const other = setup('ask');
+    await negotiate(other);
+    other.maker.adapters.bitcoin.findFunding = async () => null;
+    other.maker.adapters.bitcoin.fundAddress = async () => { throw Object.assign(new Error('insufficient funds'), { notSent: true }); };
+    await assert.rejects(other.maker.fund(), /insufficient funds/);
+    other.maker.abort();
+    assert.strictEqual(other.maker.status, 'aborted');
+  });
+
+  it('bitcoinAdapter findFunding reads past the first thousand wallet entries', async function () {
+    const noise = Array.from({ length: 1000 }, () => ({ category: 'receive', address: 'x', confirmations: 1, txid: 'n' }));
+    const pages = [noise, [{ category: 'send', address: 'bcrt1q', confirmations: 3, txid: 'old' }]];
+    const adapter = Swap.bitcoinAdapter({
+      _makeRPCRequest: async (method, params) => (method === 'listtransactions' ? pages[params[2] / 1000] || [] : { hex: '00' })
+    });
+    assert.deepStrictEqual(await adapter.findFunding('bcrt1q', 1), { txid: 'old', txHex: '00' });
+    assert.strictEqual(await adapter.findFunding('other', 1), null);
+    const broken = Swap.bitcoinAdapter({ _makeRPCRequest: async () => null });
+    await assert.rejects(() => broken.findFunding('bcrt1q', 1), /returned no list/);
+  });
+
+  it('bitcoinAdapter marks a refusal by bitcoind as not sent, and leaves a timeout unknown', async function () {
+    const failWith = (code, message = 'no') => Swap.bitcoinAdapter({ _makeRPCRequest: async () => { throw Object.assign(new Error(message), { code }); } });
+    // The shape jayson gives for bitcoind's HTTP 500 answer.
+    await assert.rejects(() => failWith(500, '{"result":null,"error":{"code":-6,"message":"Insufficient funds"},"id":"1"}').fundAddress('a', 1), (e) => e.notSent === true);
+    await assert.rejects(() => failWith(500, '').fundAddress('a', 1), (e) => e.notSent === undefined);
+    await assert.rejects(() => failWith(-6).fundAddress('a', 1), (e) => e.notSent === true);
+    await assert.rejects(() => failWith('ECONNREFUSED').fundAddress('a', 1), (e) => e.notSent === true);
+    await assert.rejects(() => failWith('ETIMEDOUT').fundAddress('a', 1), (e) => e.notSent === undefined);
+  });
+
+  it('bitcoinAdapter reads a transaction from the wallet when the node does not index it', async function () {
+    const adapter = Swap.bitcoinAdapter({
+      _makeRPCRequest: async (method) => {
+        if (method === 'gettransaction') return { hex: '00', confirmations: 7 };
+        throw new Error('No such mempool transaction. Use -txindex');
+      }
+    });
+    assert.deepStrictEqual(await adapter.getTransaction('aa'), { txHex: '00', confirmations: 7 });
   });
 
   it('lightningAdapter maps onto services/lightning', async function () {

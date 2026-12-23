@@ -42,6 +42,18 @@ function sha256Hex (buf) {
 }
 
 /**
+ * Txid of raw transaction hex, or null when it does not parse.
+ * @private
+ */
+function txidOf (hex) {
+  try {
+    return require('bitcoinjs-lib').Transaction.fromHex(String(hex).trim()).getId();
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
  * @classdesc Local registry of {@link ChannelSession}s. Looks a channel up by
  * counterparty, routes inbound
  * `Channel*` `CONTRACT_MESSAGE` bodies to the right session, forwards
@@ -159,14 +171,18 @@ class ChannelBook extends Book {
   /**
    * New-block hook for hosts: record the tip, tick sessions, and classify any
    * transactions the host hands over (mempool / block bodies).
-   * @param {object} opts `{ height, txHexes?, blockHeaderHex?, txids?, destinationAddress?, feeSats? }` — `blockHeaderHex` + `txids` (block order) let stale-commitment proofs carry an inclusion branch
+   * @param {object} opts `{ height, txHexes?, blockHeaderHex?, txids?, confirmations?, destinationAddress?, feeSats? }` — `blockHeaderHex` + `txids` (block order) let stale-commitment proofs carry an inclusion branch. A transaction listed in `txids` counts as confirmed; `confirmations` states the depth of every `txHexes` entry when no `txids` are given. With neither, they are treated as mempool transactions
    * @returns {{ published: object[], actions: object[], observations: object[] }}
    */
   onBlock (opts = {}) {
     const ticked = this.setTip(opts.height);
     const observations = [];
     const inclusion = opts.blockHeaderHex && Array.isArray(opts.txids) ? { blockHeaderHex: opts.blockHeaderHex, txids: opts.txids } : undefined;
-    for (const hex of opts.txHexes || []) observations.push(...this.observe(hex, { destinationAddress: opts.destinationAddress, feeSats: opts.feeSats, inclusion }));
+    const mined = new Set((Array.isArray(opts.txids) ? opts.txids : []).map((txid) => String(txid).toLowerCase()));
+    for (const hex of opts.txHexes || []) {
+      const confirmations = mined.size ? (mined.has(txidOf(hex)) ? Math.max(1, Number(opts.confirmations) || 0) : 0) : opts.confirmations;
+      observations.push(...this.observe(hex, { destinationAddress: opts.destinationAddress, feeSats: opts.feeSats, confirmations, inclusion }));
+    }
     return { published: ticked.published, actions: ticked.actions, observations };
   }
 
@@ -1005,7 +1021,7 @@ open (opts = {}) {
   /**
    * Hand an observed transaction to every session (mempool / block hook).
    * @param {string} txHex
-   * @param {object} [opts] `{ destinationAddress?, feeSats?, excludeVouts?, perOutput? }`
+   * @param {object} [opts] `{ destinationAddress?, feeSats?, excludeVouts?, perOutput?, confirmations? }` (see {@link ChannelSession#observe})
    * @returns {object[]} non-`unknown` observations
    */
   observe (txHex, opts = {}) {

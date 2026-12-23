@@ -797,3 +797,68 @@ describe('types/settlement review round 3', function () {
     assert.strictEqual(ctx.l2.phase, 'refunded');
   });
 });
+
+describe('types/settlement durability of funding, abort and cooperative requests', function () {
+  it('does not send funding when the attempt cannot be saved', async function () {
+    const ctx = pair();
+    await ctx.l1.createInvoice(ctx.a1);
+    let up = false;
+    const good = new Store({ persistent: false });
+    ctx.l1.store = { get: (k) => good.get(k), set: async (k, v) => { if (!up) throw new Error('disk full'); return good.set(k, v); } };
+    let sends = 0;
+    const fundAddress = ctx.a1.bitcoin.fundAddress;
+    ctx.a1.bitcoin.fundAddress = async (address, sats) => { sends++; return fundAddress(address, sats); };
+    await assert.rejects(() => ctx.l1.fund(ctx.a1), /could not save fundingAttempt.*disk full/);
+    assert.strictEqual(sends, 0);
+    up = true;
+    await ctx.l1.fund(ctx.a1); // no findFunding and no notSent needed: nothing was sent
+    assert.strictEqual(sends, 1);
+    assert.strictEqual(ctx.l1.phase, 'l1Funded');
+  });
+
+  it('keeps an abort across a restart', async function () {
+    const ctx = pair();
+    const store = new Store({ persistent: false });
+    await ctx.l1.createInvoice(ctx.a1);
+    ctx.l1.store = store;
+    await ctx.l1.abort();
+    const back = await Settlement.load(store, ctx.l1.contractId);
+    assert.strictEqual(back.phase, 'aborted');
+    await assert.rejects(() => back.fund(ctx.a1), /not allowed in phase aborted/);
+    await new Settlement({ role: 'l1Giver' }).abort(); // no terms yet: nothing to save under
+  });
+
+  it('gives overlapping cooperative requests the same PSBT', async function () {
+    const ctx = pair();
+    await fundAndShare(ctx);
+    const [a, b] = await Promise.all([ctx.l1.coopRequest(ctx.a1, { feeSats: 500 }), ctx.l1.coopRequest(ctx.a1, { feeSats: 900 })]);
+    assert.ok(a.equals(b));
+    await ctx.l1.coopFinish(ctx.a1, await ctx.l2.coopSign(a, ctx.l2Priv), ctx.l1Priv);
+    assert.strictEqual(ctx.l1.phase, 'closed');
+  });
+
+  it('does not hand out a cooperative request once a refund went out', async function () {
+    const ctx = pair();
+    await fundAndShare(ctx);
+    ctx.chain.mine(144);
+    const getNewAddress = ctx.a1.bitcoin.getNewAddress;
+    let release;
+    let asked;
+    const waiting = new Promise((resolve) => { asked = resolve; });
+    ctx.a1.bitcoin.getNewAddress = async () => { asked(); await new Promise((resolve) => { release = resolve; }); return getNewAddress(); };
+    const request = ctx.l1.coopRequest(ctx.a1, { feeSats: 500 });
+    const refused = assert.rejects(() => request, /not allowed in phase refunded/);
+    await waiting;
+    await ctx.l1.refund(ctx.a1, { privateKey: ctx.l1Priv, feeSats: 500, destinationAddress: await getNewAddress() });
+    release();
+    await refused;
+  });
+
+  it('answers overlapping checkPaid calls alike', async function () {
+    const ctx = pair();
+    await fundAndShare(ctx);
+    await ctx.l2.pay(ctx.a2);
+    assert.deepStrictEqual(await Promise.all([ctx.l1.checkPaid(ctx.a1), ctx.l1.checkPaid(ctx.a1)]), [true, true]);
+    assert.strictEqual(ctx.l1.phase, 'l2Paid');
+  });
+});
