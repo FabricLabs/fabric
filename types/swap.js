@@ -476,6 +476,26 @@ function invoiceAmountMsat (decoded = {}) {
 }
 
 /**
+ * Whether a failed `sendtoaddress` certainly sent nothing: bitcoind answered with a JSON-RPC
+ * error (a negative code, or an HTTP error whose body carries one), or the connection was
+ * refused. Anything else, such as a timeout, leaves the outcome unknown.
+ * @private
+ */
+function refusedByNode (error) {
+  if (error.code === 'ECONNREFUSED' || Number(error.code) < 0) return true;
+  return Number(error.code) >= 400 && /"code"\s*:\s*-[0-9]/.test(String(error.message));
+}
+
+/**
+ * Whether an invoice amount equals an expected amount given as a number or bigint.
+ * @private
+ */
+function sameMsat (amount, expected) {
+  if (typeof expected === 'bigint') return BigInt(amount) === expected;
+  return amount === Number(expected);
+}
+
+/**
  * Check a decoded BOLT11 invoice (Core Lightning `decodepay`) before paying
  * it for a swap: it must lock to the swap's payment hash, ask exactly the
  * quoted amount, come from the expected node, and expire — plus a margin —
@@ -483,8 +503,9 @@ function invoiceAmountMsat (decoded = {}) {
  * for the claim.
  * @param {Object} opts
  * @param {Object} opts.decoded `decodepay` output
- * @param {string} opts.paymentHashHex
- * @param {number} opts.expectedMsat
+ * @param {string} [opts.paymentHashHex] The swap's payment hash as hex, or
+ * @param {Buffer} [opts.paymentHash] the same as 32 bytes.
+ * @param {number|bigint} opts.expectedMsat
  * @param {string} [opts.payee] expected node id
  * @param {number} opts.refundLockHeight
  * @param {number} opts.tipHeight
@@ -499,9 +520,10 @@ function validateInvoice (opts = {}) {
   const decoded = opts.decoded || {};
   const bad = (reason, expiresAt = null) => ({ ok: false, reason, expiresAt });
   const hash = String(decoded.payment_hash || decoded.paymentHash || '').toLowerCase();
-  if (!hash || hash !== String(opts.paymentHashHex || '').toLowerCase()) return bad('invoice payment hash does not match the swap');
+  const expectedHash = Buffer.isBuffer(opts.paymentHash) ? opts.paymentHash.toString('hex') : String(opts.paymentHashHex || '').toLowerCase();
+  if (!hash || hash !== expectedHash) return bad('invoice payment hash does not match the swap');
   const amount = invoiceAmountMsat(decoded);
-  if (amount == null || amount !== Number(opts.expectedMsat)) return bad('invoice amount does not match the quote');
+  if (amount == null || !sameMsat(amount, opts.expectedMsat)) return bad('invoice amount does not match the quote');
   if (opts.payee && String(decoded.payee || '').toLowerCase() !== String(opts.payee).toLowerCase()) {
     return bad('invoice payee is not the counterparty node');
   }
@@ -607,7 +629,9 @@ const TRANSITIONS = Object.freeze({
   accepted: ['prepaid', 'l1Funded', 'aborted'],
   prepaid: ['l1Funded', 'aborted'],
   l1Funded: ['l2Paid', 'l1Claimed', 'refunded'],
-  l2Paid: ['l1Claimed'],
+  // A refund can still follow a payment when the claim missed the refund lock
+  // (recorded by `observeSpend`; `refund` itself stays l1Funded-only).
+  l2Paid: ['l1Claimed', 'refunded'],
   l1Claimed: [],
   refunded: [],
   aborted: []
@@ -968,13 +992,27 @@ class Swap extends EventEmitter {
    * the escrow is recorded before the send, and once the send returns the
    * swap is `l1Funded` (refundable, no longer abortable) even if the funding
    * notice cannot be built — that error is thrown after the transition.
+   * When the send fails without `error.notSent` and the adapter has
+   * `findFunding`, the coins may have moved anyway (a timeout): the swap stays
+   * started, and the next `fund` resumes from the send the wallet shows, or
+   * sends again when it shows none.
    * @returns {Promise<Object>} signed `LiquiditySwapFunded` body to send
    */
   async fund () {
     this._expect([STATES.ACCEPTED, STATES.PREPAID], 'l1Giver');
-    if (this._funding || this._state.fundingStartedAt != null) throw this._fail('HTLC funding already started');
+    const started = this._state.fundingStartedAt != null;
+    // A send with an unknown outcome can be looked up again, never blindly repeated.
+    const resumable = started && !this._state.fundingTxid && this._state.escrow &&
+      typeof this.adapters.bitcoin.findFunding === 'function';
+    if (this._funding || (started && !resumable)) throw this._fail('HTLC funding already started');
     this._funding = true;
     try {
+      if (resumable) {
+        const { paymentAddress, amountSats } = this._state.escrow;
+        const found = await this.adapters.bitcoin.findFunding(paymentAddress, amountSats);
+        if (found && found.txid) return this._recordFunding(this._state.escrow, found);
+        this._state.fundingStartedAt = null;
+      }
       return await this._fund();
     } finally {
       this._funding = false;
@@ -1007,10 +1045,26 @@ class Swap extends EventEmitter {
     try {
       sent = await this.adapters.bitcoin.fundAddress(escrow.paymentAddress, escrow.amountSats);
     } catch (err) {
-      // Adapters reject only when nothing was sent, so funding may be retried.
-      this._state.fundingStartedAt = null;
+      // An adapter without `findFunding` rejects only when nothing was sent. With it, a rejection
+      // that is not marked `notSent` leaves the outcome unknown: the swap stays started, and the
+      // next `fund` asks the wallet before it sends.
+      if (typeof this.adapters.bitcoin.findFunding !== 'function' || (err && err.notSent === true)) {
+        this._state.fundingStartedAt = null;
+      }
       throw err;
     }
+    return this._recordFunding(escrow, sent);
+  }
+
+  /**
+   * Record a funding send and sign its notice.
+   * @param {Object} escrow
+   * @param {Object} sent `{ txid, txHex?, vout? }`
+   * @returns {Object} signed `LiquiditySwapFunded` body
+   * @private
+   */
+  _recordFunding (escrow, sent) {
+    const terms = this._state.terms;
     const txid = (sent && sent.txid) || null;
     const txHex = (sent && sent.txHex) || null;
     this._state.fundingTxid = txid;
@@ -1166,6 +1220,74 @@ class Swap extends EventEmitter {
   }
 
   /**
+   * Either side: record a spend of the escrow this side did not broadcast (or
+   * whose local update was lost). The leaf it used decides the state: the
+   * claim leaf gives `l1Claimed`, the refund leaf `refunded`. A refund seen in
+   * `l2Paid` means the claim missed the lock and the L1 giver kept both legs;
+   * it is recorded with `afterPayment: true` so the loss is not silent.
+   * Both states are final, so a spend is recorded only once `confirmations`
+   * is at least 1: a mempool transaction can be replaced, and raw bytes alone
+   * do not show that a signature is valid. Nothing is broadcast.
+   * @param {string} txHex spend transaction
+   * @param {Object} [opts]
+   * @param {number} [opts.confirmations=0] depth of the spend, from the caller's own node
+   * @returns {boolean} whether the transaction spends this swap's HTLC
+   */
+  observeSpend (txHex, opts = {}) {
+    this._expect([STATES.L1_FUNDED, STATES.L2_PAID]);
+    const escrow = this._state.escrow;
+    const fundingTxid = this._state.fundingTxid || (this._state.funded && this._state.funded.txid);
+    if (!escrow || !fundingTxid) throw this._fail('escrow funding not recorded');
+    const tx = bitcoin.Transaction.fromHex(String(txHex).trim());
+    const vout = this._fundingVout(escrow);
+    // Match the whole outpoint: a spend of the funding change shares the txid.
+    const input = tx.ins.find((i) => Buffer.from(i.hash).reverse().toString('hex') === String(fundingTxid).toLowerCase() &&
+      (vout == null || i.index === vout));
+    if (!input) return false;
+    // BIP 341: with two or more elements, a last one starting 0x50 is the annex.
+    const raw = input.witness || [];
+    const last = raw.length >= 2 ? raw[raw.length - 1] : null;
+    const witness = last && last.length > 0 && last[0] === 0x50 ? raw.slice(0, -1) : raw;
+    const script = witness.length >= 2 ? Buffer.from(witness[witness.length - 2]).toString('hex') : '';
+    const txid = tx.getId();
+    const confirmed = Number(opts.confirmations) >= 1;
+    if (script === String(escrow.claimScriptHex).toLowerCase()) {
+      if (!confirmed) return true;
+      this._state.claimTxid = txid;
+      this._transition(STATES.L1_CLAIMED, { txid, observed: true });
+      return true;
+    }
+    if (script === String(escrow.refundScriptHex).toLowerCase()) {
+      if (!confirmed) return true;
+      const afterPayment = this._state.status === STATES.L2_PAID;
+      this._state.refundTxid = txid;
+      this._transition(STATES.REFUNDED, { txid, observed: true, afterPayment });
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * The escrow's output index: from the funding notice, else found in the
+   * recorded funding transaction. `null` when neither is known.
+   * @param {Object} escrow
+   * @returns {(number|null)}
+   * @private
+   */
+  _fundingVout (escrow) {
+    const funded = this._state.funded;
+    if (funded && Number.isInteger(funded.vout)) return funded.vout;
+    if (this._state.fundingTxHex) {
+      try {
+        const tx = bitcoin.Transaction.fromHex(this._state.fundingTxHex);
+        const vout = Htlc.findVout(tx, escrow.paymentAddress, networkForFabricName(this.order.network));
+        if (vout >= 0) return vout;
+      } catch (_) { /* unreadable: fall back to the txid */ }
+    }
+    return null;
+  }
+
+  /**
    * L1 giver: take the HTLC back after the refund lock when the invoice was
    * never paid.
    * @param {Object} [opts]
@@ -1301,7 +1423,7 @@ class Swap extends EventEmitter {
   /**
    * Lightning adapter over `services/lightning` (Core Lightning).
    * @param {Object} lightning a `Lightning` service instance
-   * @returns {Object} `{ createInvoice, decodeInvoice, pay, isInvoicePaid }`
+   * @returns {Object} `{ createInvoice, decodeInvoice, pay, isInvoicePaid, paymentStatus }`
    */
   static lightningAdapter (lightning) {
     return {
@@ -1326,6 +1448,16 @@ class Swap extends EventEmitter {
         const result = await lightning.callRpc('listinvoices', { payment_hash: paymentHashHex });
         const invoices = (result && result.invoices) || [];
         return invoices.some((inv) => inv.status === 'paid');
+      },
+      async paymentStatus (paymentHashHex) {
+        // `listpays` keeps every attempt for a payment hash: one complete attempt settles it.
+        const result = await lightning.callRpc('listpays', { payment_hash: paymentHashHex });
+        const pays = (result && result.pays) || [];
+        const complete = pays.find((p) => p.status === 'complete');
+        if (complete) return { status: 'complete', preimage: complete.preimage || complete.payment_preimage || null };
+        if (pays.some((p) => p.status === 'pending')) return { status: 'pending', preimage: null };
+        if (pays.some((p) => p.status === 'failed')) return { status: 'failed', preimage: null };
+        return { status: 'none', preimage: null };
       }
     };
   }
@@ -1336,11 +1468,13 @@ class Swap extends EventEmitter {
    * mempool or `txindex=1`. `fundAddress` rejects only when `sendtoaddress`
    * fails; once it returns a txid, a failed transaction lookup yields
    * `{ txid, txHex: null }` and the swap reads the transaction by txid later.
-   * A timeout on `sendtoaddress` itself still leaves the outcome unknown.
+   * A timeout on `sendtoaddress` itself leaves the outcome unknown; `findFunding` then reads
+   * the wallet's sends so the swap or settlement resumes from that send instead of paying twice.
+   * `getTransaction` falls back to the wallet for a transaction the node does not index.
    * @param {Object} service a `Bitcoin` service instance
    * @param {Object} [options]
    * @param {String} [options.wallet] named bitcoind wallet for funding and addresses (default: the node's default wallet)
-   * @returns {Object} `{ getTipHeight, fundAddress, getTransaction, broadcast, getNewAddress }`
+   * @returns {Object} `{ getTipHeight, fundAddress, findFunding, getTransaction, broadcast, getNewAddress }`
    */
   static bitcoinAdapter (service, options = {}) {
     const wallet = options && options.wallet;
@@ -1353,7 +1487,13 @@ class Swap extends EventEmitter {
         return Number(await rpc('getblockcount'));
       },
       async fundAddress (address, amountSats) {
-        const txid = await walletRpc('sendtoaddress', [address, Number((amountSats / 1e8).toFixed(8))]);
+        let txid;
+        try {
+          txid = await walletRpc('sendtoaddress', [address, Number((amountSats / 1e8).toFixed(8))]);
+        } catch (error) {
+          if (error && typeof error === 'object' && refusedByNode(error)) error.notSent = true;
+          throw error;
+        }
         // The coins have moved: a failed lookup must not reject, or `fund`
         // would let the send be retried and pay the HTLC twice.
         let txHex = null;
@@ -1363,10 +1503,38 @@ class Swap extends EventEmitter {
         } catch {}
         return { txid, txHex };
       },
+      async findFunding (address) {
+        // A wallet send to the escrow that may have gone out without its answer (a timeout):
+        // `{ txid }` when the wallet shows one, `null` when it shows none.
+        // `null` lets the caller send again, so the whole history is read, newest page first.
+        const page = 1000;
+        for (let skip = 0; ; skip += page) {
+          const list = await walletRpc('listtransactions', ['*', page, skip, true]);
+          if (!Array.isArray(list)) throw new Error('listtransactions returned no list');
+          const sent = list.find((t) => t && t.category === 'send' && t.address === address &&
+            t.abandoned !== true && Number(t.confirmations) >= 0);
+          if (sent) {
+            let txHex = null;
+            try {
+              const tx = await walletRpc('gettransaction', [sent.txid]);
+              txHex = (tx && tx.hex) || null;
+            } catch {}
+            return { txid: sent.txid, txHex };
+          }
+          if (list.length < page) return null;
+        }
+      },
       async getTransaction (txid) {
         try {
           const tx = await rpc('getrawtransaction', [txid, true]);
           return { txHex: tx.hex, confirmations: Number(tx.confirmations) || 0 };
+        } catch {}
+        // Without `txindex` the node forgets a transaction once it is mined; the wallet keeps its
+        // own (the funding this side sent), so a refund can still be built.
+        try {
+          const tx = await walletRpc('gettransaction', [txid]);
+          if (!tx || !tx.hex) return null;
+          return { txHex: tx.hex, confirmations: Math.max(0, Number(tx.confirmations) || 0) };
         } catch {
           return null;
         }

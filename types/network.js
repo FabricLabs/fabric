@@ -124,7 +124,14 @@ const {
   LIGHTNING_CHANNEL_UPDATE,
   LIGHTNING_WARNING,
   LIGHTNING_PING,
-  LIGHTNING_PONG
+  LIGHTNING_PONG,
+  SWAP_AD_TYPE,
+  SWAP_REQUEST_TYPE,
+  SWAP_AGREEMENT_TYPE,
+  SWAP_FUNDED_TYPE,
+  SWAP_CANCEL_TYPE,
+  SWAP_COOP_TYPE,
+  SWAP_ADVISORY_TYPE
 } = require('../constants');
 
 function row (name, opcode, policy, role, aliases) {
@@ -213,6 +220,13 @@ const GOSSIP_NETWORK_TYPES = Object.freeze([
   row('DELEGATION_RESULT', DELEGATION_RESULT, 'hub', 'delegation', ['DelegationResult']),
   row('DELEGATION_MAILBOX_FETCH', DELEGATION_MAILBOX_FETCH, 'hub', 'delegation', ['DelegationMailboxFetch']),
   row('PASSPORT_CONNECT', PASSPORT_CONNECT, 'session', 'passport', ['PassportConnect']),
+  row('SWAP_AD', SWAP_AD_TYPE, 'opt-in', 'swap', ['SwapAd']),
+  row('SWAP_REQUEST', SWAP_REQUEST_TYPE, 'directed', 'swap', ['SwapRequest']),
+  row('SWAP_AGREEMENT', SWAP_AGREEMENT_TYPE, 'directed', 'swap', ['SwapAgreement']),
+  row('SWAP_FUNDED', SWAP_FUNDED_TYPE, 'directed', 'swap', ['SwapFunded']),
+  row('SWAP_CANCEL', SWAP_CANCEL_TYPE, 'directed', 'swap', ['SwapCancel']),
+  row('SWAP_COOP', SWAP_COOP_TYPE, 'directed', 'swap', ['SwapCoop']),
+  row('SWAP_ADVISORY', SWAP_ADVISORY_TYPE, 'opt-in', 'swap', ['SwapAdvisory']),
   row('PASSPORT_SESSION', PASSPORT_SESSION, 'session', 'passport', ['PassportSession']),
   row('PASSPORT_RESUME', PASSPORT_RESUME, 'session', 'passport', ['PassportResume']),
   row('PASSPORT_REFUSED', PASSPORT_REFUSED, 'session', 'passport', ['PassportRefused']),
@@ -278,7 +292,11 @@ const RELAY_AS_IS_TYPES = new Set([
   'INVENTORY_REQUEST',
   'INVENTORY_RESPONSE',
   'P2P_FORWARD',
-  'P2P_RELAY'
+  'P2P_RELAY',
+  // Public swap bodies: the opt-in relay forwards the author's bare frame. Directed swap
+  // bodies are not here, so they keep signer continuity with the pinned connection.
+  'SWAP_AD',
+  'SWAP_ADVISORY'
 ]);
 
 const RELAY_AS_IS_NUMERIC = new Set([
@@ -296,7 +314,9 @@ const RELAY_AS_IS_NUMERIC = new Set([
   P2P_DOCUMENT_BID,
   P2P_DOCUMENT_ASK,
   P2P_FORWARD,
-  P2P_RELAY
+  P2P_RELAY,
+  SWAP_AD_TYPE,
+  SWAP_ADVISORY_TYPE
 ]);
 
 const FIRST_CLASS_OPCODE_ONLY_TYPES = new Set([

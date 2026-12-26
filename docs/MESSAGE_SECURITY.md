@@ -7,6 +7,21 @@ A Fabric `Message` is signed over `taggedHash('Fabric/Message', header ‖ body)
 body does not match it. `preimage` is single SHA256 of the body for ordinary
 frames, zero when `sensitive: true`, or an explicit 32-byte value (HTLCs).
 
+## Sessions are bound to their transport
+A peer is known by the public key that signs its session handshake
+(`P2P_SESSION_OFFER`, answered by `P2P_SESSION_OPEN` with the other side's
+challenge), and the handshake names the transport it runs on, so it can't be
+copied onto another connection:
+
+- **TCP:** the Noise static keys of both ends (`object.noiseBinding`), checked
+  by `Peer`.
+- **WebRTC data channels:** the DTLS certificate fingerprints of both ends from
+  the SDP (`object.channelBinding`, kind `dtls`), checked by
+  `functions/channelSession`. The signaling server relays the SDP but can't
+  sign for either key, and a handshake it bridges into another connection
+  names the wrong fingerprints. Nothing else on a data channel counts as the
+  peer's until both of its handshake frames check out.
+
 ## Signing rules
 Every BIP340 signature a Fabric key makes follows five rules. A wallet that
 follows them cannot be made to sign something a site chose for it.

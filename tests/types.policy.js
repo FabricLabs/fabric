@@ -1548,3 +1548,80 @@ describe('Policy program-run hashlock', function () {
     }), /conflicts with policy\.network/);
   });
 });
+
+describe('mainnet soft tier', function () {
+  const keys = ['11', '22', '33'].map((b) => new Key({ private: b.repeat(32) }).pubkey);
+
+  it('defaults to the full threshold on mainnet', function () {
+    const vault = buildFederationVaultFromPolicy({ validators: keys, threshold: 2, networkName: 'mainnet' });
+    assert.strictEqual(vault.softMode, 'reduced');
+    assert.strictEqual(vault.softTier.threshold, 2);
+    assert.strictEqual(vault.softTier.keys.length, 3);
+  });
+
+  it('refuses a publisher-only soft tier on mainnet unless asked for', function () {
+    assert.throws(
+      () => buildFederationVaultFromPolicy({ validators: keys, threshold: 2, networkName: 'mainnet', softMode: 'publisher' }),
+      /mainnet refuses a publisher-only soft tier/
+    );
+    const optIn = buildFederationVaultFromPolicy({
+      validators: keys, threshold: 2, networkName: 'mainnet', softMode: 'publisher', allowPublisherSoftTier: true
+    });
+    assert.strictEqual(optIn.softMode, 'publisher');
+    assert.strictEqual(optIn.softTier.keys.length, 1);
+  });
+
+  it('keeps a single-signer mainnet vault and test networks as they were', function () {
+    const single = buildFederationVaultFromPolicy({ validators: keys.slice(0, 1), threshold: 1, networkName: 'mainnet', softMode: 'publisher' });
+    assert.strictEqual(single.softTier.threshold, 1);
+    const regtest = buildFederationVaultFromPolicy({ validators: keys, threshold: 2, networkName: 'regtest' });
+    assert.strictEqual(regtest.softMode, 'publisher');
+    assert.strictEqual(regtest.softTier.keys.length, 1);
+  });
+
+  it('keeps allowPublisherSoftTier in a canonical spend policy', function () {
+    const policy = Contract.canonicalSpendPolicy({ validators: keys, threshold: 2, allowPublisherSoftTier: true });
+    assert.strictEqual(policy.allowPublisherSoftTier, true);
+    assert.strictEqual(Contract.canonicalSpendPolicy({ validators: keys, threshold: 2 }).allowPublisherSoftTier, undefined);
+  });
+
+  it('applies the mainnet rule to any name that builds a mainnet address', function () {
+    for (const name of ['test', 'testnet3', 'bitcoin']) {
+      assert.throws(
+        () => buildFederationVaultFromPolicy({ validators: keys, threshold: 2, networkName: name, softMode: 'publisher' }),
+        /mainnet refuses a publisher-only soft tier/,
+        name
+      );
+      assert.strictEqual(buildFederationVaultFromPolicy({ validators: keys, threshold: 2, networkName: name }).softMode, 'reduced', name);
+    }
+    for (const name of ['regtest', 'signet', 'testnet', 'testnet4']) {
+      assert.strictEqual(buildFederationVaultFromPolicy({ validators: keys, threshold: 2, networkName: name }).softMode, 'publisher', name);
+    }
+  });
+
+  it('rebuilds an opted-in vault from its spend policy summary', function () {
+    const optIn = buildFederationVaultFromPolicy({
+      validators: keys, threshold: 2, networkName: 'mainnet', softMode: 'publisher', allowPublisherSoftTier: true
+    });
+    assert.strictEqual(optIn.spendPolicy.allowPublisherSoftTier, true);
+    const again = buildFederationVaultFromPolicy({ ...optIn.spendPolicy, networkName: optIn.spendPolicy.network });
+    assert.strictEqual(again.address, optIn.address);
+    const reduced = buildFederationVaultFromPolicy({ validators: keys, threshold: 2, networkName: 'mainnet' });
+    assert.strictEqual(reduced.spendPolicy.allowPublisherSoftTier, undefined);
+  });
+
+  it('rebuilds a stored descriptor that names a publisher tier', function () {
+    const descriptor = {
+      validators: keys.slice().sort(),
+      threshold: 2,
+      network: 'mainnet',
+      publisher: keys[0],
+      internalKeyMode: 'nums',
+      ladder: { softMode: 'publisher', csvBlocks: 144 }
+    };
+    const vault = Federation.vaultForDescriptor(descriptor);
+    assert.strictEqual(vault.softMode, 'publisher');
+    const canonical = Federation.buildDescriptor({ validators: keys, threshold: 2, network: 'mainnet', publisher: keys[0] });
+    assert.strictEqual(Federation.vaultForDescriptor(canonical).softMode, 'reduced');
+  });
+});

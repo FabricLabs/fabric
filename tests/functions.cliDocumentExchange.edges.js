@@ -271,12 +271,19 @@ describe('functions/cliDocumentExchange path & publish edges', function () {
     session.fundedTxHex = fundingTx.toHex();
 
     const broadcasts = [];
+    let refundDepth = null;
+    let inMempool = true;
     const bitcoinOk = {
       async _makeRPCRequest (method, params) {
         if (method === 'getblockchaininfo') return { blocks: 200 };
         if (method === 'sendrawtransaction') {
           broadcasts.push(params[0]);
           return 'ee'.repeat(32);
+        }
+        if (method === 'getrawtransaction') return refundDepth == null ? null : { confirmations: refundDepth };
+        if (method === 'getmempoolentry') {
+          if (inMempool) return {};
+          throw new Error('Transaction not in mempool');
         }
         return null;
       },
@@ -293,8 +300,35 @@ describe('functions/cliDocumentExchange path & publish edges', function () {
     exchange.purchaseSessions.set(session.settlementId, session);
     const ok = await exchange.refund(session.settlementId);
     assert.ok(ok.ok, ok.error);
-    assert.strictEqual(session.status, 'refunded');
+    // Broadcast is not settlement: refunded waits for a confirmation.
+    assert.strictEqual(session.status, 'refunding');
     assert.strictEqual(broadcasts.length, 1);
+
+    // Unknown to bitcoind (replaced or dropped): rebuilt and broadcast again.
+    const rebroadcast = await exchange.refund(session.settlementId);
+    assert.ok(rebroadcast.ok, rebroadcast.error);
+    assert.strictEqual(broadcasts.length, 2);
+    assert.strictEqual(session.status, 'refunding');
+
+    refundDepth = 0;
+    const waiting = await exchange.refund(session.settlementId);
+    assert.ok(waiting.ok);
+    assert.match(waiting.message, /waiting for its first confirmation/);
+    assert.strictEqual(session.status, 'refunding');
+    assert.strictEqual(broadcasts.length, 2, 'not broadcast again while in the mempool');
+
+    // Still known to the wallet at depth 0, but the mempool dropped it: rebuilt.
+    inMempool = false;
+    const dropped = await exchange.refund(session.settlementId);
+    assert.ok(dropped.ok, dropped.error);
+    assert.strictEqual(broadcasts.length, 3);
+    assert.strictEqual(session.status, 'refunding');
+    inMempool = true;
+
+    refundDepth = 1;
+    const confirmed = await exchange.refund(session.settlementId);
+    assert.ok(confirmed.ok);
+    assert.strictEqual(session.status, 'refunded');
 
     const again = await exchange.refund(session.settlementId);
     assert.ok(again.ok);

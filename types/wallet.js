@@ -1247,7 +1247,7 @@ class Wallet extends Service {
   }
 
   /**
-   * Generate {@link Script} for reclaiming funds commited to a {@link Swap}.
+   * Generate {@link Script} for reclaiming funds committed to a {@link Swap}.
    * @param {*} redeemScript
    */
   async _getRefundInputScript (redeemScript) {

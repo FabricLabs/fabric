@@ -3661,6 +3661,21 @@ class CliDocumentExchange {
       };
     }
 
+    // A broadcast refund counts only once it confirms (as Market#refundConfirmed):
+    // one replaced or dropped from the mempool is rebuilt below.
+    if (session.status === 'refunding' && session.refundTxid) {
+      const depth = await this._refundConfirmations(session.refundTxid);
+      if (depth != null && depth >= 1) {
+        session.status = 'refunded';
+        session.error = session.error || 'refunded after locktime';
+        return { ok: true, session, message: `Refund ${session.refundTxid} confirmed for ${session.settlementId}.` };
+      }
+      if (depth === 0) {
+        return { ok: true, session, message: `Refund ${session.refundTxid} for ${session.settlementId} is waiting for its first confirmation.` };
+      }
+      // Not in the mempool or the chain: build and broadcast it again.
+    }
+
     const htlc = session.htlc || {};
     const paymentAddress = session.paymentAddress || htlc.paymentAddress;
     const claimScriptHex = htlc.claimScriptHex;
@@ -3741,13 +3756,14 @@ class CliDocumentExchange {
 
     try {
       const broadcast = await bitcoin._makeRPCRequest('sendrawtransaction', [signed.txHex]);
-      session.status = 'refunded';
+      // `refunded` waits for a confirmation: run /refund again to check it.
+      session.status = 'refunding';
       session.refundTxid = broadcast || signed.txid;
-      session.error = session.error || 'refunded after locktime';
+      session.refundTxHex = signed.txHex;
       return {
         ok: true,
         session,
-        message: `Refund broadcast for ${session.settlementId}: txid=${session.refundTxid} → ${dest}`
+        message: `Refund broadcast for ${session.settlementId}: txid=${session.refundTxid} → ${dest} (refunded once it confirms)`
       };
     } catch (e) {
       session.refundTxHex = signed.txHex;
@@ -3758,6 +3774,40 @@ class CliDocumentExchange {
           `Hex stored on session.refundTxHex.`
       };
     }
+  }
+
+  /**
+   * Confirmations of a refund transaction: a number (0 = in the mempool), or
+   * null when bitcoind knows nothing of it, the wallet saw it replaced, the
+   * mempool no longer holds an unconfirmed one, or bitcoind is absent.
+   * @param {string} txid
+   * @returns {Promise<number|null>}
+   * @private
+   */
+  async _refundConfirmations (txid) {
+    const bitcoin = this._bitcoin();
+    if (!bitcoin || typeof bitcoin._makeRPCRequest !== 'function') return null;
+    // getrawtransaction needs -txindex for a confirmed tx; a refund to this
+    // wallet is also found by gettransaction.
+    for (const [method, params] of [['getrawtransaction', [String(txid), true]], ['gettransaction', [String(txid)]]]) {
+      try {
+        const tx = await bitcoin._makeRPCRequest(method, params);
+        if (!tx) continue;
+        const depth = Math.floor(Number(tx.confirmations) || 0);
+        // Negative: the wallet saw it conflicted (replaced), so rebuild it.
+        if (depth < 0) return null;
+        if (depth > 0) return depth;
+        // Zero: the wallet keeps a refund it sent even after the mempool
+        // dropped it. Count it as waiting only while the mempool holds it.
+        try {
+          await bitcoin._makeRPCRequest('getmempoolentry', [String(txid)]);
+          return 0;
+        } catch (_) {
+          return null;
+        }
+      } catch (_) { /* try the next source */ }
+    }
+    return null;
   }
 
   /**

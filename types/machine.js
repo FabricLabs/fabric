@@ -676,7 +676,7 @@ class Machine extends Actor {
   }
 
   /**
-   * Computes the next "step" for our current Vector.  Analagous to `sum`.
+   * Computes the next "step" for our current Vector.  Analogous to `sum`.
    * The top item on the stack is always the memory held at current position,
    * so counts should always begin with 0.
    * @param  {Object} input Value to pass as input.
@@ -2344,9 +2344,28 @@ function callContract (step, vm, contract) {
       accepts: vm.accepts === true,
       fromOpcode: true
     };
-    value = method === 'interpret' || method === 'step'
-      ? contract[method](flow)
-      : contract[method]();
+    switch (method) {
+      case 'interpret':
+        value = contract.interpret(flow);
+        break;
+      case 'step':
+        value = contract.step(flow);
+        break;
+      case 'programKind':
+        value = contract.programKind();
+        break;
+      case 'programSource':
+        value = contract.programSource();
+        break;
+      case 'programWitness':
+        value = contract.programWitness();
+        break;
+      case 'programContext':
+        value = contract.programContext();
+        break;
+      default:
+        return { ok: false, method: method, value: null, error: 'not a contract method: ' + method };
+    }
   } finally {
     contract._inOpcode = false;
   }

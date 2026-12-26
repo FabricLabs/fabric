@@ -1732,6 +1732,112 @@ describe('@fabric/core/types/channel hardening: watchdog', function () {
     assert.deepStrictEqual(r.actions, [{ type: 'forceClose', channelId: A.channelId, reason: 'channel-expiry', deadline: 5000, tip: closeBy }]);
   });
 
+  it('still forces a close before expiry while a cooperative close is unconfirmed', function () {
+    const { A } = opened();
+    A.close();
+    assert.strictEqual(A.state.status, 'closing');
+    const closeBy = 5000 - 144 - 144;
+    assert.strictEqual(A.tick(closeBy - 1).actions.length, 0);
+    assert.strictEqual(A.tick(closeBy).actions[0].reason, 'channel-expiry');
+  });
+
+  it('reaches closed once resolved, and then asks for nothing', function () {
+    const { A } = opened();
+    assert.throws(() => A.resolve(), /funding spend not observed/);
+    const fin = A.finalize();
+    assert.strictEqual(A.observe(fin.txHex).kind, 'local-latest');
+    assert.strictEqual(A.resolve({ txid: 'ab'.repeat(32) }), 'closed');
+    assert.strictEqual(A.state.status, 'closed');
+    assert.deepStrictEqual(A.tick(5000).actions, []);
+  });
+
+  it('records the funder refund leaf spending the funding output', function () {
+    const { A } = opened();
+    const funded = bitcoin.Transaction.fromHex(A.fundedTxHex);
+    const vout = A.funding.fundingVout != null
+      ? Number(A.funding.fundingVout)
+      : funded.outs.findIndex((o) => o.value === A.funding.capacitySats || o.value === BigInt(A.funding.capacitySats || 0));
+    const refundLeaf = A.funding.leaves.find((l) => l.id === 'refund');
+    const tx = new bitcoin.Transaction();
+    tx.addInput(Buffer.from(funded.getId(), 'hex').reverse(), vout >= 0 ? vout : 0);
+    tx.setWitness(0, [Buffer.alloc(64, 1), Buffer.from(refundLeaf.tapscriptHex, 'hex'), Buffer.alloc(33, 0xc0)]);
+    tx.addOutput(Buffer.from('0014' + '00'.repeat(20), 'hex'), typeof funded.outs[0].value === 'bigint' ? 1000n : 1000);
+    // Unconfirmed: classified, but not recorded (it may still be dropped).
+    assert.strictEqual(A.observe(tx.toHex()).kind, 'funder-refund');
+    assert.strictEqual(A.state.onChain, null);
+    assert.strictEqual(A.observe(tx.toHex(), { confirmations: 1 }).kind, 'funder-refund');
+    assert.strictEqual(A.state.onChain.kind, 'funder-refund');
+    assert.deepStrictEqual(A.tick(5000).actions, [], 'no force close once the funding output is gone');
+  });
+
+  function fundingSpend (A, opts = {}) {
+    const funded = bitcoin.Transaction.fromHex(A.fundedTxHex);
+    const vout = A.funding.fundingVout != null ? Number(A.funding.fundingVout) : 0;
+    const tx = new bitcoin.Transaction();
+    if (opts.otherFirst) {
+      // The same funding transaction's other output, spent first by a key path.
+      tx.addInput(Buffer.from(funded.getId(), 'hex').reverse(), vout === 0 ? 1 : 0);
+      tx.setWitness(0, [Buffer.alloc(64, 2)]);
+    }
+    const at = tx.addInput(Buffer.from(funded.getId(), 'hex').reverse(), vout);
+    tx.setWitness(at, opts.witness || [Buffer.alloc(64, 1)]);
+    tx.addOutput(Buffer.from('0014' + '00'.repeat(20), 'hex'), typeof funded.outs[0].value === 'bigint' ? 1000n : 1000);
+    return tx;
+  }
+
+  it('ChannelBook#onBlock records a mined funding spend, and not one from the mempool', function () {
+    const { A } = opened();
+    const book = new ChannelBook({ localPrivateKey: crypto.randomBytes(32), network: 'regtest' });
+    book._rows = () => [A];
+    const tx = fundingSpend(A);
+    book.onBlock({ height: 300, txHexes: [tx.toHex()] });
+    assert.strictEqual(A.state.onChain, null, 'no depth given');
+    book.onBlock({ height: 300, txHexes: [tx.toHex()], txids: ['ab'.repeat(32)] });
+    assert.strictEqual(A.state.onChain, null, 'not in the block');
+    book.onBlock({ height: 301, txHexes: [tx.toHex()], txids: [tx.getId()] });
+    assert.strictEqual(A.state.onChain.kind, 'unknown');
+    const other = opened().A;
+    book._rows = () => [other];
+    book.onBlock({ height: 301, txHexes: [fundingSpend(other).toHex()], confirmations: 1 });
+    assert.strictEqual(other.state.onChain.kind, 'unknown');
+  });
+
+  it('keeps the expiry force close when an unknown funding spend leaves the mempool', function () {
+    const { A } = opened();
+    const closeBy = 5000 - 144 - 144;
+    const tx = fundingSpend(A);
+    assert.strictEqual(A.observe(tx.toHex()).kind, 'unknown-funding-spend');
+    assert.strictEqual(A.state.onChain, null);
+    // Evicted: the funding output is still unspent, so the watchdog still acts.
+    assert.strictEqual(A.tick(closeBy).actions[0].reason, 'channel-expiry');
+    assert.strictEqual(A.observe(tx.toHex(), { confirmations: 2 }).kind, 'unknown-funding-spend');
+    assert.strictEqual(A.state.onChain.kind, 'unknown');
+    assert.deepStrictEqual(A.tick(closeBy).actions, []);
+  });
+
+  it('reads the channel input when another output of the funding transaction is spent first', function () {
+    const { A } = opened();
+    const refundLeaf = A.funding.leaves.find((l) => l.id === 'refund');
+    const tx = fundingSpend(A, {
+      otherFirst: true,
+      witness: [Buffer.alloc(64, 1), Buffer.from(refundLeaf.tapscriptHex, 'hex'), Buffer.alloc(33, 0xc0)]
+    });
+    assert.strictEqual(A.observe(tx.toHex(), { confirmations: 1 }).kind, 'funder-refund');
+  });
+
+  it('stays resolved when the funding spend is observed again', function () {
+    const { A } = opened();
+    const fin = A.finalize();
+    A.observe(fin.txHex);
+    A.resolve({ txid: 'ab'.repeat(32) });
+    const record = Object.assign({}, A.state.onChain);
+    assert.strictEqual(A.observe(fin.txHex).kind, 'local-latest');
+    assert.strictEqual(A.state.status, 'closed');
+    assert.deepStrictEqual(A.state.onChain, record);
+    assert.deepStrictEqual(A.tick(5000).actions, []);
+    assert.throws(() => A.close(), /already resolved/);
+  });
+
   it('never auto-fails an HTLC whose preimage is known; times out on chain when the peer will not settle', function () {
     const { A, B, clock } = opened();
     const pre = rnd();

@@ -98,8 +98,19 @@ function xOnlyOf (pubkey33) {
 function fundedOutput (opts) {
   const network = networkForFabricName(opts.networkName);
   const tx = bitcoin.Transaction.fromHex(String(opts.fundedTxHex || '').trim());
-  const vout = Htlc.findVout(tx, opts.paymentAddress, network, opts.minimumFundingSats);
-  if (vout < 0) throw new Error('Funding tx has no output matching paymentAddress.');
+  let vout;
+  if (opts.fundingVout !== undefined && opts.fundingVout !== null) {
+    // A recorded outpoint: spend exactly that output, never the first one paying the address.
+    vout = Number(opts.fundingVout);
+    const want = Buffer.from(bitcoin.address.toOutputScript(String(opts.paymentAddress || '').trim(), network));
+    const at = Number.isInteger(vout) && vout >= 0 ? tx.outs[vout] : null;
+    if (!at || !Buffer.from(at.script).equals(want) || at.value < (opts.minimumFundingSats || 0)) {
+      throw new Error('Funding output at fundingVout does not pay paymentAddress.');
+    }
+  } else {
+    vout = Htlc.findVout(tx, opts.paymentAddress, network, opts.minimumFundingSats);
+    if (vout < 0) throw new Error('Funding tx has no output matching paymentAddress.');
+  }
   const out = tx.outs[vout];
   const inputSats = Number(out.value);
   if (!Number.isFinite(inputSats) || inputSats <= 0) throw new Error('Invalid HTLC output value.');
@@ -141,6 +152,9 @@ class Htlc {
    * @param {Buffer|string} settings.paymentHash SHA256(preimage), 32 bytes
    * @param {number} [settings.minimumFundingSats] Minimum value of a matching funding output.
    * @param {number} settings.refundLocktime CLTV block height for the refund leaf
+   * @param {boolean} [settings.cooperative] Add the 2-of-2 cooperative leaf. Set it before
+   * funding: the leaf changes the address, so an escrow funded without it cannot use
+   * {@link Htlc#prepareCoop}.
    */
   constructor (settings = {}) {
     const networkName = settings.network;
@@ -158,9 +172,19 @@ class Htlc {
     const refundPubkeyHex = toBuffer(settings.refundPubkey).toString('hex');
     const claim = buildHashlockLeaf({ id: 'claim', commitmentHex: paymentHash.toString('hex'), pubkeyHex: claimPubkeyHex, preimageBytes: 32 });
     const refund = buildSpendLeaf({ id: 'refund', keys: [refundPubkeyHex], threshold: 1, after: { type: 'cltv', height: lock } });
+    // Optional third leaf: both parties sign to move the funds early (a cooperative close). It
+    // takes signatures only, so no private key ever changes hands. It changes the address.
+    // Two compressed keys that differ only in parity share one x-only key: one signature would
+    // then fill both slots of the 2-of-2 leaf.
+    if (settings.cooperative === true && xOnlyOf(settings.claimPubkey).equals(xOnlyOf(settings.refundPubkey))) {
+      throw new Error('A cooperative escrow needs two distinct x-only keys.');
+    }
+    const coop = settings.cooperative === true
+      ? buildSpendLeaf({ id: 'coop', keys: [claimPubkeyHex, refundPubkeyHex], threshold: 2 })
+      : null;
     const tree = composeTaprootTree({
       network: networkName || 'mainnet',
-      leaves: [claim, refund],
+      leaves: coop ? [claim, refund, coop] : [claim, refund],
       internalPubkeyHex: TAPROOT_INTERNAL_NUMS.toString('hex')
     });
 
@@ -176,6 +200,9 @@ class Htlc {
     this.output = Buffer.from(tree.output);
     this.claimScript = Buffer.from(claim.script);
     this.refundScript = Buffer.from(refund.script);
+    this.cooperative = !!coop;
+    this.coopScript = coop ? Buffer.from(coop.script) : null;
+    this._coopKeys = coop ? coop.keys.map((k) => Buffer.from(k, 'hex').subarray(1)) : [];
     this.merkleRootHex = tree.merkleRootHex;
     this._leaves = tree.leafScripts;
   }
@@ -191,8 +218,10 @@ class Htlc {
    * @returns {Buffer}
    */
   controlBlock (leaf) {
-    if (leaf !== 'claim' && leaf !== 'refund') throw new Error('Htlc: leaf must be "claim" or "refund"');
-    const leafScript = leaf === 'claim' ? this.claimScript : this.refundScript;
+    if (leaf !== 'claim' && leaf !== 'refund' && !(leaf === 'coop' && this.cooperative)) {
+      throw new Error('Htlc: leaf must be "claim", "refund" or (when cooperative) "coop"');
+    }
+    const leafScript = leaf === 'claim' ? this.claimScript : (leaf === 'refund' ? this.refundScript : this.coopScript);
     return buildControlBlockForLeaf(this._leaves, leafScript, TAPROOT_INTERNAL_NUMS);
   }
 
@@ -217,20 +246,105 @@ class Htlc {
 
   /**
    * Unsigned claim PSBT (see {@link Htlc.prepareClaimPsbt}).
-   * @param {Object} opts `{ fundedTxHex, preimage, destinationAddress, feeSats }`
+   * @param {Object} opts `{ fundedTxHex, fundingVout?, preimage, destinationAddress, feeSats }`
    * @returns {Object}
    */
   prepareClaim (opts = {}) {
-    return Htlc.prepareClaimPsbt(Object.assign({}, this._spendBase(), opts, { preimage32: opts.preimage }));
+    return Htlc.prepareClaimPsbt(Object.assign({}, this._spendBase(), opts, { preimage32: opts.preimage, controlBlock: this.controlBlock('claim') }));
   }
 
   /**
    * Unsigned refund PSBT (see {@link Htlc.prepareRefundPsbt}).
-   * @param {Object} opts `{ fundedTxHex, destinationAddress, feeSats }`
+   * @param {Object} opts `{ fundedTxHex, fundingVout?, destinationAddress, feeSats }`
    * @returns {Object}
    */
   prepareRefund (opts = {}) {
-    return Htlc.prepareRefundPsbt(Object.assign({}, this._spendBase(), { refundLocktimeHeight: this.refundLocktime }, opts));
+    return Htlc.prepareRefundPsbt(Object.assign({}, this._spendBase(), { refundLocktimeHeight: this.refundLocktime, controlBlock: this.controlBlock('refund') }, opts));
+  }
+
+  /**
+   * Unsigned cooperative spend (needs `cooperative: true`): moves the funded output to
+   * `destinationAddress` through the 2-of-2 leaf, with no timelock. The L1 giver builds it for
+   * a refund; the claimer signs it (a signature only), and the builder signs and finalizes.
+   * @param {Object} opts `{ fundedTxHex, fundingVout?, destinationAddress, feeSats }`
+   * @returns {{ psbt: Object, vout: number, inputSats: number, destSats: number, fee: number }}
+   */
+  prepareCoop (opts = {}) {
+    if (!this.cooperative) throw new Error('Htlc: not a cooperative escrow');
+    const { network, tx, vout, out, inputSats, fee, destSats } = fundedOutput(Object.assign({}, this._spendBase(), opts, {
+      controlBlock: this.controlBlock('coop'),
+      // Two signatures in place of a signature and a 32-byte preimage.
+      extraWitnessBytes: 32
+    }));
+    const psbt = new bitcoin.Psbt({ network });
+    psbt.addInput({
+      hash: tx.getId(),
+      index: vout,
+      witnessUtxo: { script: out.script, value: BigInt(inputSats) },
+      ...taprootPsbtInputFields({
+        tapInternalKey: TAPROOT_INTERNAL_NUMS,
+        script: this.coopScript,
+        controlBlock: this.controlBlock('coop'),
+        leafVersion: bip341.LEAF_VERSION_TAPSCRIPT
+      })
+    });
+    psbt.addOutput({ address: String(opts.destinationAddress || '').trim(), value: BigInt(destSats) });
+    return { psbt, vout, inputSats, destSats, fee };
+  }
+
+  /**
+   * Add this party's signature to a cooperative PSBT. Only a signature is added, and the same
+   * call refuses a PSBT that does not spend this escrow's cooperative leaf to one output.
+   * @param {Buffer|Object} psbtOrBytes PSBT bytes or a Psbt.
+   * @param {Buffer|string} priv32 This party's private key.
+   * @returns {Buffer} PSBT bytes carrying the new signature.
+   */
+  signCoop (psbtOrBytes, priv32) {
+    const psbt = this._coopPsbt(psbtOrBytes);
+    psbt.signInput(0, Htlc.signerFromPriv32(priv32));
+    return Buffer.from(psbt.toBuffer());
+  }
+
+  /**
+   * Finalize a cooperative PSBT that carries both signatures and extract the transaction.
+   * @param {Buffer|Object} psbtOrBytes
+   * @returns {{ txHex: string, txid: string }}
+   */
+  finalizeCoop (psbtOrBytes) {
+    const psbt = this._coopPsbt(psbtOrBytes);
+    const input = psbt.data.inputs[0];
+    const leaf = input.tapLeafScript[0];
+    const leafHash = Buffer.from(bip341.tapleafHash({ output: leaf.script, version: leaf.leafVersion }));
+    const sigs = new Map();
+    for (const t of input.tapScriptSig || []) {
+      if (!Buffer.from(t.leafHash).equals(leafHash)) continue;
+      if (t.signature.length !== 64) throw new Error('Htlc: only 64-byte SIGHASH_DEFAULT signatures are accepted');
+      sigs.set(Buffer.from(t.pubkey).toString('hex'), Buffer.from(t.signature));
+    }
+    const ordered = this._coopKeys.map((k) => sigs.get(k.toString('hex')));
+    if (ordered.some((s) => !s)) throw new Error('Htlc: both cooperative signatures are required');
+    if (!psbt.validateSignaturesOfInput(0, (pubkey, msghash, signature) => ecc.verifySchnorr(msghash, pubkey, signature))) {
+      throw new Error('Htlc: a cooperative signature does not verify');
+    }
+    // CHECKSIGADD reads the first key's signature from the top of the stack.
+    const witness = [...ordered.reverse(), leaf.script, leaf.controlBlock];
+    psbt.finalizeInput(0, () => ({ finalScriptWitness: psbtutils.witnessStackToScriptWitness(witness) }));
+    const extracted = psbt.extractTransaction();
+    return { txHex: extracted.toHex(), txid: extracted.getId() };
+  }
+
+  /** @private */
+  _coopPsbt (psbtOrBytes) {
+    if (!this.cooperative) throw new Error('Htlc: not a cooperative escrow');
+    const psbt = Buffer.isBuffer(psbtOrBytes) || psbtOrBytes instanceof Uint8Array
+      ? bitcoin.Psbt.fromBuffer(Buffer.from(psbtOrBytes), { network: this.network })
+      : psbtOrBytes;
+    const inputs = psbt.data.inputs;
+    if (inputs.length !== 1 || psbt.txOutputs.length !== 1) throw new Error('Htlc: a cooperative spend has one input and one output');
+    const leaves = inputs[0].tapLeafScript || [];
+    if (leaves.length !== 1 || !Buffer.from(leaves[0].script).equals(this.coopScript)) throw new Error('Htlc: PSBT does not spend the cooperative leaf');
+    if (!Buffer.from(inputs[0].witnessUtxo.script).equals(this.output)) throw new Error('Htlc: PSBT does not spend this escrow');
+    return psbt;
   }
 
   /** @private */
@@ -408,7 +522,7 @@ class Htlc {
     const preimage = toBuffer(opts.preimage32, 'preimage32');
     if (preimage.length !== 32) throw new Error('preimage must be 32 bytes.');
 
-    const controlBlock = Htlc.controlBlockFor(claimBuf, refundBuf, claimBuf);
+    const controlBlock = opts.controlBlock ? toBuffer(opts.controlBlock, 'controlBlock') : Htlc.controlBlockFor(claimBuf, refundBuf, claimBuf);
     const psbt = new bitcoin.Psbt({ network });
     psbt.addInput({
       hash: tx.getId(),
@@ -452,7 +566,7 @@ class Htlc {
     const lock = Number(opts.refundLocktimeHeight);
     if (!Number.isFinite(lock) || lock < 1) throw new Error('refundLocktimeHeight is required.');
 
-    const controlBlock = Htlc.controlBlockFor(claimBuf, refundBuf, refundBuf);
+    const controlBlock = opts.controlBlock ? toBuffer(opts.controlBlock, 'controlBlock') : Htlc.controlBlockFor(claimBuf, refundBuf, refundBuf);
     const psbt = new bitcoin.Psbt({ network });
     psbt.setLocktime(lock);
     psbt.addInput({
@@ -546,11 +660,15 @@ class Htlc {
    */
   /**
    * Fee for a claim or refund. An explicit `feeSats` wins. Otherwise
-   * `feerate` (sat/vB) times the measured 162 vB claim. Neither falls back
-   * to {@link Htlc.DEFAULT_FEE_SATS}.
+   * `feerate` (sat/vB) times the measured 162 vB claim, plus 8 vB for each
+   * level the spent leaf sits below the two-leaf tree (a `controlBlock`
+   * longer than 65 bytes: the cooperative escrow's claim is one level
+   * deeper). With neither, {@link Htlc.DEFAULT_FEE_SATS}.
    * @param {Object} [opts]
    * @param {number} [opts.feeSats]
    * @param {number} [opts.feerate]
+   * @param {Buffer|string} [opts.controlBlock] control block of the leaf spent
+   * @param {number} [opts.extraWitnessBytes] witness bytes beyond the claim's (a second signature)
    * @returns {number}
    */
   static spendFeeSats (opts = {}) {
@@ -559,7 +677,19 @@ class Htlc {
       if (!Number.isFinite(fee) || fee < 1) throw new Error('feeSats must be a positive integer');
       return fee;
     }
-    if (opts.feerate != null && opts.feerate !== '') return Htlc.claimFeeSats(opts.feerate);
+    if (opts.feerate != null && opts.feerate !== '') {
+      const rate = Number(opts.feerate);
+      const base = Htlc.claimFeeSats(rate);
+      let cbLen = 0;
+      if (opts.controlBlock) {
+        cbLen = Buffer.isBuffer(opts.controlBlock)
+          ? opts.controlBlock.length
+          : String(opts.controlBlock).length / 2;
+      }
+      const extraWitness = Math.max(0, cbLen - 65) + Math.max(0, Number(opts.extraWitnessBytes) || 0);
+      const extraVbytes = Math.ceil(extraWitness / 4);
+      return extraVbytes ? Math.ceil(rate * (HTLC_CLAIM_MEASURED_VBYTES + extraVbytes)) : base;
+    }
     return DEFAULT_FEE_SATS;
   }
 

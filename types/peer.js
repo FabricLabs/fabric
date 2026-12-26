@@ -702,6 +702,7 @@ const {
   isDocumentInventoryResponseType
 } = require('./document').publishEnvelope;
 const Htlc = require('./htlc');
+const { isMainnetNetwork: isMainnetNetworkName } = require('../constants');
 const { resolveFabricPeerInterface } = require('../functions/fabricListenInterface');
 const DocumentBook = require('./documentBook');
 const {
@@ -945,7 +946,11 @@ class Peer extends Service {
       },
       // Attach P2TR HTLC fields on offerBtc inventory responses.
       attachInventoryHtlc: false,
+      // Seller HTLC refund lock: tip + inventoryHtlcLockBlocks when `tipHeight`
+      // (`() => number`) gives the tip; else the fixed height (never on mainnet).
       inventoryHtlcLocktimeHeight: null,
+      inventoryHtlcLockBlocks: 144,
+      tipHeight: null,
       inventoryBlobChunkBytes: Document.CHUNK_BYTES,
       // Privacy-preserving DocumentRequest rewrite + fee skim when maxSats set.
       relayPrivateDocumentRequests: false,
@@ -2276,6 +2281,103 @@ class Peer extends Service {
   connectTo (address) {
     this._connect(address, { trusted: true });
     return this;
+  }
+
+  /**
+   * Opt in to a swap market's public gossip (ads and advisories). No public body is accepted or
+   * relayed for a market until it is subscribed. The subscription gates public bodies only: a
+   * valid direct swap body still emits `swap:message` for a market this peer has not subscribed.
+   * @param {Buffer|string} marketId 32-byte market id.
+   * @returns {Peer}
+   */
+  subscribeMarket (marketId) {
+    const hex = Buffer.isBuffer(marketId) ? marketId.toString('hex') : String(marketId).toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(hex)) throw new TypeError('marketId must be 32 bytes');
+    if (!this._swapMarkets) this._swapMarkets = new Set();
+    this._swapMarkets.add(hex);
+    return this;
+  }
+
+  /**
+   * @param {Buffer|string} marketId
+   * @returns {Peer}
+   */
+  unsubscribeMarket (marketId) {
+    const hex = Buffer.isBuffer(marketId) ? marketId.toString('hex') : String(marketId).toLowerCase();
+    if (this._swapMarkets) this._swapMarkets.delete(hex);
+    return this;
+  }
+
+  /**
+   * @param {string|null} marketHex
+   * @returns {boolean}
+   */
+  isSubscribedMarket (marketHex) {
+    return !!(marketHex && this._swapMarkets && this._swapMarkets.has(marketHex));
+  }
+
+  /** @returns {Array<string>} Subscribed market ids (hex). */
+  markets () {
+    return this._swapMarkets ? Array.from(this._swapMarkets) : [];
+  }
+
+  /**
+   * Relay of public swap bodies is off unless `settings.swap.relay` is true.
+   * @private
+   */
+  _swapRelayEnabled () {
+    return !!(this.settings.swap && this.settings.swap.relay === true);
+  }
+
+  /**
+   * Typed fields of a swap body that is well formed, valid and signed by its author, or null.
+   * @private
+   * @param {Message} message
+   * @returns {Object|null}
+   */
+  _swapBodyFields (message) {
+    if (!message || !message.raw || !Buffer.isBuffer(message.raw.type)) return null;
+    const def = Message.SWAP_BODIES.byOpcode.get(message.raw.type.readUInt32BE(0));
+    if (!def) return null;
+    let fields = null;
+    try {
+      fields = message.toFields();
+    } catch (_) {
+      return null;
+    }
+    if (!fields || !def.verify(fields) || !Message.SWAP_BODIES.validate(def.name, fields).ok) return null;
+    return fields;
+  }
+
+  /**
+   * May this swap body be forwarded to other peers? Only public bodies (ads, advisories),
+   * only when valid and signed, only for a subscribed market, and only with swap relay on.
+   * Used both for a bare swap frame and for one inside a `P2P_RELAY` envelope.
+   * @private
+   * @param {Message} message
+   * @param {Object} [checked] Fields already returned by {@link Peer#_swapBodyFields}.
+   * @returns {boolean}
+   */
+  _swapMayRelay (message, checked = null) {
+    if (!this._swapRelayEnabled()) return false;
+    const opcode = message && message.raw && Buffer.isBuffer(message.raw.type) ? message.raw.type.readUInt32BE(0) : null;
+    if (!Message.SWAP_BODIES.PUBLIC.includes(opcode)) return false;
+    const fields = checked || this._swapBodyFields(message);
+    if (!fields) return false;
+    return this.isSubscribedMarket(fields.marketId ? fields.marketId.toString('hex') : null);
+  }
+
+  /**
+   * Write one frame to one connection only. Nothing is flooded.
+   * @param {string} connectionId Key in {@link Peer#connections}.
+   * @param {Message} message
+   * @returns {boolean} Whether the connection exists.
+   */
+  sendDirect (connectionId, message) {
+    const connection = this.connections[connectionId];
+    if (!connection) return false;
+    connection._writeFabric(message.toBuffer());
+    return true;
   }
 
   relayFrom (origin, message, socket = null) {
@@ -3823,6 +3925,51 @@ class Peer extends Service {
           signerPubkeyHex
         }));
         break;
+      case 'SWAP_AD':
+      case 'SWAP_REQUEST':
+      case 'SWAP_AGREEMENT':
+      case 'SWAP_FUNDED':
+      case 'SWAP_CANCEL':
+      case 'SWAP_COOP':
+      case 'SWAP_ADVISORY': {
+        // V1 swap bodies: typed, exact, signed by `author`. Public bodies (ads, advisories) are
+        // accepted only for markets this peer subscribed to and are relayed only when relay is on
+        // for that market. Every other body is point to point and is never relayed.
+        const opcode = message.raw.type.readUInt32BE(0);
+        const def = Message.SWAP_BODIES.byOpcode.get(opcode);
+        const swapFields = this._swapBodyFields(message);
+        if (!swapFields) {
+          this.emit('warning', `[FABRIC:PEER] ${message.type} rejected: malformed, invalid or badly signed`);
+          break;
+        }
+        const isPublic = Message.SWAP_BODIES.PUBLIC.includes(opcode);
+        // A directed body must come straight from its author's connection: one peeled from a
+        // P2P_FORWARD or unwrapped from a P2P_RELAY reached us through another peer.
+        if (!isPublic && (!delivery.allowTcpOriginSideEffects || (Number(opts.relayDepth) || 0) > 0)) {
+          this.emit('warning', `[FABRIC:PEER] ${message.type} rejected: directed swap body not delivered by its author`);
+          break;
+        }
+        // Directed bodies keep signer continuity: the pin check above ties the AMP signer to the
+        // connection, so the body's author must be that same key.
+        if (!isPublic && swapFields.author.toString('hex') !== normalizePeerPubkeyHex(signerPubkeyHex)) {
+          this.emit('warning', `[FABRIC:PEER] ${message.type} rejected: body author is not the sending peer`);
+          break;
+        }
+        const marketHex = swapFields.marketId ? swapFields.marketId.toString('hex') : null;
+        if (isPublic && !this.isSubscribedMarket(marketHex)) break;
+        this.emit('swap:message', {
+          type: message.type,
+          name: def.name,
+          fields: swapFields,
+          origin,
+          signer: swapFields.author,
+          wireMessage: message
+        });
+        if (delivery.allowMeshRelay && origin && origin.name && this._swapMayRelay(message, swapFields)) {
+          this.relayFrom(origin.name, message);
+        }
+        break;
+      }
       case 'P2P_RELAY':
         if (!origin || origin.name == null) break;
         {
@@ -4535,6 +4682,9 @@ class Peer extends Service {
       const type = decoded.type;
       if (typeof type !== 'string' || Message.DEPRECATED_WIRE_TYPES.includes(type)) return false;
       if (/^(PASSPORT|DELEGATION)_/.test(type)) return false;
+      // Swap bodies follow the swap policy inside an envelope too: directed bodies never,
+      // public ones only when valid, for a subscribed market, with swap relay on.
+      if (Message.SWAP_BODIES.byOpcode.has(decoded.raw.type.readUInt32BE(0))) return this._swapMayRelay(decoded);
       if (type !== 'P2P_RELAY') return true;
       buffer = body;
     }
@@ -6100,7 +6250,7 @@ class Peer extends Service {
         });
       return;
     }
-    this._quoteDocumentExchange(row, body, open, { plaintextFor, priceSats, refundLocktime: this.settings.inventoryHtlcLocktimeHeight || undefined }, abortRaw, creditRequest);
+    this._quoteDocumentExchange(row, body, open, { plaintextFor, priceSats, refundLocktime: this._sellerHtlcLock() || undefined }, abortRaw, creditRequest);
   }
 
   /**
@@ -6947,6 +7097,34 @@ class Peer extends Service {
   }
 
   /**
+   * Seller: refund height for a new HTLC offer. With a chain tip
+   * (`settings.tipHeight`) it is the tip plus `inventoryHtlcLockBlocks` (at
+   * least `Htlc.minimumLockBlocks()`), so the claim window never shrinks as the
+   * chain grows. Without one it is the fixed `inventoryHtlcLocktimeHeight`,
+   * which mainnet refuses: a fixed height drifts into `claimRefusal` and lets
+   * buyers refund at once.
+   * @returns {number|null} absolute block height, or null when no lock can be given
+   */
+  _sellerHtlcLock () {
+    let tip = null;
+    if (typeof this.settings.tipHeight === 'function') {
+      try {
+        const raw = this.settings.tipHeight();
+        // A missing tip (null, '') is unknown, not height 0.
+        const t = (raw == null || raw === '') ? NaN : Number(raw);
+        if (Number.isFinite(t) && t > 0) tip = Math.floor(t);
+      } catch (_) { /* tip unknown */ }
+    }
+    if (tip != null) {
+      const relative = Math.floor(Number(this.settings.inventoryHtlcLockBlocks) || 0);
+      return tip + Math.max(Htlc.minimumLockBlocks(), relative);
+    }
+    if (isMainnetNetworkName(this.settings.network)) return null;
+    const fixed = Number(this.settings.inventoryHtlcLocktimeHeight);
+    return Number.isFinite(fixed) && fixed >= 1 ? Math.floor(fixed) : null;
+  }
+
+  /**
    * @param {object} item
    * @param {object} req inventory request object
    * @param {string} contentHashHex
@@ -6963,8 +7141,8 @@ class Peer extends Service {
       }
     } catch (_) { /* ignore */ }
     if (!sellerCompressed) return null;
-    const lock = Number(this.settings.inventoryHtlcLocktimeHeight);
-    if (!Number.isFinite(lock) || lock < 1) return null;
+    const lock = this._sellerHtlcLock();
+    if (lock == null) return null;
     const paymentHash32 = Buffer.from(String(contentHashHex), 'hex');
     if (paymentHash32.length !== 32) return null;
     const built = new Htlc({

@@ -2204,7 +2204,8 @@ class ChannelSession {
     s.feerate = r.feerate || null;
     s.settled = s.settled.slice(0, r.settledLength);
     s.transfers = (s.transfers || []).filter((t) => t.number <= r.number);
-    s.status = r.status;
+    // A channel resolved meanwhile stays resolved.
+    if (s.status !== 'closed') s.status = r.status;
     s.pending = null;
     s.remoteSig = s.lastSigned && s.lastSigned.number === r.number ? s.lastSigned.sig : null;
     this._localCommitment = this._buildLocal(s.htlcs, s.number, r, r.feeSats);
@@ -2809,7 +2810,7 @@ class ChannelSession {
     const bodies = [];
     const timeouts = [];
     const actions = [];
-    if (!(tip > 0)) return { bodies, timeouts, actions, status: s.status };
+    if (!(tip > 0) || s.status === 'closed') return { bodies, timeouts, actions, status: s.status };
     const id = this.channelId;
     const delay = Number(this.funding.toSelfDelay);
     const safety = s.policy.htlcSafetyBlocks;
@@ -2849,7 +2850,10 @@ class ChannelSession {
       }
     }
     const closeBy = Number(this.funding.expireAfter.height) - delay - s.policy.closeMarginBlocks;
-    if (!force && s.lastSigned && s.status !== 'closing' && tip >= closeBy) force = { reason: 'channel-expiry', deadline: Number(this.funding.expireAfter.height) };
+    // Also while `closing`: a cooperative close that never confirmed must not
+    // carry the channel past `expireAfter`, where the funder's refund leaf
+    // sweeps the whole funding output whatever the balances.
+    if (!force && s.lastSigned && s.status !== 'closed' && tip >= closeBy) force = { reason: 'channel-expiry', deadline: Number(this.funding.expireAfter.height) };
     if (force && !onChain) actions.unshift({ type: 'forceClose', channelId: id, reason: force.reason, deadline: force.deadline, tip });
     return { bodies, timeouts, actions, status: s.status };
   }
@@ -2860,7 +2864,7 @@ class ChannelSession {
    * justice transaction and a `FraudProof` — or an HTLC spend whose witness
    * reveals preimages we are owed.
    * @param {string} txHex
-   * @param {object} [opts] `{ destinationAddress?, feeSats?, excludeVouts?, perOutput?, inclusion?: { blockHeaderHex, txids } }` — `excludeVouts` skips stale outputs already spent; `perOutput` also returns one justice tx per output (`justiceSpends`); `inclusion` lets a stale-commitment proof carry an SPV branch binding the broadcast to a block header
+   * @param {object} [opts] `{ destinationAddress?, feeSats?, excludeVouts?, perOutput?, confirmations?, inclusion?: { blockHeaderHex, txids } }` — `excludeVouts` skips stale outputs already spent; `perOutput` also returns one justice tx per output (`justiceSpends`); `confirmations` is the spend's depth: a funding spend that is not one of the channel's commitments (the funder's refund, a cooperative close, anything else) is recorded only once it is confirmed, so a mempool transaction that is later dropped cannot switch off the expiry force close; `inclusion` lets a stale-commitment proof carry an SPV branch binding the broadcast to a block header
    * @returns {object} `{ kind, txid, justice?, justiceSpends?, fraudProof?, preimages? }`
    */
   observe (txHex, opts = {}) {
@@ -2871,7 +2875,12 @@ class ChannelSession {
     const fundingVout = this.funding.fundingVout != null ? Number(this.funding.fundingVout) : null;
     const spendsFunding = tx.ins.some((i) => Buffer.from(i.hash).reverse().toString('hex') === fundingTxid && (fundingVout == null || i.index === fundingVout));
     if (spendsFunding) {
-      const mark = (kind, number) => { s.status = 'closing'; s.onChain = { txid, kind, number }; };
+      // A resolved channel stays resolved: a repeated observation changes nothing.
+      const mark = (kind, number) => {
+        if (s.status === 'closed') return;
+        s.status = 'closing';
+        s.onChain = { txid, kind, number };
+      };
       if ((this._localCommitment && txid === this._localCommitment.txid) || (s.lastSigned && txid === s.lastSigned.txid)) {
         mark('local-latest', s.lastSigned && txid === s.lastSigned.txid ? s.lastSigned.number : s.number);
         return { kind: 'local-latest', txid };
@@ -2901,7 +2910,22 @@ class ChannelSession {
         }).toBody();
         return Object.assign({ kind: 'stale', txid, number: stale.number, justice, fraudProof, inclusion }, justiceSpends ? { justiceSpends } : {});
       }
-      return { kind: 'unknown-funding-spend', txid };
+      // Once confirmed the funding output is gone either way: stop asking for a force close.
+      // Unconfirmed, it may still be dropped or replaced, so nothing is recorded yet.
+      const confirmed = Number(opts.confirmations) >= 1;
+      const refundLeaf = (this.funding.leaves || []).find((l) => l && l.id === 'refund');
+      const input = tx.ins.find((i) => Buffer.from(i.hash).reverse().toString('hex') === fundingTxid && (fundingVout == null || i.index === fundingVout));
+      const raw = input && Array.isArray(input.witness) ? input.witness : [];
+      // BIP 341: with two or more elements, a last one starting 0x50 is the annex.
+      const lastItem = raw.length >= 2 ? raw[raw.length - 1] : null;
+      const witness = lastItem && lastItem.length > 0 && lastItem[0] === 0x50 ? raw.slice(0, -1) : raw;
+      const leafScript = witness.length >= 2 ? Buffer.from(witness[witness.length - 2]).toString('hex') : null;
+      if (refundLeaf && refundLeaf.tapscriptHex && leafScript === String(refundLeaf.tapscriptHex).toLowerCase()) {
+        if (confirmed) mark('funder-refund', null);
+        return { kind: 'funder-refund', txid, confirmed };
+      }
+      if (confirmed) mark('unknown', null);
+      return { kind: 'unknown-funding-spend', txid, confirmed };
     }
     const hashes = s.htlcs.map((h) => h.paymentHashHex)
       .concat(s.lastSigned ? s.lastSigned.htlcs.map((h) => h.paymentHashHex) : [])
@@ -2943,11 +2967,33 @@ class ChannelSession {
   }
 
   /**
+   * Mark the channel finally resolved (`closed`): the funding spend is on chain
+   * and the host has swept, or given up, every output this side is owed
+   * (delayed `to_local`, HTLC claims and timeouts, justice spends). From then
+   * on {@link ChannelSession#tick} returns no actions.
+   * @param {Object} [opts]
+   * @param {string} [opts.txid] last sweep, kept for the record
+   * @returns {string} the new status
+   */
+  resolve (opts = {}) {
+    const s = this._state;
+    if (s.status === 'closed') return s.status;
+    if (!s.onChain) throw new Error('resolve: funding spend not observed on chain');
+    s.status = 'closed';
+    s.onChain = Object.assign({}, s.onChain, {
+      resolvedAt: Date.now(),
+      resolvedTxid: opts.txid ? String(opts.txid).toLowerCase() : null
+    });
+    return s.status;
+  }
+
+  /**
    * Cooperative close: no HTLCs pending, latest balances. Returns a
    * `ChannelClose` proposal; the reply countersigns and both finalize.
    * @returns {object}
    */
   close () {
+    if (this._state.status === 'closed') throw new Error('close: channel already resolved');
     if (this._state.htlcs.length) throw new Error('close: settle pending HTLCs first');
     if (this.busy) throw new Error('close: channel busy');
     const body = this._propose([], { localSats: this._state.localSats, remoteSats: this._state.remoteSats }, { type: CHANNEL_BODY_TYPES.Close, intent: { kind: 'close' } });
