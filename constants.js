@@ -374,6 +374,17 @@ const JSON_CALL_TYPE = 16000;
 const PATCH_MESSAGE_TYPE = 1024;
 /** Contract negotiation: batched Fabric messages + chain Merkle root + JSON Patch (RFC 6902) — see docs/CONTRACT_PROPOSAL.md */
 const CONTRACT_PROPOSAL_TYPE = 138; // 0x8A (POLICY.md / MESSAGES.md)
+/**
+ * Swap family (V1 typed bodies, `types/swap/bodies.js`). A changed layout takes a new opcode;
+ * layouts are never extended by appending.
+ */
+const SWAP_AD_TYPE = 0x5300;
+const SWAP_REQUEST_TYPE = 0x5301;
+const SWAP_AGREEMENT_TYPE = 0x5302;
+const SWAP_FUNDED_TYPE = 0x5303;
+const SWAP_CANCEL_TYPE = 0x5304;
+const SWAP_COOP_TYPE = 0x5305;
+const SWAP_ADVISORY_TYPE = 0x5306;
 
 // Opcodes
 const OP_CYCLE = '00';
@@ -943,6 +954,13 @@ module.exports = {
   JSON_CALL_TYPE,
   PATCH_MESSAGE_TYPE,
   CONTRACT_PROPOSAL_TYPE,
+  SWAP_AD_TYPE,
+  SWAP_REQUEST_TYPE,
+  SWAP_AGREEMENT_TYPE,
+  SWAP_FUNDED_TYPE,
+  SWAP_CANCEL_TYPE,
+  SWAP_COOP_TYPE,
+  SWAP_ADVISORY_TYPE,
   SESSION_START,
   VERSION_NUMBER
 };

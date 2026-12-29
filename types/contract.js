@@ -1021,6 +1021,8 @@ class Contract extends Service {
     if (opts.softThreshold != null && Number.isFinite(Number(opts.softThreshold))) {
       out.softThreshold = Number(opts.softThreshold);
     }
+    // Opt-in to one-key recovery on mainnet (refused there by default).
+    if (opts.allowPublisherSoftTier === true) out.allowPublisherSoftTier = true;
     if (opts.internalKeyMode) {
       const mode = String(opts.internalKeyMode).trim().toLowerCase();
       if (mode === 'musig2' || mode === 'auto') {
@@ -1104,9 +1106,10 @@ class Contract extends Service {
       );
     }
 
+    // Unset: synthesizeDefaultLadder picks per network (reduced on mainnet).
     const softMode = (overrides.spendPolicy && overrides.spendPolicy.softMode)
       || genesis.spendPolicy.softMode
-      || 'publisher';
+      || null;
     const policyInput = Object.assign({}, genesis.spendPolicy, overrides.spendPolicy || {}, {
       network,
       validators,
@@ -1131,6 +1134,7 @@ class Contract extends Service {
         csvBlocks,
         softMode: policyInput.softMode,
         softThreshold: policyInput.softThreshold,
+        allowPublisherSoftTier: policyInput.allowPublisherSoftTier === true,
         hashlock: policyInput.hashlock || null,
         extraLeaves: policyInput.extraLeaves || null,
         internalKeyMode: policyInput.internalKeyMode
@@ -1156,6 +1160,11 @@ class Contract extends Service {
       height: bitcoinHeight
     });
 
+    // The soft tier actually built: one key for a multi-key vault is `publisher`.
+    const builtSoftMode = validators.length > 1
+      ? ((soft && soft.threshold === 1 && Array.isArray(soft.keys) && soft.keys.length === 1) ? 'publisher' : 'reduced')
+      : String(policyInput.softMode || 'publisher');
+
     const resolvedCsv = soft && soft.after && soft.after.blocks != null
       ? Number(soft.after.blocks)
       : csvBlocks;
@@ -1174,7 +1183,7 @@ class Contract extends Service {
       csvBlocks: resolvedCsv,
       // Deposit UX alias of csvBlocks (same ladder delay).
       depositMaturityBlocks: resolvedCsv,
-      softMode: String(policyInput.softMode || 'publisher'),
+      softMode: builtSoftMode,
       softTier: soft || null,
       scheme: 'taproot-authority-ladder-v1',
       spendPolicy: {
@@ -1182,7 +1191,11 @@ class Contract extends Service {
         validators: validators.slice(),
         threshold,
         csvBlocks: resolvedCsv,
-        softMode: String(policyInput.softMode || 'publisher'),
+        softMode: builtSoftMode,
+        // Keep the opt-in so the summary rebuilds the same vault.
+        ...(policyInput.allowPublisherSoftTier === true && builtSoftMode === 'publisher' && threshold > 1
+          ? { allowPublisherSoftTier: true }
+          : {}),
         network: built.network,
         // Effective mode (one-validator musig2 still builds NUMS).
         internalKeyMode: built.internalPubkeyHex === Policy.TAPROOT_INTERNAL_NUMS.toString('hex')

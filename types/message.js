@@ -81,6 +81,13 @@ const {
   JSON_CALL_TYPE,
   PATCH_MESSAGE_TYPE,
   CONTRACT_PROPOSAL_TYPE,
+  SWAP_AD_TYPE,
+  SWAP_REQUEST_TYPE,
+  SWAP_AGREEMENT_TYPE,
+  SWAP_FUNDED_TYPE,
+  SWAP_CANCEL_TYPE,
+  SWAP_COOP_TYPE,
+  SWAP_ADVISORY_TYPE,
   BLOCK_CANDIDATE,
   PEER_CANDIDATE,
   SESSION_START,
@@ -110,6 +117,8 @@ const {
 } = require('../constants');
 
 const { tryParseWireJson } = require('../functions/wireJson');
+const Body = require('./body');
+const swapBodies = require('./swap/bodies');
 const { fabricCanonicalJson, jsonSafe } = require('../functions/fabricCanonicalJson');
 
 /**
@@ -405,6 +414,13 @@ const WIRE_TYPE_DECODE_ORDER = Object.freeze([
   [JSON_CALL_TYPE, 'JSON_CALL'],
   [PATCH_MESSAGE_TYPE, 'JSON_PATCH'],
   [CONTRACT_PROPOSAL_TYPE, 'CONTRACT_PROPOSAL'],
+  [SWAP_AD_TYPE, 'SWAP_AD'],
+  [SWAP_REQUEST_TYPE, 'SWAP_REQUEST'],
+  [SWAP_AGREEMENT_TYPE, 'SWAP_AGREEMENT'],
+  [SWAP_FUNDED_TYPE, 'SWAP_FUNDED'],
+  [SWAP_CANCEL_TYPE, 'SWAP_CANCEL'],
+  [SWAP_COOP_TYPE, 'SWAP_COOP'],
+  [SWAP_ADVISORY_TYPE, 'SWAP_ADVISORY'],
   [P2P_START_CHAIN, 'P2P_START_CHAIN'],
   [P2P_INSTRUCTION, 'P2P_INSTRUCTION'],
   [LIGHTNING_INIT, 'LIGHTNING_INIT'],
@@ -459,6 +475,13 @@ const LEGACY_MESSAGE_TYPE_ALIASES = new Map(Object.entries({
   JSONCall: JSON_CALL_TYPE,
   JSONPatch: PATCH_MESSAGE_TYPE,
   ContractProposal: CONTRACT_PROPOSAL_TYPE,
+  SwapAd: SWAP_AD_TYPE,
+  SwapRequest: SWAP_REQUEST_TYPE,
+  SwapAgreement: SWAP_AGREEMENT_TYPE,
+  SwapFunded: SWAP_FUNDED_TYPE,
+  SwapCancel: SWAP_CANCEL_TYPE,
+  SwapCoop: SWAP_COOP_TYPE,
+  SwapAdvisory: SWAP_ADVISORY_TYPE,
   Generic: P2P_GENERIC,
   Cycle: typeof OP_CYCLE === 'string' ? parseInt(OP_CYCLE, 16) : Number(OP_CYCLE),
   IdentityRequest: P2P_IDENT_REQUEST,
@@ -1401,6 +1424,11 @@ const BODY_FIELD_TYPES = Object.freeze([
  * @private
  */
 const BODY_SCHEMA_BY_KEY = new Map();
+/**
+ * Schemas of strict typed bodies ({@link Body}): exact decode, no coercion.
+ * @private
+ */
+const STRICT_BODY_SCHEMAS = new WeakSet();
 
 function registerBodySchema (opcodeOrName, schema) {
   if (!Array.isArray(schema)) throw new TypeError('schema must be an array');
@@ -1410,6 +1438,18 @@ function registerBodySchema (opcodeOrName, schema) {
     }
   }
   BODY_SCHEMA_BY_KEY.set(opcodeOrName, schema.slice());
+}
+
+/**
+ * Register a strict typed body under its opcode and names.
+ * @param {Body} body
+ * @param {Array<number|string>} keys Opcode and names it answers to.
+ * @private
+ */
+function registerStrictBody (body, keys) {
+  if (!(body instanceof Body)) throw new TypeError('body must be a Body');
+  STRICT_BODY_SCHEMAS.add(body.schema);
+  for (const key of keys) BODY_SCHEMA_BY_KEY.set(key, body.schema);
 }
 
 function getBodySchema (opcodeOrName) {
@@ -1445,6 +1485,7 @@ function _trailingOptionalStringEmpty (def, value) {
 
 function encodeBody (schema, fields = {}) {
   if (!Array.isArray(schema)) throw new TypeError('schema required');
+  if (STRICT_BODY_SCHEMAS.has(schema)) return Body.encode(schema, fields);
   let count = schema.length;
   while (count > 0 && _trailingOptionalStringEmpty(schema[count - 1], fields[schema[count - 1].name])) count -= 1;
   const chunks = [];
@@ -1539,6 +1580,7 @@ function _optionalFieldDefault (def) {
 
 function decodeBody (schema, buffer) {
   if (!Array.isArray(schema)) throw new TypeError('schema required');
+  if (STRICT_BODY_SCHEMAS.has(schema)) return Body.decode(schema, buffer);
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
   const out = {};
   let offset = 0;
@@ -2386,6 +2428,9 @@ function tryParseMessageBody (message) {
 }
 
 (function _installBodySchemaDefaults () {
+  for (const [name, body] of Object.entries(swapBodies.BODIES)) {
+    registerStrictBody(body, [body.opcode, Message.canonicalTypeName(body.opcode), name]);
+  }
   registerBodySchema(P2P_STATE_COMMITTMENT, SCHEMA_P2P_STATE_COMMITTMENT);
   registerBodySchema('P2P_STATE_COMMITTMENT', SCHEMA_P2P_STATE_COMMITTMENT);
   registerBodySchema('StateCommitment', SCHEMA_P2P_STATE_COMMITTMENT);
@@ -3239,6 +3284,8 @@ Message.canonicalPeeringObject = canonicalPeeringObject;
 Message.contractMessageIndex = contractMessageIndex;
 Message.contractMessageMatches = contractMessageMatches;
 Message.registerBodySchema = registerBodySchema;
+Message.registerStrictBody = registerStrictBody;
+Message.SWAP_BODIES = swapBodies;
 Message.getBodySchema = getBodySchema;
 Message.encodeBody = encodeBody;
 Message.decodeBody = decodeBody;

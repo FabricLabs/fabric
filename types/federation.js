@@ -1700,6 +1700,9 @@ class Federation extends Contract {
       csvBlocks: d.ladder.csvBlocks,
       softMode: d.ladder.softMode,
       softThreshold: d.ladder.softThreshold,
+      // A stored descriptor that names a publisher tier rebuilds the vault it
+      // already funded (mainnet refuses that tier only as a default).
+      allowPublisherSoftTier: String(d.ladder.softMode || '').toLowerCase() === 'publisher',
       internalKeyMode: d.internalKeyMode
     });
   }

@@ -58,16 +58,13 @@ describe('beaconContractDefinition', function () {
       csvBlocks: 144
     });
     const arc = normalizeGenesis(def);
-    for (const network of ['regtest', 'signet', 'mainnet']) {
-      const spend = resolveSpend({
-        genesis: arc,
-        tip: {
-          content: { members: arc.members.signers.map((p) => String(p).replace(/^0[23]/i, '')) },
-          stateDigest: 'aa'.repeat(32),
-          bitcoinBlockHash: 'bb'.repeat(32)
-        },
-        overrides: { network }
-      });
+    const tip = {
+      content: { members: arc.members.signers.map((p) => String(p).replace(/^0[23]/i, '')) },
+      stateDigest: 'aa'.repeat(32),
+      bitcoinBlockHash: 'bb'.repeat(32)
+    };
+    for (const network of ['regtest', 'signet']) {
+      const spend = resolveSpend({ genesis: arc, tip, overrides: { network } });
       const vault = buildFederationVaultFromPolicy({
         validatorPubkeysHex: arc.spendPolicy.validators,
         threshold: 2,
@@ -77,6 +74,30 @@ describe('beaconContractDefinition', function () {
       });
       assert.strictEqual(spend.address, vault.address, network);
     }
+    // Mainnet refuses the default (publisher-only) soft tier for a 2-of-2 vault.
+    assert.throws(
+      () => resolveSpend({ genesis: arc, tip, overrides: { network: 'mainnet' } }),
+      /mainnet refuses a publisher-only soft tier/
+    );
+    const reducedArc = normalizeGenesis(beaconContractDefinition({
+      validators: [a.pubkey, b.pubkey],
+      threshold: 2,
+      publisher: a.pubkey,
+      csvBlocks: 144,
+      softMode: 'reduced'
+    }));
+    const mainnetSpend = resolveSpend({ genesis: reducedArc, tip, overrides: { network: 'mainnet' } });
+    const mainnetVault = buildFederationVaultFromPolicy({
+      validatorPubkeysHex: reducedArc.spendPolicy.validators,
+      threshold: 2,
+      networkName: 'mainnet',
+      publisher: a.pubkey,
+      csvBlocks: 144,
+      softMode: 'reduced'
+    });
+    assert.strictEqual(mainnetSpend.address, mainnetVault.address, 'mainnet');
+    assert.strictEqual(mainnetSpend.softMode, 'reduced');
+    assert.strictEqual(mainnetSpend.softTier.threshold, 2, 'mainnet soft tier keeps the full threshold');
   });
 
   it('NUMS overlay keeps vault ≡ spendAddress (historical coins)', function () {

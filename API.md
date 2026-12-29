@@ -149,6 +149,8 @@ arbitrary app string hash. <strong>Wire traffic</strong> — see <a href="#Messa
 <dd></dd>
 <dt><a href="#Block">Block</a></dt>
 <dd></dd>
+<dt><a href="#Body">Body</a></dt>
+<dd></dd>
 <dt><a href="#Bond">Bond</a> ⇐ <code><a href="#Contract">Contract</a></code></dt>
 <dd></dd>
 <dt><a href="#FidelityVerifier">FidelityVerifier</a></dt>
@@ -387,6 +389,9 @@ IDENTITY.md). The HD <strong>master</strong> remains available as <a href="#Iden
 <dt><a href="#Key">Key</a></dt>
 <dd><p>Represents a cryptographic key.</p>
 </dd>
+<dt><a href="#Layout">Layout</a> ⇐ <code>Map</code></dt>
+<dd><p>A Map from property name to its definition, in declaration order, base layer first.</p>
+</dd>
 <dt><a href="#Ledger">Ledger</a> ⇐ <code><a href="#State">State</a></code></dt>
 <dd><p>An ordered stack of pages.</p>
 </dd>
@@ -494,7 +499,11 @@ resources, and lifecycle (<code>start</code>/<code>stop</code> patterns — see 
 <dt><a href="#Session">Session</a></dt>
 <dd><p>The <a href="#Session">Session</a> type describes a connection between <a href="#Peer">Peer</a> objects, and includes its own lifecycle.</p>
 </dd>
+<dt><a href="#Settlement">Settlement</a></dt>
+<dd></dd>
 <dt><a href="#SetupTui">SetupTui</a></dt>
+<dd></dd>
+<dt><a href="#SignatureScheme">SignatureScheme</a></dt>
 <dd></dd>
 <dt><a href="#SignedBook">SignedBook</a></dt>
 <dd></dd>
@@ -4147,7 +4156,7 @@ Generate [Script](#Script) for claiming a [Swap](#Swap).
 <a name="module_types/wallet/bip86..Wallet+_getRefundInputScript"></a>
 
 #### wallet.\_getRefundInputScript(redeemScript)
-Generate [Script](#Script) for reclaiming funds commited to a [Swap](#Swap).
+Generate [Script](#Script) for reclaiming funds committed to a [Swap](#Swap).
 
 **Kind**: instance method of [<code>Wallet</code>](#module_types/wallet/bip86..Wallet)  
 
@@ -4257,6 +4266,8 @@ arbitrary app string hash. <strong>Wire traffic</strong> — see [Message](#Mess
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.get(path)](#Actor+get) ⇒ <code>Object</code>
         * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -4270,8 +4281,11 @@ arbitrary app string hash. <strong>Wire traffic</strong> — see [Message](#Mess
         * [.value([format])](#Actor+value) ⇒ <code>Object</code>
         * [._readObject(input)](#Actor+_readObject) ⇒ <code>Object</code>
     * _static_
+        * [.properties](#Actor.properties) ⇒ <code>Object</code>
+        * [.layout](#Actor.layout) ⇒ [<code>Layout</code>](#Layout)
         * [.fromAny(input)](#Actor.fromAny) ⇒ [<code>Actor</code>](#Actor)
         * [.randomBytes([count])](#Actor.randomBytes) ⇒ <code>Buffer</code>
+        * [.from(bytes, [opts])](#Actor.from) ⇒ [<code>Actor</code>](#Actor)
         * [.contentDigest(clock, content)](#Actor.contentDigest) ⇒ <code>String</code>
         * [.assertContractClock([opts])](#Actor.assertContractClock)
         * [.assertBitcoinHeightLock(height)](#Actor.assertBitcoinHeightLock) ⇒ <code>number</code>
@@ -4331,6 +4345,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Actor</code>](#Actor)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### actor.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Actor</code>](#Actor)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### actor.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Actor</code>](#Actor)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### actor.get(path) ⇒ <code>Object</code>
@@ -4451,6 +4488,20 @@ Parse an Object into a corresponding Fabric state.
 | --- | --- | --- |
 | input | <code>Object</code> | Object to read as input. |
 
+<a name="Actor.properties"></a>
+
+### Actor.properties ⇒ <code>Object</code>
+Properties a class and its bases declare, base layer first. Override with a getter that
+returns `{ name: { type, default?, persist?, secret?, ... } }`; each layer only adds.
+See [Layout](#Layout).
+
+**Kind**: static property of [<code>Actor</code>](#Actor)  
+<a name="Actor.layout"></a>
+
+### Actor.layout ⇒ [<code>Layout</code>](#Layout)
+Folded declarations for this class: a [Layout](#Layout) (a Map from property name to its definition).
+
+**Kind**: static property of [<code>Actor</code>](#Actor)  
 <a name="Actor.fromAny"></a>
 
 ### Actor.fromAny(input) ⇒ [<code>Actor</code>](#Actor)
@@ -4474,6 +4525,19 @@ Get a number of random bytes from the runtime environment.
 | Param | Type | Default | Description |
 | --- | --- | --- | --- |
 | [count] | <code>Number</code> | <code>32</code> | Number of random bytes to retrieve. |
+
+<a name="Actor.from"></a>
+
+### Actor.from(bytes, [opts]) ⇒ [<code>Actor</code>](#Actor)
+Rebuild a typed Actor from the bytes of [toBuffer](#Actor+toBuffer).
+
+**Kind**: static method of [<code>Actor</code>](#Actor)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| bytes | <code>Buffer</code> | Typed bytes. |
+| [opts] | <code>Object</code> |  |
+| [opts.secrets] | <code>boolean</code> | Read secret properties too (sealed storage only). |
 
 <a name="Actor.contentDigest"></a>
 
@@ -4525,6 +4589,8 @@ A Bitcoin lock is a block height. Unix-time locktimes are not a contract step.
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.get(path)](#Actor+get) ⇒ <code>Object</code>
         * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -4538,8 +4604,11 @@ A Bitcoin lock is a block height. Unix-time locktimes are not a contract step.
         * [.value([format])](#Actor+value) ⇒ <code>Object</code>
         * [._readObject(input)](#Actor+_readObject) ⇒ <code>Object</code>
     * _static_
+        * [.properties](#Actor.properties) ⇒ <code>Object</code>
+        * [.layout](#Actor.layout) ⇒ [<code>Layout</code>](#Layout)
         * [.fromAny(input)](#Actor.fromAny) ⇒ [<code>Actor</code>](#Actor)
         * [.randomBytes([count])](#Actor.randomBytes) ⇒ <code>Buffer</code>
+        * [.from(bytes, [opts])](#Actor.from) ⇒ [<code>Actor</code>](#Actor)
         * [.contentDigest(clock, content)](#Actor.contentDigest) ⇒ <code>String</code>
         * [.assertContractClock([opts])](#Actor.assertContractClock)
         * [.assertBitcoinHeightLock(height)](#Actor.assertBitcoinHeightLock) ⇒ <code>number</code>
@@ -4599,6 +4668,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Actor</code>](#Actor)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### actor.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Actor</code>](#Actor)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### actor.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Actor</code>](#Actor)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### actor.get(path) ⇒ <code>Object</code>
@@ -4719,6 +4811,20 @@ Parse an Object into a corresponding Fabric state.
 | --- | --- | --- |
 | input | <code>Object</code> | Object to read as input. |
 
+<a name="Actor.properties"></a>
+
+### Actor.properties ⇒ <code>Object</code>
+Properties a class and its bases declare, base layer first. Override with a getter that
+returns `{ name: { type, default?, persist?, secret?, ... } }`; each layer only adds.
+See [Layout](#Layout).
+
+**Kind**: static property of [<code>Actor</code>](#Actor)  
+<a name="Actor.layout"></a>
+
+### Actor.layout ⇒ [<code>Layout</code>](#Layout)
+Folded declarations for this class: a [Layout](#Layout) (a Map from property name to its definition).
+
+**Kind**: static property of [<code>Actor</code>](#Actor)  
 <a name="Actor.fromAny"></a>
 
 ### Actor.fromAny(input) ⇒ [<code>Actor</code>](#Actor)
@@ -4742,6 +4848,19 @@ Get a number of random bytes from the runtime environment.
 | Param | Type | Default | Description |
 | --- | --- | --- | --- |
 | [count] | <code>Number</code> | <code>32</code> | Number of random bytes to retrieve. |
+
+<a name="Actor.from"></a>
+
+### Actor.from(bytes, [opts]) ⇒ [<code>Actor</code>](#Actor)
+Rebuild a typed Actor from the bytes of [toBuffer](#Actor+toBuffer).
+
+**Kind**: static method of [<code>Actor</code>](#Actor)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| bytes | <code>Buffer</code> | Typed bytes. |
+| [opts] | <code>Object</code> |  |
+| [opts.secrets] | <code>boolean</code> | Read secret properties too (sealed storage only). |
 
 <a name="Actor.contentDigest"></a>
 
@@ -5320,6 +5439,138 @@ collection roots.
 | Param | Type |
 | --- | --- |
 | [doc] | <code>object</code> | 
+
+<a name="Body"></a>
+
+## Body
+**Kind**: global class  
+
+* [Body](#Body)
+    * [new Body(settings)](#new_Body_new)
+    * _instance_
+        * [.encode(fields)](#Body+encode) ⇒ <code>Buffer</code>
+        * [.decode(buffer)](#Body+decode) ⇒ <code>Object</code>
+        * [.unsignedBytes(fields)](#Body+unsignedBytes) ⇒ <code>Buffer</code>
+        * [.signingHash(fields)](#Body+signingHash) ⇒ <code>Buffer</code>
+        * [.id(fields)](#Body+id) ⇒ <code>Buffer</code>
+        * [.sign(fields, secretKey, [schemeId])](#Body+sign) ⇒ <code>Object</code>
+        * [.verify(fields)](#Body+verify) ⇒ <code>boolean</code>
+    * _static_
+        * [.encode(schema, fields, [opts])](#Body.encode) ⇒ <code>Buffer</code>
+        * [.decode(schema, buffer)](#Body.decode) ⇒ <code>Object</code>
+
+<a name="new_Body_new"></a>
+
+### new Body(settings)
+Define a signed or unsigned body.
+
+
+| Param | Type | Description |
+| --- | --- | --- |
+| settings | <code>Object</code> |  |
+| settings.name | <code>string</code> | Body name, for example `SwapRequest`. |
+| [settings.opcode] | <code>number</code> | Wire opcode, folded into the signing hash. |
+| settings.tag | <code>string</code> | Signing domain tag, for example `Fabric/Swap/v1/SwapRequest`. |
+| settings.fields | <code>Array.&lt;Object&gt;</code> |  |
+| [settings.author] | <code>string</code> | Name of the bytes32 field holding the signer's x-only key. |
+
+<a name="Body+encode"></a>
+
+### body.encode(fields) ⇒ <code>Buffer</code>
+**Kind**: instance method of [<code>Body</code>](#Body)  
+
+| Param | Type |
+| --- | --- |
+| fields | <code>Object</code> | 
+
+<a name="Body+decode"></a>
+
+### body.decode(buffer) ⇒ <code>Object</code>
+**Kind**: instance method of [<code>Body</code>](#Body)  
+
+| Param | Type |
+| --- | --- |
+| buffer | <code>Buffer</code> | 
+
+<a name="Body+unsignedBytes"></a>
+
+### body.unsignedBytes(fields) ⇒ <code>Buffer</code>
+**Kind**: instance method of [<code>Body</code>](#Body)  
+**Returns**: <code>Buffer</code> - Bytes of every field before the signature.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| fields | <code>Object</code> | Fields, with or without `sig`. |
+
+<a name="Body+signingHash"></a>
+
+### body.signingHash(fields) ⇒ <code>Buffer</code>
+**Kind**: instance method of [<code>Body</code>](#Body)  
+**Returns**: <code>Buffer</code> - 32-byte hash the author signs.  
+
+| Param | Type |
+| --- | --- |
+| fields | <code>Object</code> | 
+
+<a name="Body+id"></a>
+
+### body.id(fields) ⇒ <code>Buffer</code>
+Body id: 32 raw bytes, the same tagged hash as [signingHash](#Body+signingHash): the body's tag over
+the 4-byte opcode followed by the unsigned bytes. Stable across signature schemes.
+
+**Kind**: instance method of [<code>Body</code>](#Body)  
+
+| Param | Type |
+| --- | --- |
+| fields | <code>Object</code> | 
+
+<a name="Body+sign"></a>
+
+### body.sign(fields, secretKey, [schemeId]) ⇒ <code>Object</code>
+**Kind**: instance method of [<code>Body</code>](#Body)  
+**Returns**: <code>Object</code> - The fields with the signature field set.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| fields | <code>Object</code> | Fields without the signature field (one present is replaced). |
+| secretKey | <code>Buffer</code> |  |
+| [schemeId] | <code>number</code> | Defaults to BIP340. |
+
+<a name="Body+verify"></a>
+
+### body.verify(fields) ⇒ <code>boolean</code>
+**Kind**: instance method of [<code>Body</code>](#Body)  
+**Returns**: <code>boolean</code> - Whether the signature field is the author's signature over the rest.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| fields | <code>Object</code> | Signed fields. |
+
+<a name="Body.encode"></a>
+
+### Body.encode(schema, fields, [opts]) ⇒ <code>Buffer</code>
+Encode fields against a bare schema (an array of field definitions).
+
+**Kind**: static method of [<code>Body</code>](#Body)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| schema | <code>Array.&lt;Object&gt;</code> |  |
+| fields | <code>Object</code> |  |
+| [opts] | <code>Object</code> |  |
+| [opts.unsigned] | <code>boolean</code> | Leave out a trailing `sig` field. |
+
+<a name="Body.decode"></a>
+
+### Body.decode(schema, buffer) ⇒ <code>Object</code>
+Exact decode against a bare schema. Throws RangeError on any malformed body.
+
+**Kind**: static method of [<code>Body</code>](#Body)  
+
+| Param | Type |
+| --- | --- |
+| schema | <code>Array.&lt;Object&gt;</code> | 
+| buffer | <code>Buffer</code> | 
 
 <a name="Bond"></a>
 
@@ -6762,6 +7013,8 @@ wire safety still depends on the Lightning/Bitcoin services you attach, not this
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -7009,6 +7262,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Channel</code>](#Channel)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### channel.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Channel</code>](#Channel)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### channel.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Channel</code>](#Channel)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### channel.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -7559,6 +7835,8 @@ proposal → reply → revoke.
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -7806,6 +8084,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Channel</code>](#Channel)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### channel.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Channel</code>](#Channel)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### channel.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Channel</code>](#Channel)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### channel.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -8387,6 +8688,7 @@ hold signed and revoked; the answer resends whatever we missed.
         * [.observe(txHex, [opts])](#ChannelSession+observe) ⇒ <code>object</code>
         * [.preimageFor(paymentHashHex)](#ChannelSession+preimageFor)
         * [.finalize()](#ChannelSession+finalize) ⇒ <code>object</code>
+        * [.resolve([opts])](#ChannelSession+resolve) ⇒ <code>string</code>
         * [.close()](#ChannelSession+close) ⇒ <code>object</code>
         * [.penaltyFilings([opts])](#ChannelSession+penaltyFilings) ⇒ <code>Array.&lt;object&gt;</code>
         * [.actionTransactions(actions, [opts])](#ChannelSession+actionTransactions) ⇒ <code>Array.&lt;string&gt;</code>
@@ -8716,7 +9018,7 @@ reveals preimages we are owed.
 | Param | Type | Description |
 | --- | --- | --- |
 | txHex | <code>string</code> |  |
-| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput?, inclusion?: { blockHeaderHex, txids } }` — `excludeVouts` skips stale outputs already spent; `perOutput` also returns one justice tx per output (`justiceSpends`); `inclusion` lets a stale-commitment proof carry an SPV branch binding the broadcast to a block header |
+| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput?, confirmations?, inclusion?: { blockHeaderHex, txids } }` — `excludeVouts` skips stale outputs already spent; `perOutput` also returns one justice tx per output (`justiceSpends`); `confirmations` is the spend's depth: a funding spend that is not one of the channel's commitments (the funder's refund, a cooperative close, anything else) is recorded only once it is confirmed, so a mempool transaction that is later dropped cannot switch off the expiry force close; `inclusion` lets a stale-commitment proof carry an SPV branch binding the broadcast to a block header |
 
 <a name="ChannelSession+preimageFor"></a>
 
@@ -8735,6 +9037,22 @@ last countersigned one (mid-round, while our proposal is unanswered).
 
 **Kind**: instance method of [<code>ChannelSession</code>](#ChannelSession)  
 **Returns**: <code>object</code> - `{ txHex, txid, number, commitment }`  
+<a name="ChannelSession+resolve"></a>
+
+### channelSession.resolve([opts]) ⇒ <code>string</code>
+Mark the channel finally resolved (`closed`): the funding spend is on chain
+and the host has swept, or given up, every output this side is owed
+(delayed `to_local`, HTLC claims and timeouts, justice spends). From then
+on [tick](#ChannelSession+tick) returns no actions.
+
+**Kind**: instance method of [<code>ChannelSession</code>](#ChannelSession)  
+**Returns**: <code>string</code> - the new status  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| [opts] | <code>Object</code> |  |
+| [opts.txid] | <code>string</code> | last sweep, kept for the record |
+
 <a name="ChannelSession+close"></a>
 
 ### channelSession.close() ⇒ <code>object</code>
@@ -8826,6 +9144,7 @@ watchtower filing, not one of these).
         * [.observe(txHex, [opts])](#ChannelSession+observe) ⇒ <code>object</code>
         * [.preimageFor(paymentHashHex)](#ChannelSession+preimageFor)
         * [.finalize()](#ChannelSession+finalize) ⇒ <code>object</code>
+        * [.resolve([opts])](#ChannelSession+resolve) ⇒ <code>string</code>
         * [.close()](#ChannelSession+close) ⇒ <code>object</code>
         * [.penaltyFilings([opts])](#ChannelSession+penaltyFilings) ⇒ <code>Array.&lt;object&gt;</code>
         * [.actionTransactions(actions, [opts])](#ChannelSession+actionTransactions) ⇒ <code>Array.&lt;string&gt;</code>
@@ -9155,7 +9474,7 @@ reveals preimages we are owed.
 | Param | Type | Description |
 | --- | --- | --- |
 | txHex | <code>string</code> |  |
-| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput?, inclusion?: { blockHeaderHex, txids } }` — `excludeVouts` skips stale outputs already spent; `perOutput` also returns one justice tx per output (`justiceSpends`); `inclusion` lets a stale-commitment proof carry an SPV branch binding the broadcast to a block header |
+| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput?, confirmations?, inclusion?: { blockHeaderHex, txids } }` — `excludeVouts` skips stale outputs already spent; `perOutput` also returns one justice tx per output (`justiceSpends`); `confirmations` is the spend's depth: a funding spend that is not one of the channel's commitments (the funder's refund, a cooperative close, anything else) is recorded only once it is confirmed, so a mempool transaction that is later dropped cannot switch off the expiry force close; `inclusion` lets a stale-commitment proof carry an SPV branch binding the broadcast to a block header |
 
 <a name="ChannelSession+preimageFor"></a>
 
@@ -9174,6 +9493,22 @@ last countersigned one (mid-round, while our proposal is unanswered).
 
 **Kind**: instance method of [<code>ChannelSession</code>](#ChannelSession)  
 **Returns**: <code>object</code> - `{ txHex, txid, number, commitment }`  
+<a name="ChannelSession+resolve"></a>
+
+### channelSession.resolve([opts]) ⇒ <code>string</code>
+Mark the channel finally resolved (`closed`): the funding spend is on chain
+and the host has swept, or given up, every output this side is owed
+(delayed `to_local`, HTLC claims and timeouts, justice spends). From then
+on [tick](#ChannelSession+tick) returns no actions.
+
+**Kind**: instance method of [<code>ChannelSession</code>](#ChannelSession)  
+**Returns**: <code>string</code> - the new status  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| [opts] | <code>Object</code> |  |
+| [opts.txid] | <code>string</code> | last sweep, kept for the record |
+
 <a name="ChannelSession+close"></a>
 
 ### channelSession.close() ⇒ <code>object</code>
@@ -9352,7 +9687,7 @@ transactions the host hands over (mempool / block bodies).
 
 | Param | Type | Description |
 | --- | --- | --- |
-| opts | <code>object</code> | `{ height, txHexes?, blockHeaderHex?, txids?, destinationAddress?, feeSats? }` — `blockHeaderHex` + `txids` (block order) let stale-commitment proofs carry an inclusion branch |
+| opts | <code>object</code> | `{ height, txHexes?, blockHeaderHex?, txids?, confirmations?, destinationAddress?, feeSats? }` — `blockHeaderHex` + `txids` (block order) let stale-commitment proofs carry an inclusion branch. A transaction listed in `txids` counts as confirmed; `confirmations` states the depth of every `txHexes` entry when no `txids` are given. With neither, they are treated as mempool transactions |
 
 <a name="ChannelBook+tipHeight"></a>
 
@@ -9636,7 +9971,7 @@ Hand an observed transaction to every session (mempool / block hook).
 | Param | Type | Description |
 | --- | --- | --- |
 | txHex | <code>string</code> |  |
-| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput? }` |
+| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput?, confirmations? }` (see [observe](#ChannelSession+observe)) |
 
 <a name="ChannelBook+penaltyFilings"></a>
 
@@ -9771,7 +10106,7 @@ transactions the host hands over (mempool / block bodies).
 
 | Param | Type | Description |
 | --- | --- | --- |
-| opts | <code>object</code> | `{ height, txHexes?, blockHeaderHex?, txids?, destinationAddress?, feeSats? }` — `blockHeaderHex` + `txids` (block order) let stale-commitment proofs carry an inclusion branch |
+| opts | <code>object</code> | `{ height, txHexes?, blockHeaderHex?, txids?, confirmations?, destinationAddress?, feeSats? }` — `blockHeaderHex` + `txids` (block order) let stale-commitment proofs carry an inclusion branch. A transaction listed in `txids` counts as confirmed; `confirmations` states the depth of every `txHexes` entry when no `txids` are given. With neither, they are treated as mempool transactions |
 
 <a name="ChannelBook+tipHeight"></a>
 
@@ -10055,7 +10390,7 @@ Hand an observed transaction to every session (mempool / block hook).
 | Param | Type | Description |
 | --- | --- | --- |
 | txHex | <code>string</code> |  |
-| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput? }` |
+| [opts] | <code>object</code> | `{ destinationAddress?, feeSats?, excludeVouts?, perOutput?, confirmations? }` (see [observe](#ChannelSession+observe)) |
 
 <a name="ChannelBook+penaltyFilings"></a>
 
@@ -10899,7 +11234,7 @@ Generate a list of elements in the collection.
 
 ### collection.toTypedArray()
 Provides the [Collection](#Collection) as an [Array](Array) of typed
-elements.  The type of these elments are defined by the collection's
+elements.  The type of these elements is defined by the collection's
 type, supplied in the constructor.
 
 **Kind**: instance method of [<code>Collection</code>](#Collection)  
@@ -11946,6 +12281,8 @@ from [signBlock](#Contract.signBlock)); only that key is convicted.
     * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.get(path)](#Actor+get) ⇒ <code>Object</code>
     * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -12181,6 +12518,29 @@ Resolve the current state to a commitment.
 
 **Kind**: instance method of [<code>Resolutions</code>](#Resolutions)  
 **Returns**: <code>String</code> - 32-byte ID  
+<a name="Actor+property"></a>
+
+### resolutions.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Resolutions</code>](#Resolutions)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### resolutions.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Resolutions</code>](#Resolutions)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### resolutions.get(path) ⇒ <code>Object</code>
@@ -12329,6 +12689,8 @@ Parse an Object into a corresponding Fabric state.
     * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.get(path)](#Actor+get) ⇒ <code>Object</code>
     * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -12564,6 +12926,29 @@ Resolve the current state to a commitment.
 
 **Kind**: instance method of [<code>Resolutions</code>](#Resolutions)  
 **Returns**: <code>String</code> - 32-byte ID  
+<a name="Actor+property"></a>
+
+### resolutions.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Resolutions</code>](#Resolutions)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### resolutions.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Resolutions</code>](#Resolutions)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### resolutions.get(path) ⇒ <code>Object</code>
@@ -14601,6 +14986,8 @@ types for experiments and apps. Prefer importing <strong>leaf</strong> types in 
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -14965,6 +15352,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Fabric</code>](#Fabric)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### fabric.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Fabric</code>](#Fabric)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### fabric.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Fabric</code>](#Fabric)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### fabric.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -15117,6 +15527,8 @@ EventEmitter-only instruction handle; use [State](#State) / [Machine](#Machine) 
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -15481,6 +15893,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Fabric</code>](#Fabric)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### fabric.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Fabric</code>](#Fabric)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### fabric.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Fabric</code>](#Fabric)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### fabric.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -16809,6 +17244,9 @@ HKDF-Expand: `T(1) ‖ T(2) ‖ …` with `T(i) = HMAC-Hash(PRK, T(i-1) ‖ info
         * [.fundingHints([opts])](#Htlc+fundingHints) ⇒ <code>Object</code>
         * [.prepareClaim(opts)](#Htlc+prepareClaim) ⇒ <code>Object</code>
         * [.prepareRefund(opts)](#Htlc+prepareRefund) ⇒ <code>Object</code>
+        * [.prepareCoop(opts)](#Htlc+prepareCoop) ⇒ <code>Object</code>
+        * [.signCoop(psbtOrBytes, priv32)](#Htlc+signCoop) ⇒ <code>Buffer</code>
+        * [.finalizeCoop(psbtOrBytes)](#Htlc+finalizeCoop) ⇒ <code>Object</code>
         * [.toJSON()](#Htlc+toJSON) ⇒ <code>Object</code>
     * _static_
         * [.signerFromPriv32(priv32)](#Htlc.signerFromPriv32) ⇒ <code>Object</code>
@@ -16846,6 +17284,7 @@ HKDF-Expand: `T(1) ‖ T(2) ‖ …` with `T(i) = HMAC-Hash(PRK, T(i-1) ‖ info
 | settings.paymentHash | <code>Buffer</code> \| <code>string</code> | SHA256(preimage), 32 bytes |
 | [settings.minimumFundingSats] | <code>number</code> | Minimum value of a matching funding output. |
 | settings.refundLocktime | <code>number</code> | CLTV block height for the refund leaf |
+| [settings.cooperative] | <code>boolean</code> | Add the 2-of-2 cooperative leaf. Set it before funding: the leaf changes the address, so an escrow funded without it cannot use [prepareCoop](#Htlc+prepareCoop). |
 
 <a name="Htlc+paymentHashHex"></a>
 
@@ -16894,7 +17333,7 @@ Unsigned claim PSBT (see [prepareClaimPsbt](#Htlc.prepareClaimPsbt)).
 
 | Param | Type | Description |
 | --- | --- | --- |
-| opts | <code>Object</code> | `{ fundedTxHex, preimage, destinationAddress, feeSats }` |
+| opts | <code>Object</code> | `{ fundedTxHex, fundingVout?, preimage, destinationAddress, feeSats }` |
 
 <a name="Htlc+prepareRefund"></a>
 
@@ -16905,7 +17344,45 @@ Unsigned refund PSBT (see [prepareRefundPsbt](#Htlc.prepareRefundPsbt)).
 
 | Param | Type | Description |
 | --- | --- | --- |
-| opts | <code>Object</code> | `{ fundedTxHex, destinationAddress, feeSats }` |
+| opts | <code>Object</code> | `{ fundedTxHex, fundingVout?, destinationAddress, feeSats }` |
+
+<a name="Htlc+prepareCoop"></a>
+
+### htlc.prepareCoop(opts) ⇒ <code>Object</code>
+Unsigned cooperative spend (needs `cooperative: true`): moves the funded output to
+`destinationAddress` through the 2-of-2 leaf, with no timelock. The L1 giver builds it for
+a refund; the claimer signs it (a signature only), and the builder signs and finalizes.
+
+**Kind**: instance method of [<code>Htlc</code>](#Htlc)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> | `{ fundedTxHex, fundingVout?, destinationAddress, feeSats }` |
+
+<a name="Htlc+signCoop"></a>
+
+### htlc.signCoop(psbtOrBytes, priv32) ⇒ <code>Buffer</code>
+Add this party's signature to a cooperative PSBT. Only a signature is added, and the same
+call refuses a PSBT that does not spend this escrow's cooperative leaf to one output.
+
+**Kind**: instance method of [<code>Htlc</code>](#Htlc)  
+**Returns**: <code>Buffer</code> - PSBT bytes carrying the new signature.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| psbtOrBytes | <code>Buffer</code> \| <code>Object</code> | PSBT bytes or a Psbt. |
+| priv32 | <code>Buffer</code> \| <code>string</code> | This party's private key. |
+
+<a name="Htlc+finalizeCoop"></a>
+
+### htlc.finalizeCoop(psbtOrBytes) ⇒ <code>Object</code>
+Finalize a cooperative PSBT that carries both signatures and extract the transaction.
+
+**Kind**: instance method of [<code>Htlc</code>](#Htlc)  
+
+| Param | Type |
+| --- | --- |
+| psbtOrBytes | <code>Buffer</code> \| <code>Object</code> | 
 
 <a name="Htlc+toJSON"></a>
 
@@ -17080,16 +17557,20 @@ Scan a claim transaction for the preimage (the content key for sealed sales).
 
 ### Htlc.spendFeeSats([opts]) ⇒ <code>number</code>
 Fee for a claim or refund. An explicit `feeSats` wins. Otherwise
-`feerate` (sat/vB) times the measured 162 vB claim. Neither falls back
-to [Htlc.DEFAULT_FEE_SATS](Htlc.DEFAULT_FEE_SATS).
+`feerate` (sat/vB) times the measured 162 vB claim, plus 8 vB for each
+level the spent leaf sits below the two-leaf tree (a `controlBlock`
+longer than 65 bytes: the cooperative escrow's claim is one level
+deeper). With neither, [Htlc.DEFAULT_FEE_SATS](Htlc.DEFAULT_FEE_SATS).
 
 **Kind**: static method of [<code>Htlc</code>](#Htlc)  
 
-| Param | Type |
-| --- | --- |
-| [opts] | <code>Object</code> | 
-| [opts.feeSats] | <code>number</code> | 
-| [opts.feerate] | <code>number</code> | 
+| Param | Type | Description |
+| --- | --- | --- |
+| [opts] | <code>Object</code> |  |
+| [opts.feeSats] | <code>number</code> |  |
+| [opts.feerate] | <code>number</code> |  |
+| [opts.controlBlock] | <code>Buffer</code> \| <code>string</code> | control block of the leaf spent |
+| [opts.extraWitnessBytes] | <code>number</code> | witness bytes beyond the claim's (a second signature) |
 
 <a name="Htlc.claimFeeSats"></a>
 
@@ -17195,6 +17676,8 @@ IDENTITY.md). The HD <strong>master</strong> remains available as [master](#Iden
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.get(path)](#Actor+get) ⇒ <code>Object</code>
     * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -17325,6 +17808,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Identity</code>](#Identity)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### identity.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Identity</code>](#Identity)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### identity.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Identity</code>](#Identity)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### identity.get(path) ⇒ <code>Object</code>
@@ -17455,6 +17961,8 @@ Parse an Object into a corresponding Fabric state.
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.get(path)](#Actor+get) ⇒ <code>Object</code>
     * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -17585,6 +18093,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Identity</code>](#Identity)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### identity.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Identity</code>](#Identity)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### identity.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Identity</code>](#Identity)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### identity.get(path) ⇒ <code>Object</code>
@@ -17963,6 +18494,144 @@ Create a Key instance from a WIF-encoded private key.
 | wif | <code>String</code> | The WIF-encoded private key |
 | [options] | <code>Object</code> | Additional options for key creation |
 
+<a name="Layout"></a>
+
+## Layout ⇐ <code>Map</code>
+A Map from property name to its definition, in declaration order, base layer first.
+
+**Kind**: global class  
+**Extends**: <code>Map</code>  
+
+* [Layout](#Layout) ⇐ <code>Map</code>
+    * _instance_
+        * [.build([input])](#Layout+build) ⇒ <code>Object</code>
+        * [.check(values)](#Layout+check)
+        * [.fields([opts])](#Layout+fields) ⇒ <code>Array.&lt;Object&gt;</code>
+        * [.encode(values, [opts])](#Layout+encode) ⇒ <code>Buffer</code>
+        * [.decode(bytes, [opts])](#Layout+decode) ⇒ <code>Object</code>
+        * [.id(tag, values)](#Layout+id) ⇒ <code>string</code>
+        * [.view(values)](#Layout+view) ⇒ <code>Object</code>
+    * _static_
+        * [.of(Class)](#Layout.of) ⇒ [<code>Layout</code>](#Layout)
+        * [.clone(value)](#Layout.clone) ⇒ <code>\*</code>
+        * [.zero(def)](#Layout.zero) ⇒ <code>\*</code>
+
+<a name="Layout+build"></a>
+
+### layout.build([input]) ⇒ <code>Object</code>
+**Kind**: instance method of [<code>Layout</code>](#Layout)  
+**Returns**: <code>Object</code> - Complete typed values, defaults filled in.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| [input] | <code>Object</code> | Values by property name. Unknown names throw. |
+
+<a name="Layout+check"></a>
+
+### layout.check(values)
+Throws when a value does not fit its declared type.
+
+**Kind**: instance method of [<code>Layout</code>](#Layout)  
+
+| Param | Type |
+| --- | --- |
+| values | <code>Object</code> | 
+
+<a name="Layout+fields"></a>
+
+### layout.fields([opts]) ⇒ <code>Array.&lt;Object&gt;</code>
+Field definitions of the persisted properties, in order.
+
+**Kind**: instance method of [<code>Layout</code>](#Layout)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| [opts] | <code>Object</code> |  |
+| [opts.secrets] | <code>boolean</code> | Include secret properties. |
+
+<a name="Layout+encode"></a>
+
+### layout.encode(values, [opts]) ⇒ <code>Buffer</code>
+Typed bytes of the persisted properties in declaration order.
+
+**Kind**: instance method of [<code>Layout</code>](#Layout)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| values | <code>Object</code> |  |
+| [opts] | <code>Object</code> |  |
+| [opts.secrets] | <code>boolean</code> | Include secret properties (sealed storage only). |
+
+<a name="Layout+decode"></a>
+
+### layout.decode(bytes, [opts]) ⇒ <code>Object</code>
+**Kind**: instance method of [<code>Layout</code>](#Layout)  
+**Returns**: <code>Object</code> - Typed values; properties that were not stored take their defaults.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| bytes | <code>Buffer</code> |  |
+| [opts] | <code>Object</code> |  |
+| [opts.secrets] | <code>boolean</code> | Read secret properties too. |
+
+<a name="Layout+id"></a>
+
+### layout.id(tag, values) ⇒ <code>string</code>
+Content id of typed state: SHA-256 over a tag naming the class and the visible persisted bytes.
+
+**Kind**: instance method of [<code>Layout</code>](#Layout)  
+**Returns**: <code>string</code> - 64-character hex.  
+
+| Param | Type |
+| --- | --- |
+| tag | <code>string</code> | 
+| values | <code>Object</code> | 
+
+<a name="Layout+view"></a>
+
+### layout.view(values) ⇒ <code>Object</code>
+JSON-safe view for HTTP and logs. Secrets are left out. Never read back.
+
+**Kind**: instance method of [<code>Layout</code>](#Layout)  
+
+| Param | Type |
+| --- | --- |
+| values | <code>Object</code> | 
+
+<a name="Layout.of"></a>
+
+### Layout.of(Class) ⇒ [<code>Layout</code>](#Layout)
+The folded layout of a class. Cached per class.
+
+**Kind**: static method of [<code>Layout</code>](#Layout)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| Class | <code>function</code> | A class, usually an Actor subclass. |
+
+<a name="Layout.clone"></a>
+
+### Layout.clone(value) ⇒ <code>\*</code>
+A detached copy of a typed value: buffers (also inside list entries) are copied, so a
+caller that keeps or changes the original cannot reach stored state.
+
+**Kind**: static method of [<code>Layout</code>](#Layout)  
+
+| Param | Type |
+| --- | --- |
+| value | <code>\*</code> | 
+
+<a name="Layout.zero"></a>
+
+### Layout.zero(def) ⇒ <code>\*</code>
+The zero value of a property type: what a property holds when it has no default.
+
+**Kind**: static method of [<code>Layout</code>](#Layout)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| def | <code>Object</code> | Property definition. |
+
 <a name="Ledger"></a>
 
 ## Ledger ⇐ [<code>State</code>](#State)
@@ -17995,6 +18664,8 @@ An ordered stack of pages.
     * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
     * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
     * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -18161,6 +18832,31 @@ Export the Actor's state to a standard [Object](Object).
 **Kind**: instance method of [<code>Ledger</code>](#Ledger)  
 **Overrides**: [<code>export</code>](#Actor+export)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### ledger.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Ledger</code>](#Ledger)  
+**Overrides**: [<code>property</code>](#Actor+property)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### ledger.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Ledger</code>](#Ledger)  
+**Overrides**: [<code>assign</code>](#Actor+assign)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### ledger.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -18365,6 +19061,8 @@ A basic logger that writes logs to the local file system
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.get(path)](#Actor+get) ⇒ <code>Object</code>
     * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -18455,6 +19153,31 @@ Export the Actor's state to a standard [Object](Object).
 **Kind**: instance method of [<code>Logger</code>](#Logger)  
 **Overrides**: [<code>export</code>](#Actor+export)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### logger.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Logger</code>](#Logger)  
+**Overrides**: [<code>property</code>](#Actor+property)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### logger.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Logger</code>](#Logger)  
+**Overrides**: [<code>assign</code>](#Actor+assign)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### logger.get(path) ⇒ <code>Object</code>
@@ -18615,6 +19338,8 @@ instruction entries from [push](#Fabric+push) — not the same as P2P [Message](
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.get(path)](#Actor+get) ⇒ <code>Object</code>
         * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -18717,7 +19442,7 @@ Get `n` bytes of deterministic random data.
 <a name="Machine+compute"></a>
 
 ### machine.compute(input) ⇒ [<code>Machine</code>](#Machine)
-Computes the next "step" for our current Vector.  Analagous to `sum`.
+Computes the next "step" for our current Vector.  Analogous to `sum`.
 The top item on the stack is always the memory held at current position,
 so counts should always begin with 0.
 
@@ -18813,6 +19538,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Machine</code>](#Machine)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### machine.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Machine</code>](#Machine)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### machine.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Machine</code>](#Machine)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### machine.get(path) ⇒ <code>Object</code>
@@ -19116,6 +19864,8 @@ Tapscript leaf at version 0xc0 for an L1 agreement.
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.get(path)](#Actor+get) ⇒ <code>Object</code>
         * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -19218,7 +19968,7 @@ Get `n` bytes of deterministic random data.
 <a name="Machine+compute"></a>
 
 ### machine.compute(input) ⇒ [<code>Machine</code>](#Machine)
-Computes the next "step" for our current Vector.  Analagous to `sum`.
+Computes the next "step" for our current Vector.  Analogous to `sum`.
 The top item on the stack is always the memory held at current position,
 so counts should always begin with 0.
 
@@ -19314,6 +20064,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Machine</code>](#Machine)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### machine.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Machine</code>](#Machine)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### machine.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Machine</code>](#Machine)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### machine.get(path) ⇒ <code>Object</code>
@@ -19646,6 +20419,8 @@ JSON bridging is <strong>@fabric/http</strong>. See <code>docs/MESSAGE_BODY.md</
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.get(path)](#Actor+get) ⇒ <code>Object</code>
         * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -19852,6 +20627,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Message</code>](#Message)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### message.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Message</code>](#Message)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### message.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Message</code>](#Message)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### message.get(path) ⇒ <code>Object</code>
@@ -20019,6 +20817,8 @@ Whether `type` is a registered wire name, friendly alias, or opcode.
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.get(path)](#Actor+get) ⇒ <code>Object</code>
         * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -20225,6 +21025,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Message</code>](#Message)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### message.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Message</code>](#Message)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### message.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Message</code>](#Message)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### message.get(path) ⇒ <code>Object</code>
@@ -20568,6 +21391,11 @@ names and the opcodes in <code>constants</code>.
     * [._abortSelfFabricSession(connAddress, [reason])](#Peer+_abortSelfFabricSession) ⇒ [<code>Peer</code>](#Peer)
     * [.countNoiseHandshakeListeners()](#Peer+countNoiseHandshakeListeners) ⇒ <code>Object</code>
     * [.broadcast(message, [origin])](#Peer+broadcast) ⇒ <code>number</code>
+    * [.subscribeMarket(marketId)](#Peer+subscribeMarket) ⇒ [<code>Peer</code>](#Peer)
+    * [.unsubscribeMarket(marketId)](#Peer+unsubscribeMarket) ⇒ [<code>Peer</code>](#Peer)
+    * [.isSubscribedMarket(marketHex)](#Peer+isSubscribedMarket) ⇒ <code>boolean</code>
+    * [.markets()](#Peer+markets) ⇒ <code>Array.&lt;string&gt;</code>
+    * [.sendDirect(connectionId, message)](#Peer+sendDirect) ⇒ <code>boolean</code>
     * [._localXOnlyPeerId()](#Peer+_localXOnlyPeerId) ⇒ <code>Buffer</code>
     * [._resolveAddressByXOnly(peerId)](#Peer+_resolveAddressByXOnly) ⇒ <code>string</code> \| <code>null</code>
     * [.sendOnion(path, payload)](#Peer+sendOnion) ⇒ <code>boolean</code>
@@ -20622,6 +21450,7 @@ names and the opcodes in <code>constants</code>.
     * [.sendDocumentFileToPeer(documentId, peerAddress, [opts])](#Peer+sendDocumentFileToPeer) ⇒ <code>boolean</code>
     * [.requestPeerInventory(peerAddress, [opts])](#Peer+requestPeerInventory) ⇒ <code>boolean</code>
     * [.requestDocument(documentId, [peerAddress], [opts])](#Peer+requestDocument) ⇒ <code>boolean</code>
+    * [._sellerHtlcLock()](#Peer+_sellerHtlcLock) ⇒ <code>number</code> \| <code>null</code>
     * [._attachHtlcOfferToItem(item, req, contentHashHex, amountSats)](#Peer+_attachHtlcOfferToItem) ⇒ <code>object</code> \| <code>null</code>
     * [.listPendingDocumentRequests()](#Peer+listPendingDocumentRequests) ⇒ <code>Array.&lt;object&gt;</code>
     * [.approveDocumentRequest(requestKey)](#Peer+approveDocumentRequest) ⇒ <code>Object</code>
@@ -20678,6 +21507,8 @@ names and the opcodes in <code>constants</code>.
     * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
     * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
     * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -21169,6 +22000,55 @@ Write a [Buffer](Buffer) to all connected peers.
 | --- | --- | --- | --- |
 | message | <code>Buffer</code> |  | Message buffer to send. |
 | [origin] | <code>string</code> \| <code>null</code> | <code>null</code> | Skip this connection id (usually the inbound origin). |
+
+<a name="Peer+subscribeMarket"></a>
+
+### peer.subscribeMarket(marketId) ⇒ [<code>Peer</code>](#Peer)
+Opt in to a swap market's public gossip (ads and advisories). No public body is accepted or
+relayed for a market until it is subscribed. The subscription gates public bodies only: a
+valid direct swap body still emits `swap:message` for a market this peer has not subscribed.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| marketId | <code>Buffer</code> \| <code>string</code> | 32-byte market id. |
+
+<a name="Peer+unsubscribeMarket"></a>
+
+### peer.unsubscribeMarket(marketId) ⇒ [<code>Peer</code>](#Peer)
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type |
+| --- | --- |
+| marketId | <code>Buffer</code> \| <code>string</code> | 
+
+<a name="Peer+isSubscribedMarket"></a>
+
+### peer.isSubscribedMarket(marketHex) ⇒ <code>boolean</code>
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type |
+| --- | --- |
+| marketHex | <code>string</code> \| <code>null</code> | 
+
+<a name="Peer+markets"></a>
+
+### peer.markets() ⇒ <code>Array.&lt;string&gt;</code>
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+**Returns**: <code>Array.&lt;string&gt;</code> - Subscribed market ids (hex).  
+<a name="Peer+sendDirect"></a>
+
+### peer.sendDirect(connectionId, message) ⇒ <code>boolean</code>
+Write one frame to one connection only. Nothing is flooded.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+**Returns**: <code>boolean</code> - Whether the connection exists.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| connectionId | <code>string</code> | Key in [Peer#connections](Peer#connections). |
+| message | [<code>Message</code>](#Message) |  |
 
 <a name="Peer+_localXOnlyPeerId"></a>
 
@@ -21845,6 +22725,18 @@ Send a signed `DocumentRequest` to one peer (or broadcast when peerAddress is om
 | [opts.credit] | <code>boolean</code> |  | Ask for the blob key on credit (pay after verify with a channel transfer naming `creditRef`). |
 | [opts.creditRef] | <code>string</code> |  |  |
 
+<a name="Peer+_sellerHtlcLock"></a>
+
+### peer.\_sellerHtlcLock() ⇒ <code>number</code> \| <code>null</code>
+Seller: refund height for a new HTLC offer. With a chain tip
+(`settings.tipHeight`) it is the tip plus `inventoryHtlcLockBlocks` (at
+least `Htlc.minimumLockBlocks()`), so the claim window never shrinks as the
+chain grows. Without one it is the fixed `inventoryHtlcLocktimeHeight`,
+which mainnet refuses: a fixed height drifts into `claimRefusal` and lets
+buyers refund at once.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+**Returns**: <code>number</code> \| <code>null</code> - absolute block height, or null when no lock can be given  
 <a name="Peer+_attachHtlcOfferToItem"></a>
 
 ### peer.\_attachHtlcOfferToItem(item, req, contentHashHex, amountSats) ⇒ <code>object</code> \| <code>null</code>
@@ -22497,6 +23389,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Peer</code>](#Peer)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### peer.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### peer.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### peer.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -22656,6 +23571,11 @@ Parse an Object into a corresponding Fabric state.
     * [._abortSelfFabricSession(connAddress, [reason])](#Peer+_abortSelfFabricSession) ⇒ [<code>Peer</code>](#Peer)
     * [.countNoiseHandshakeListeners()](#Peer+countNoiseHandshakeListeners) ⇒ <code>Object</code>
     * [.broadcast(message, [origin])](#Peer+broadcast) ⇒ <code>number</code>
+    * [.subscribeMarket(marketId)](#Peer+subscribeMarket) ⇒ [<code>Peer</code>](#Peer)
+    * [.unsubscribeMarket(marketId)](#Peer+unsubscribeMarket) ⇒ [<code>Peer</code>](#Peer)
+    * [.isSubscribedMarket(marketHex)](#Peer+isSubscribedMarket) ⇒ <code>boolean</code>
+    * [.markets()](#Peer+markets) ⇒ <code>Array.&lt;string&gt;</code>
+    * [.sendDirect(connectionId, message)](#Peer+sendDirect) ⇒ <code>boolean</code>
     * [._localXOnlyPeerId()](#Peer+_localXOnlyPeerId) ⇒ <code>Buffer</code>
     * [._resolveAddressByXOnly(peerId)](#Peer+_resolveAddressByXOnly) ⇒ <code>string</code> \| <code>null</code>
     * [.sendOnion(path, payload)](#Peer+sendOnion) ⇒ <code>boolean</code>
@@ -22710,6 +23630,7 @@ Parse an Object into a corresponding Fabric state.
     * [.sendDocumentFileToPeer(documentId, peerAddress, [opts])](#Peer+sendDocumentFileToPeer) ⇒ <code>boolean</code>
     * [.requestPeerInventory(peerAddress, [opts])](#Peer+requestPeerInventory) ⇒ <code>boolean</code>
     * [.requestDocument(documentId, [peerAddress], [opts])](#Peer+requestDocument) ⇒ <code>boolean</code>
+    * [._sellerHtlcLock()](#Peer+_sellerHtlcLock) ⇒ <code>number</code> \| <code>null</code>
     * [._attachHtlcOfferToItem(item, req, contentHashHex, amountSats)](#Peer+_attachHtlcOfferToItem) ⇒ <code>object</code> \| <code>null</code>
     * [.listPendingDocumentRequests()](#Peer+listPendingDocumentRequests) ⇒ <code>Array.&lt;object&gt;</code>
     * [.approveDocumentRequest(requestKey)](#Peer+approveDocumentRequest) ⇒ <code>Object</code>
@@ -22766,6 +23687,8 @@ Parse an Object into a corresponding Fabric state.
     * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
     * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
     * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -23257,6 +24180,55 @@ Write a [Buffer](Buffer) to all connected peers.
 | --- | --- | --- | --- |
 | message | <code>Buffer</code> |  | Message buffer to send. |
 | [origin] | <code>string</code> \| <code>null</code> | <code>null</code> | Skip this connection id (usually the inbound origin). |
+
+<a name="Peer+subscribeMarket"></a>
+
+### peer.subscribeMarket(marketId) ⇒ [<code>Peer</code>](#Peer)
+Opt in to a swap market's public gossip (ads and advisories). No public body is accepted or
+relayed for a market until it is subscribed. The subscription gates public bodies only: a
+valid direct swap body still emits `swap:message` for a market this peer has not subscribed.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| marketId | <code>Buffer</code> \| <code>string</code> | 32-byte market id. |
+
+<a name="Peer+unsubscribeMarket"></a>
+
+### peer.unsubscribeMarket(marketId) ⇒ [<code>Peer</code>](#Peer)
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type |
+| --- | --- |
+| marketId | <code>Buffer</code> \| <code>string</code> | 
+
+<a name="Peer+isSubscribedMarket"></a>
+
+### peer.isSubscribedMarket(marketHex) ⇒ <code>boolean</code>
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type |
+| --- | --- |
+| marketHex | <code>string</code> \| <code>null</code> | 
+
+<a name="Peer+markets"></a>
+
+### peer.markets() ⇒ <code>Array.&lt;string&gt;</code>
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+**Returns**: <code>Array.&lt;string&gt;</code> - Subscribed market ids (hex).  
+<a name="Peer+sendDirect"></a>
+
+### peer.sendDirect(connectionId, message) ⇒ <code>boolean</code>
+Write one frame to one connection only. Nothing is flooded.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+**Returns**: <code>boolean</code> - Whether the connection exists.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| connectionId | <code>string</code> | Key in [Peer#connections](Peer#connections). |
+| message | [<code>Message</code>](#Message) |  |
 
 <a name="Peer+_localXOnlyPeerId"></a>
 
@@ -23933,6 +24905,18 @@ Send a signed `DocumentRequest` to one peer (or broadcast when peerAddress is om
 | [opts.credit] | <code>boolean</code> |  | Ask for the blob key on credit (pay after verify with a channel transfer naming `creditRef`). |
 | [opts.creditRef] | <code>string</code> |  |  |
 
+<a name="Peer+_sellerHtlcLock"></a>
+
+### peer.\_sellerHtlcLock() ⇒ <code>number</code> \| <code>null</code>
+Seller: refund height for a new HTLC offer. With a chain tip
+(`settings.tipHeight`) it is the tip plus `inventoryHtlcLockBlocks` (at
+least `Htlc.minimumLockBlocks()`), so the claim window never shrinks as the
+chain grows. Without one it is the fixed `inventoryHtlcLocktimeHeight`,
+which mainnet refuses: a fixed height drifts into `claimRefusal` and lets
+buyers refund at once.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+**Returns**: <code>number</code> \| <code>null</code> - absolute block height, or null when no lock can be given  
 <a name="Peer+_attachHtlcOfferToItem"></a>
 
 ### peer.\_attachHtlcOfferToItem(item, req, contentHashHex, amountSats) ⇒ <code>object</code> \| <code>null</code>
@@ -24585,6 +25569,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Peer</code>](#Peer)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### peer.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### peer.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Peer</code>](#Peer)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### peer.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -25105,6 +26112,8 @@ bridging. Uses browser/Node <code>WebSocket</code> with JSON [Message](#Message)
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.get(path)](#Actor+get) ⇒ <code>Object</code>
     * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -25262,6 +26271,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Remote</code>](#Remote)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### remote.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Remote</code>](#Remote)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### remote.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Remote</code>](#Remote)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### remote.get(path) ⇒ <code>Object</code>
@@ -25401,6 +26433,8 @@ Parse an Object into a corresponding Fabric state.
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.get(path)](#Actor+get) ⇒ <code>Object</code>
     * [.set(path, value)](#Actor+set) ⇒ <code>Object</code>
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
@@ -25558,6 +26592,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Remote</code>](#Remote)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### remote.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Remote</code>](#Remote)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### remote.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Remote</code>](#Remote)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+get"></a>
 
 ### remote.get(path) ⇒ <code>Object</code>
@@ -25712,6 +26769,8 @@ so commits and encryption options match the rest of the stack.
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.commit()](#Actor+commit) ⇒ <code>String</code>
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
     * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
     * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -25952,6 +27011,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Resource</code>](#Resource)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### resource.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Resource</code>](#Resource)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### resource.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Resource</code>](#Resource)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### resource.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -26274,6 +27356,8 @@ resources, and lifecycle (<code>start</code>/<code>stop</code> patterns — see 
     * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
     * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
     * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -26603,6 +27687,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Service</code>](#Service)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### service.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Service</code>](#Service)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### service.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Service</code>](#Service)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### service.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -26733,6 +27840,8 @@ Parse an Object into a corresponding Fabric state.
     * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
     * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
     * [.export()](#Actor+export) ⇒ <code>Object</code>
+    * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+    * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
     * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
     * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
     * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -27062,6 +28171,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Service</code>](#Service)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### service.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Service</code>](#Service)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### service.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Service</code>](#Service)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### service.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -27224,6 +28356,326 @@ Opens the [Session](#Session) for interaction.
 Closes the [Session](#Session), preventing further interaction.
 
 **Kind**: instance method of [<code>Session</code>](#Session)  
+<a name="Settlement"></a>
+
+## Settlement
+**Kind**: global class  
+
+* [Settlement](#Settlement)
+    * [new Settlement([settings])](#new_Settlement_new)
+    * _instance_
+        * [.phase](#Settlement+phase) ⇒ <code>string</code>
+        * [.contractId](#Settlement+contractId) ⇒ <code>string</code>
+        * [.htlc](#Settlement+htlc) ⇒ [<code>Htlc</code>](#Htlc)
+        * [.advance(to, [patch])](#Settlement+advance) ⇒ [<code>Settlement</code>](#Settlement)
+        * [.createInvoice(adapters, [opts])](#Settlement+createInvoice) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+        * [.fund(adapters, [opts])](#Settlement+fund) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+        * [.recordFunding(funding)](#Settlement+recordFunding) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+        * [.pay(adapters, [opts])](#Settlement+pay) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+        * [.resumePayment(adapters)](#Settlement+resumePayment) ⇒ <code>Promise.&lt;string&gt;</code>
+        * [.checkPaid(adapters)](#Settlement+checkPaid) ⇒ <code>Promise.&lt;boolean&gt;</code>
+        * [.claim(adapters, opts)](#Settlement+claim) ⇒ <code>Promise.&lt;{txid: string}&gt;</code>
+        * [.refund(adapters, opts)](#Settlement+refund) ⇒ <code>Promise.&lt;{txid: string}&gt;</code>
+        * [.coopRequest(adapters, [opts])](#Settlement+coopRequest) ⇒ <code>Promise.&lt;Buffer&gt;</code>
+        * [.coopSign(psbtBytes, privateKey)](#Settlement+coopSign) ⇒ <code>Promise.&lt;Buffer&gt;</code>
+        * [.coopFinish(adapters, psbtBytes, privateKey)](#Settlement+coopFinish) ⇒ <code>Promise.&lt;{txid: string}&gt;</code>
+        * [.observeSpend(adapters, txid, [opts])](#Settlement+observeSpend) ⇒ <code>Promise.&lt;boolean&gt;</code>
+        * [.abort()](#Settlement+abort) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+    * _static_
+        * [.quote(opts)](#Settlement.quote) ⇒ <code>Object</code>
+        * [.storePath(contractId)](#Settlement.storePath) ⇒ <code>string</code>
+        * [.load(store, contractId)](#Settlement.load) ⇒ <code>Promise.&lt;(Settlement\|null)&gt;</code>
+        * [.isDurableStore(store)](#Settlement.isDurableStore) ⇒ <code>boolean</code>
+
+<a name="new_Settlement_new"></a>
+
+### new Settlement([settings])
+
+| Param | Type | Description |
+| --- | --- | --- |
+| [settings] | <code>Object</code> | Declared property values, plus: |
+| [settings.store] | [<code>Store</code>](#Store) | Fabric Store the settlement and its contract persist to. |
+| [settings.contract] | [<code>Contract</code>](#Contract) | Local contract to update (one is made when absent). |
+
+<a name="Settlement+phase"></a>
+
+### settlement.phase ⇒ <code>string</code>
+**Kind**: instance property of [<code>Settlement</code>](#Settlement)  
+<a name="Settlement+contractId"></a>
+
+### settlement.contractId ⇒ <code>string</code>
+Stable id of this settlement's contract: a tagged hash of the escrow output script, so it is
+fixed by the keys, payment hash and refund lock, and does not change with the phase.
+
+**Kind**: instance property of [<code>Settlement</code>](#Settlement)  
+**Returns**: <code>string</code> - 64 hex characters.  
+<a name="Settlement+htlc"></a>
+
+### settlement.htlc ⇒ [<code>Htlc</code>](#Htlc)
+**Kind**: instance property of [<code>Settlement</code>](#Settlement)  
+**Returns**: [<code>Htlc</code>](#Htlc) - The cooperative escrow for the current keys, hash and lock.  
+<a name="Settlement+advance"></a>
+
+### settlement.advance(to, [patch]) ⇒ [<code>Settlement</code>](#Settlement)
+Move to a phase the table allows, optionally setting properties in the same step.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| to | <code>string</code> | 
+| [patch] | <code>Object</code> | 
+
+<a name="Settlement+createInvoice"></a>
+
+### settlement.createInvoice(adapters, [opts]) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+L1 giver: make the invoice and keep the preimage.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| adapters | <code>Object</code> | 
+| [opts] | <code>Object</code> | 
+| [opts.label] | <code>string</code> | 
+| [opts.description] | <code>string</code> | 
+| [opts.expirySeconds] | <code>number</code> | 
+
+<a name="Settlement+fund"></a>
+
+### settlement.fund(adapters, [opts]) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+L1 giver: fund the escrow. With a Store, the attempt is saved before the send, and a failed
+save refuses the send.
+
+A send whose outcome is unknown (the adapter threw without `error.notSent`, or the process
+stopped before a txid came back) is never repeated blindly. The next call asks
+`bitcoin.findFunding(address, amountSats)` (resolves `{ txid, txHex? }` for a wallet send to
+the escrow, or `null` when the wallet has none) and resumes from a send it finds. With no
+`findFunding`, pass `opts.notSent: true` once the wallet shows the first send never happened.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| adapters | <code>Object</code> |  |
+| [opts] | <code>Object</code> |  |
+| [opts.notSent] | <code>boolean</code> | the operator checked: the earlier send did not happen |
+
+<a name="Settlement+recordFunding"></a>
+
+### settlement.recordFunding(funding) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+L2 giver: record the funding the L1 giver announced (a `SwapFunded` body). [pay](#Settlement+pay)
+checks it against the chain before any payment.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| funding | <code>Object</code> | 
+
+<a name="Settlement+pay"></a>
+
+### settlement.pay(adapters, [opts]) ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+L2 giver: check the funded escrow and the invoice, pay, and keep the preimage that comes back.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| adapters | <code>Object</code> |  |
+| [opts] | <code>Object</code> |  |
+| [opts.nodeId] | <code>string</code> | Expected payee node id (hex). |
+| [opts.minConfirmations] | <code>number</code> |  |
+| [opts.minClaimBlocks] | <code>number</code> |  |
+| [opts.secondsPerBlock] | <code>number</code> |  |
+| [opts.marginSeconds] | <code>number</code> |  |
+| [opts.nowSeconds] | <code>number</code> |  |
+
+<a name="Settlement+resumePayment"></a>
+
+### settlement.resumePayment(adapters) ⇒ <code>Promise.&lt;string&gt;</code>
+L2 giver: settle a payment left in `l2Paying` (after a restart or an error from the node) by
+asking the Lightning node how it ended: complete moves to `l2Paid` with the preimage, failed
+or never started moves back to `l1Funded`, and pending stays.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+**Returns**: <code>Promise.&lt;string&gt;</code> - The phase afterwards.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| adapters | <code>Object</code> | `lightning.paymentStatus(paymentHashHex)` resolves `{ status: 'complete'|'pending'|'failed'|'none', preimage }`. |
+
+<a name="Settlement+checkPaid"></a>
+
+### settlement.checkPaid(adapters) ⇒ <code>Promise.&lt;boolean&gt;</code>
+L1 giver: note that the invoice was paid.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| adapters | <code>Object</code> | 
+
+<a name="Settlement+claim"></a>
+
+### settlement.claim(adapters, opts) ⇒ <code>Promise.&lt;{txid: string}&gt;</code>
+L2 giver: claim the escrow with the preimage and the claim key.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| adapters | <code>Object</code> | 
+| opts | <code>Object</code> | 
+| opts.privateKey | <code>Buffer</code> | 
+| [opts.destinationAddress] | <code>string</code> | 
+| [opts.feeSats] | <code>number</code> | 
+
+<a name="Settlement+refund"></a>
+
+### settlement.refund(adapters, opts) ⇒ <code>Promise.&lt;{txid: string}&gt;</code>
+L1 giver: take the funds back once the refund lock height is reached.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| adapters | <code>Object</code> | 
+| opts | <code>Object</code> | 
+| opts.privateKey | <code>Buffer</code> | 
+| [opts.destinationAddress] | <code>string</code> | 
+| [opts.feeSats] | <code>number</code> | 
+
+<a name="Settlement+coopRequest"></a>
+
+### settlement.coopRequest(adapters, [opts]) ⇒ <code>Promise.&lt;Buffer&gt;</code>
+L1 giver: build a cooperative refund PSBT for the L2 giver to sign. Signatures only change
+hands.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+**Returns**: <code>Promise.&lt;Buffer&gt;</code> - Unsigned PSBT bytes, for the `refundPsbt` field of a `SwapCoop`
+body (which also carries `requestId`, `author`, `createdAt` and `sig`).  
+
+| Param | Type |
+| --- | --- |
+| adapters | <code>Object</code> | 
+| [opts] | <code>Object</code> | 
+| [opts.destinationAddress] | <code>string</code> | 
+| [opts.feeSats] | <code>number</code> | 
+
+<a name="Settlement+coopSign"></a>
+
+### settlement.coopSign(psbtBytes, privateKey) ⇒ <code>Promise.&lt;Buffer&gt;</code>
+L2 giver: sign a cooperative refund. Refused once a payment has started (`l2Paying`). The
+settlement enters `coopSigned` and saves it before the signature is returned, so this side
+can never pay afterwards, even after a restart: the signature cannot be taken back. When the
+save fails, the signature is not returned; the same close can be signed again from
+`coopSigned` (also to recover a lost response), and no other close can.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+**Returns**: <code>Promise.&lt;Buffer&gt;</code> - PSBT bytes carrying this signature.  
+
+| Param | Type |
+| --- | --- |
+| psbtBytes | <code>Buffer</code> | 
+| privateKey | <code>Buffer</code> | 
+
+<a name="Settlement+coopFinish"></a>
+
+### settlement.coopFinish(adapters, psbtBytes, privateKey) ⇒ <code>Promise.&lt;{txid: string}&gt;</code>
+L1 giver: add the second signature, finalize and broadcast.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| adapters | <code>Object</code> |  |
+| psbtBytes | <code>Buffer</code> | PSBT carrying the L2 giver's signature. |
+| privateKey | <code>Buffer</code> |  |
+
+<a name="Settlement+observeSpend"></a>
+
+### settlement.observeSpend(adapters, txid, [opts]) ⇒ <code>Promise.&lt;boolean&gt;</code>
+Either side: record a confirmed spend of the escrow that this actor did not broadcast, or
+whose local update was lost. The spend must use the recorded funding outpoint; the leaf it
+used decides the phase: the claim leaf gives `l1Claimed` (and the preimage it reveals), the
+refund leaf `refunded`, the cooperative leaf `closed`. Nothing is broadcast.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+**Returns**: <code>Promise.&lt;boolean&gt;</code> - `true` when the phase moved, `false` when this spend was already recorded.  
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| adapters | <code>Object</code> |  |  |
+| txid | <code>string</code> |  | Spend transaction id (hex). |
+| [opts] | <code>Object</code> |  |  |
+| [opts.minConfirmations] | <code>number</code> | <code>1</code> |  |
+
+<a name="Settlement+abort"></a>
+
+### settlement.abort() ⇒ [<code>Promise.&lt;Settlement&gt;</code>](#Settlement)
+Either side: mark the swap aborted before any funds are at risk. The phase changes at once
+(a refusal throws, it does not reject); the promise settles when the Store has the record,
+so an aborted swap is not funded after a restart.
+
+**Kind**: instance method of [<code>Settlement</code>](#Settlement)  
+<a name="Settlement.quote"></a>
+
+### Settlement.quote(opts) ⇒ <code>Object</code>
+[Swap.quote](Swap.quote) in the typed values a Settlement holds: the amounts for filling
+`amountSats` of L1, with the maker's fee reaching the maker.
+
+**Kind**: static method of [<code>Settlement</code>](#Settlement)  
+**Returns**: <code>Object</code> - `{ l1Sats, l2Msat }` as bigint.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| opts | <code>Object</code> |  |
+| opts.side | <code>string</code> | `ask` or `bid`. |
+| opts.premiumPpm | <code>number</code> |  |
+| [opts.feeSats] | <code>bigint</code> |  |
+| opts.amountSats | <code>bigint</code> |  |
+
+<a name="Settlement.storePath"></a>
+
+### Settlement.storePath(contractId) ⇒ <code>string</code>
+Store key of a settlement's record.
+
+**Kind**: static method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| contractId | <code>string</code> | 
+
+<a name="Settlement.load"></a>
+
+### Settlement.load(store, contractId) ⇒ <code>Promise.&lt;(Settlement\|null)&gt;</code>
+Read a settlement saved by its steps, with its local contract.
+
+**Kind**: static method of [<code>Settlement</code>](#Settlement)  
+**Returns**: <code>Promise.&lt;(Settlement\|null)&gt;</code> - `null` when nothing is stored under that id.  
+
+| Param | Type |
+| --- | --- |
+| store | [<code>Store</code>](#Store) | 
+| contractId | <code>string</code> | 
+
+<a name="Settlement.isDurableStore"></a>
+
+### Settlement.isDurableStore(store) ⇒ <code>boolean</code>
+Whether a Store can acknowledge a save that guards an irreversible step: a Fabric
+[Store](#Store) that is open and `strict` (a failed write rejects), or one that is not
+persistent at all (nothing on disk to lose). A closed Store is not durable. Any other
+`{ get, set }` store, with or without a `settings` object, is taken at its word: its `set`
+must reject when a write fails. A Fabric Store is told apart by a `db` handle or a
+`strict` / `persistent` setting.
+
+**Kind**: static method of [<code>Settlement</code>](#Settlement)  
+
+| Param | Type |
+| --- | --- |
+| store | <code>Object</code> | 
+
 <a name="SetupTui"></a>
 
 ## SetupTui
@@ -27249,6 +28701,87 @@ Closes the [Session](#Session), preventing further interaction.
 ### setupTui.start() ⇒ <code>Promise.&lt;object&gt;</code>
 **Kind**: instance method of [<code>SetupTui</code>](#SetupTui)  
 **Returns**: <code>Promise.&lt;object&gt;</code> - Public snapshot after the session ends.  
+<a name="SignatureScheme"></a>
+
+## SignatureScheme
+**Kind**: global class  
+
+* [SignatureScheme](#SignatureScheme)
+    * [new SignatureScheme(settings)](#new_SignatureScheme_new)
+    * _instance_
+        * [.fits(length)](#SignatureScheme+fits) ⇒ <code>boolean</code>
+        * [.sign(hash32, secretKey)](#SignatureScheme+sign) ⇒ <code>Buffer</code>
+        * [.verify(signature, hash32, publicKey)](#SignatureScheme+verify) ⇒ <code>boolean</code>
+    * _static_
+        * [.register(scheme)](#SignatureScheme.register) ⇒ [<code>SignatureScheme</code>](#SignatureScheme)
+        * [.get(id)](#SignatureScheme.get) ⇒ [<code>SignatureScheme</code>](#SignatureScheme) \| <code>null</code>
+
+<a name="new_SignatureScheme_new"></a>
+
+### new SignatureScheme(settings)
+
+| Param | Type | Description |
+| --- | --- | --- |
+| settings | <code>Object</code> |  |
+| settings.id | <code>number</code> | Scheme id, 1 to 255. |
+| settings.name | <code>string</code> |  |
+| settings.signatureBytes | <code>number</code> \| <code>Object</code> | A size, or `{ min, max }` up to 65535. |
+| [settings.publicKeyBytes] | <code>number</code> |  |
+| settings.sign | <code>function</code> | `(hash32, secretKey) → Buffer` |
+| settings.verify | <code>function</code> | `(signature, hash32, publicKey) → boolean` |
+
+<a name="SignatureScheme+fits"></a>
+
+### signatureScheme.fits(length) ⇒ <code>boolean</code>
+**Kind**: instance method of [<code>SignatureScheme</code>](#SignatureScheme)  
+**Returns**: <code>boolean</code> - Whether this scheme allows a signature of that length.  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| length | <code>number</code> | Signature length in bytes. |
+
+<a name="SignatureScheme+sign"></a>
+
+### signatureScheme.sign(hash32, secretKey) ⇒ <code>Buffer</code>
+**Kind**: instance method of [<code>SignatureScheme</code>](#SignatureScheme)  
+
+| Param | Type |
+| --- | --- |
+| hash32 | <code>Buffer</code> | 
+| secretKey | <code>Buffer</code> | 
+
+<a name="SignatureScheme+verify"></a>
+
+### signatureScheme.verify(signature, hash32, publicKey) ⇒ <code>boolean</code>
+**Kind**: instance method of [<code>SignatureScheme</code>](#SignatureScheme)  
+**Returns**: <code>boolean</code> - False, never a throw, for any bad input.  
+
+| Param | Type |
+| --- | --- |
+| signature | <code>Buffer</code> | 
+| hash32 | <code>Buffer</code> | 
+| publicKey | <code>Buffer</code> | 
+
+<a name="SignatureScheme.register"></a>
+
+### SignatureScheme.register(scheme) ⇒ [<code>SignatureScheme</code>](#SignatureScheme)
+Add a scheme to the registry. Ids are never reused.
+
+**Kind**: static method of [<code>SignatureScheme</code>](#SignatureScheme)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| scheme | [<code>SignatureScheme</code>](#SignatureScheme) \| <code>Object</code> | A scheme, or the settings for one. |
+
+<a name="SignatureScheme.get"></a>
+
+### SignatureScheme.get(id) ⇒ [<code>SignatureScheme</code>](#SignatureScheme) \| <code>null</code>
+**Kind**: static method of [<code>SignatureScheme</code>](#SignatureScheme)  
+
+| Param | Type |
+| --- | --- |
+| id | <code>number</code> | 
+
 <a name="SignedBook"></a>
 
 ## SignedBook
@@ -27431,6 +28964,8 @@ Sibling concept to [Entity](#Entity).
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -27588,6 +29123,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>State</code>](#State)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### state.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>State</code>](#State)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### state.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>State</code>](#State)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### state.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -27714,6 +29272,8 @@ absolute authority over their own domain, so choose your States wisely.
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -27871,6 +29431,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>State</code>](#State)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### state.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>State</code>](#State)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### state.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>State</code>](#State)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### state.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -28017,6 +29600,8 @@ encrypted values; [openEncrypted](#Store.openEncrypted) matches Hub/shell keysto
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -28242,6 +29827,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Store</code>](#Store)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### store.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Store</code>](#Store)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### store.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Store</code>](#Store)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### store.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -28388,6 +29996,8 @@ Settings object for a [Store](#Store) with [Codec](#Codec) at-rest encryption
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -28613,6 +30223,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Store</code>](#Store)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### store.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Store</code>](#Store)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### store.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Store</code>](#Store)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### store.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -28758,6 +30391,7 @@ Settings object for a [Store](#Store) with [Codec](#Codec) at-rest encryption
         * [.claim([opts])](#Swap+claim) ⇒ <code>Promise.&lt;string&gt;</code>
         * [.checkPaid()](#Swap+checkPaid) ⇒ <code>Promise.&lt;boolean&gt;</code>
         * [.observeClaim(txHex)](#Swap+observeClaim) ⇒ <code>boolean</code>
+        * [.observeSpend(txHex, [opts])](#Swap+observeSpend) ⇒ <code>boolean</code>
         * [.refund([opts])](#Swap+refund) ⇒ <code>Promise.&lt;string&gt;</code>
         * [.abort([reason])](#Swap+abort)
         * [.toJSON([opts])](#Swap+toJSON) ⇒ <code>Object</code>
@@ -28877,6 +30511,10 @@ its node reports the prepay invoice paid. Funding happens at most once:
 the escrow is recorded before the send, and once the send returns the
 swap is `l1Funded` (refundable, no longer abortable) even if the funding
 notice cannot be built — that error is thrown after the transition.
+When the send fails without `error.notSent` and the adapter has
+`findFunding`, the coins may have moved anyway (a timeout): the swap stays
+started, and the next `fund` resumes from the send the wallet shows, or
+sends again when it shows none.
 
 **Kind**: instance method of [<code>Swap</code>](#Swap)  
 **Returns**: <code>Promise.&lt;Object&gt;</code> - signed `LiquiditySwapFunded` body to send  
@@ -28932,6 +30570,27 @@ preimage) and finish.
 | Param | Type |
 | --- | --- |
 | txHex | <code>string</code> | 
+
+<a name="Swap+observeSpend"></a>
+
+### swap.observeSpend(txHex, [opts]) ⇒ <code>boolean</code>
+Either side: record a spend of the escrow this side did not broadcast (or
+whose local update was lost). The leaf it used decides the state: the
+claim leaf gives `l1Claimed`, the refund leaf `refunded`. A refund seen in
+`l2Paid` means the claim missed the lock and the L1 giver kept both legs;
+it is recorded with `afterPayment: true` so the loss is not silent.
+Both states are final, so a spend is recorded only once `confirmations`
+is at least 1: a mempool transaction can be replaced, and raw bytes alone
+do not show that a signature is valid. Nothing is broadcast.
+
+**Kind**: instance method of [<code>Swap</code>](#Swap)  
+**Returns**: <code>boolean</code> - whether the transaction spends this swap's HTLC  
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| txHex | <code>string</code> |  | spend transaction |
+| [opts] | <code>Object</code> |  |  |
+| [opts.confirmations] | <code>number</code> | <code>0</code> | depth of the spend, from the caller's own node |
 
 <a name="Swap+refund"></a>
 
@@ -28993,7 +30652,7 @@ fund, claim, or refund its HTLC.
 Lightning adapter over `services/lightning` (Core Lightning).
 
 **Kind**: static method of [<code>Swap</code>](#Swap)  
-**Returns**: <code>Object</code> - `{ createInvoice, decodeInvoice, pay, isInvoicePaid }`  
+**Returns**: <code>Object</code> - `{ createInvoice, decodeInvoice, pay, isInvoicePaid, paymentStatus }`  
 
 | Param | Type | Description |
 | --- | --- | --- |
@@ -29007,10 +30666,12 @@ loaded). Reading the counterparty's funding transaction needs it in the
 mempool or `txindex=1`. `fundAddress` rejects only when `sendtoaddress`
 fails; once it returns a txid, a failed transaction lookup yields
 `{ txid, txHex: null }` and the swap reads the transaction by txid later.
-A timeout on `sendtoaddress` itself still leaves the outcome unknown.
+A timeout on `sendtoaddress` itself leaves the outcome unknown; `findFunding` then reads
+the wallet's sends so the swap or settlement resumes from that send instead of paying twice.
+`getTransaction` falls back to the wallet for a transaction the node does not index.
 
 **Kind**: static method of [<code>Swap</code>](#Swap)  
-**Returns**: <code>Object</code> - `{ getTipHeight, fundAddress, getTransaction, broadcast, getNewAddress }`  
+**Returns**: <code>Object</code> - `{ getTipHeight, fundAddress, findFunding, getTransaction, broadcast, getNewAddress }`  
 
 | Param | Type | Description |
 | --- | --- | --- |
@@ -29696,6 +31357,8 @@ Manages interaction with the Bitcoin network.
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -29711,7 +31374,8 @@ Manages interaction with the Bitcoin network.
         * [.resolveBitcoinDatadirForLocalAccess(datadir)](#Bitcoin.resolveBitcoinDatadirForLocalAccess) ⇒ <code>string</code> \| <code>null</code>
         * [.resolveBitcoinCookieFileForLocalRead(filePath)](#Bitcoin.resolveBitcoinCookieFileForLocalRead) ⇒ <code>string</code> \| <code>null</code>
         * [.tryReadRpcCookieFileCredentials(cookiePath)](#Bitcoin.tryReadRpcCookieFileCredentials) ⇒ <code>Promise.&lt;({username: string, password: string}\|null)&gt;</code>
-        * [.readFreshRpcCookieCredentials(cookiePath, sinceMs)](#Bitcoin.readFreshRpcCookieCredentials) ⇒ <code>Promise.&lt;({username: string, password: string}\|null)&gt;</code>
+        * [.snapshotRpcCookie(cookiePath)](#Bitcoin.snapshotRpcCookie) ⇒ <code>Promise.&lt;({mtimeMs: number, size: number, hash: string}\|null)&gt;</code>
+        * [.readFreshRpcCookieCredentials(cookiePath, sinceMs, [previous])](#Bitcoin.readFreshRpcCookieCredentials) ⇒ <code>Promise.&lt;({username: string, password: string}\|null)&gt;</code>
         * [.cookiePathForBitcoind(datadirRoot, network)](#Bitcoin.cookiePathForBitcoind) ⇒ <code>string</code>
         * [.cookiePathForChainSubtree(datadirRoot, chainSubdir)](#Bitcoin.cookiePathForChainSubtree) ⇒ <code>string</code>
         * [.defaultStoresRelativeDirsForProbe(network, [constraints])](#Bitcoin.defaultStoresRelativeDirsForProbe) ⇒ <code>Array.&lt;string&gt;</code>
@@ -30326,6 +31990,31 @@ Export the Actor's state to a standard [Object](Object).
 **Kind**: instance method of [<code>Bitcoin</code>](#Bitcoin)  
 **Overrides**: [<code>export</code>](#Actor+export)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### bitcoin.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Bitcoin</code>](#Bitcoin)  
+**Overrides**: [<code>property</code>](#Actor+property)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### bitcoin.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Bitcoin</code>](#Bitcoin)  
+**Overrides**: [<code>assign</code>](#Actor+assign)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### bitcoin.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -30478,13 +32167,27 @@ Read Bitcoin Core {@code .cookie} (user:password) using async I/O. Path must alr
 | --- | --- |
 | cookiePath | <code>string</code> | 
 
+<a name="Bitcoin.snapshotRpcCookie"></a>
+
+### Bitcoin.snapshotRpcCookie(cookiePath) ⇒ <code>Promise.&lt;({mtimeMs: number, size: number, hash: string}\|null)&gt;</code>
+Identity of a cookie file before bitcoind is spawned. `null` when the file
+is absent. A later read is fresh only when the bytes differ from this.
+
+**Kind**: static method of [<code>Bitcoin</code>](#Bitcoin)  
+
+| Param | Type |
+| --- | --- |
+| cookiePath | <code>string</code> | 
+
 <a name="Bitcoin.readFreshRpcCookieCredentials"></a>
 
-### Bitcoin.readFreshRpcCookieCredentials(cookiePath, sinceMs) ⇒ <code>Promise.&lt;({username: string, password: string}\|null)&gt;</code>
-Cookie credentials only when the file was written at or after `sinceMs`.
-bitcoind replaces `.cookie` on every start; a file left from the previous
-process authenticates as "incorrect password" for the whole startup wait.
-A read that races the rewrite returns null so the caller polls again.
+### Bitcoin.readFreshRpcCookieCredentials(cookiePath, sinceMs, [previous]) ⇒ <code>Promise.&lt;({username: string, password: string}\|null)&gt;</code>
+Cookie credentials only after the file has been replaced.
+`previous` is a [snapshotRpcCookie](#Bitcoin.snapshotRpcCookie) taken before spawn:
+the same bytes are the previous process, even when a coarse timestamp
+still looks recent. With no snapshot, a timestamp older than one second
+before `sinceMs` is refused (one-second filesystem clocks). A read that
+races the rewrite returns null so the caller polls again.
 
 **Kind**: static method of [<code>Bitcoin</code>](#Bitcoin)  
 
@@ -30492,6 +32195,7 @@ A read that races the rewrite returns null so the caller polls again.
 | --- | --- |
 | cookiePath | <code>string</code> | 
 | sinceMs | <code>number</code> | 
+| [previous] | <code>Object</code> \| <code>null</code> | 
 
 <a name="Bitcoin.cookiePathForBitcoind"></a>
 
@@ -31570,6 +33274,8 @@ used as given. The root is always the challenge tree.
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -31895,6 +33601,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Text</code>](#Text)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### text.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Text</code>](#Text)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### text.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Text</code>](#Text)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### text.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -32681,6 +34410,8 @@ live on Store; this name is the datastore path and <code>ledger: true</code>.
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.commit()](#Actor+commit) ⇒ <code>String</code>
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -32906,6 +34637,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Store</code>](#Store)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### store.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Store</code>](#Store)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### store.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Store</code>](#Store)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### store.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -33311,6 +35065,8 @@ over this service.
         * [.contentDigest([clock])](#Actor+contentDigest) ⇒ <code>String</code>
         * [.adopt(changes)](#Actor+adopt) ⇒ [<code>Actor</code>](#Actor)
         * [.export()](#Actor+export) ⇒ <code>Object</code>
+        * [.property(name)](#Actor+property) ⇒ <code>\*</code>
+        * [.assign(name, value)](#Actor+assign) ⇒ [<code>Actor</code>](#Actor)
         * [.stream([pipe])](#Actor+stream) ⇒ <code>TransformStream</code>
         * [.toBuffer()](#Actor+toBuffer) ⇒ <code>Buffer</code>
         * [.toGenericMessage([type])](#Actor+toGenericMessage) ⇒ <code>Object</code>
@@ -33636,6 +35392,29 @@ Export the Actor's state to a standard [Object](Object).
 
 **Kind**: instance method of [<code>Text</code>](#Text)  
 **Returns**: <code>Object</code> - Standard object.  
+<a name="Actor+property"></a>
+
+### text.property(name) ⇒ <code>\*</code>
+Read a declared property (a typed value, not a JSON view). Secrets are readable here.
+
+**Kind**: instance method of [<code>Text</code>](#Text)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+
+<a name="Actor+assign"></a>
+
+### text.assign(name, value) ⇒ [<code>Actor</code>](#Actor)
+Set a declared property. The value must fit its declared type.
+
+**Kind**: instance method of [<code>Text</code>](#Text)  
+
+| Param | Type | Description |
+| --- | --- | --- |
+| name | <code>String</code> | Property name. |
+| value | <code>\*</code> | New typed value. |
+
 <a name="Actor+stream"></a>
 
 ### text.stream([pipe]) ⇒ <code>TransformStream</code>
@@ -33820,7 +35599,8 @@ Build a network-agnostic Beacon ARC genesis.
 | [opts.threshold] | <code>number</code> |  |  |
 | [opts.publisher] | <code>string</code> |  | soft-tier key (defaults to first validator) |
 | [opts.csvBlocks] | <code>number</code> | <code>144</code> | t1-soft CSV delay |
-| [opts.softMode] | <code>string</code> | <code>&quot;&#x27;publisher&#x27;&quot;</code> | `publisher` | `reduced` |
+| [opts.softMode] | <code>string</code> | <code>&quot;&#x27;publisher&#x27;&quot;</code> | `publisher` or `reduced`. A mainnet vault refuses   `publisher` for k > 1 unless `allowPublisherSoftTier` is set, so a mainnet Beacon passes `reduced`. |
+| [opts.allowPublisherSoftTier] | <code>boolean</code> |  | accept a one-key soft tier on mainnet |
 | [opts.internalKeyMode] | <code>string</code> |  | omit from genesis (Actor-id stable). Overlay at Accept. |
 | [opts.version] | <code>number</code> | <code>1</code> |  |
 
