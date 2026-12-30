@@ -88,7 +88,7 @@ the Blessed TUI in `types/cli.js` only adapts results into the log. See
 | `core` | on (required) | help, quit, settings, `/contracts`, `/unlock`, `/lock` |
 | `network` | on | peers, connect, disconnect, services |
 | `documents` | on | import/publish/request/approve/inventory |
-| `documents-market` | on | offers, buy, confirm, claimwatch, **refunds**, refund, relayfees |
+| `documents-market` | on | offers, buy, confirm, **refunds**, refund, relayfees (`claimwatch` is retired) |
 | `wallet` | on | wallet / fund / generate / lock |
 | `execution` | on | create, deploy, subscribe, accept, state |
 | `bitcoin` | on | bitcoin / lightning / sync |

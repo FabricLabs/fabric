@@ -192,9 +192,7 @@ describe('fuzz: playnet neighbor chaos', function () {
 
   (runLive ? it : it.skip)('dials playnet peers and sends a signed neighbor storm', async function () {
     this.timeout(120000);
-    try {
-      require('../../functions/fabricHomeEnv').loadFabricHomeEnv();
-    } catch (_) { /* older pin */ }
+    require('../../types/environment').loadFabricHomeEnv();
 
     const xprv = String(process.env.FABRIC_XPRV || '').trim();
     const mnemonic = String(process.env.FABRIC_MNEMONIC || '').trim();

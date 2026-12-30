@@ -7,6 +7,21 @@ A Fabric `Message` is signed over `taggedHash('Fabric/Message', header ‖ body)
 body does not match it. `preimage` is single SHA256 of the body for ordinary
 frames, zero when `sensitive: true`, or an explicit 32-byte value (HTLCs).
 
+## Sessions are bound to their transport
+A peer is known by the public key that signs its session handshake
+(`P2P_SESSION_OFFER`, answered by `P2P_SESSION_OPEN` with the other side's
+challenge), and the handshake names the transport it runs on, so it can't be
+copied onto another connection:
+
+- **TCP:** the Noise static keys of both ends (`object.noiseBinding`), checked
+  by `Peer`.
+- **WebRTC data channels:** the DTLS certificate fingerprints of both ends from
+  the SDP (`object.channelBinding`, kind `dtls`), checked by
+  `functions/channelSession`. The signaling server relays the SDP but can't
+  sign for either key, and a handshake it bridges into another connection
+  names the wrong fingerprints. Nothing else on a data channel counts as the
+  peer's until both of its handshake frames check out.
+
 ## Signing rules
 Every BIP340 signature a Fabric key makes follows five rules. A wallet that
 follows them cannot be made to sign something a site chose for it.
@@ -36,10 +51,10 @@ follows them cannot be made to sign something a site chose for it.
 | Tag | Signed string |
 |-----|---------------|
 | `Fabric/Message` | Wire frame header ‖ body (`types/message`) |
-| `Fabric/Sign` | Generic `Key#sign` / `Key#verify` |
+| `Fabric/Sign` | Generic `Key#sign` / `Key#verify` only: no Fabric type signs under it on its own behalf |
 | `Fabric/FederationWitness` | Threshold witnesses over canonical JSON naming its `kind` (Beacon epochs, federation blocks, execution runs, `Federation#sign`) |
-| `Fabric/ContractState` | Contract-namespace state tip (`functions/contractStateSigning`) |
-| `Fabric/SidechainState` | Sidechain state patch proposal (`functions/sidechainState`) |
+| `Fabric/ContractState` | Contract-namespace state tip (`Contract.stateSigning`) |
+| `Fabric/SidechainState` | Sidechain state patch proposal (`Chain.sidechain`) |
 | `Fabric/BlockAuthor` | Gossip block author signature |
 | `Fabric/BLSBinding` | Link from a secp256k1 validator key to its BLS key |
 | `Fabric/SessionKey` | Parent key binding a Peer session key |
@@ -50,13 +65,19 @@ follows them cannot be made to sign something a site chose for it.
 | `Fabric/PassportCosigner` | `fabric-cosigner:1\n<scope>\n<identity>\n<cosigner>` — a cosigner key vouching for its identity within one scope (a Passport sign-in, a delegation grant, a group contract) |
 | `Fabric/OracleAttestation` | Oracle attestations (peering capability, price quotes) |
 | `Fabric/FederationInvite` | Signed federation contract invites |
+| `Fabric/Token` | Signed capability tokens (`Token#toSignedString` payload JSON; `fabric-token-capability:1:<cap>` for `Token#sign`) — Hub admin tokens |
+| `Fabric/DocumentExchange` | Negotiated blob exchange bodies (`types/documentExchange`): open, terms, funded, reveal, abort |
+| `Fabric/Identity` | `Identity#sign` / `Identity#verify` (arbitrary bytes signed as an identity) |
+| `Fabric/Contract` | `Contract#signWith` (the contract's generic message JSON) |
+| `Fabric/Service` | `Service#_signWithOwnID` |
+| `Fabric/Capability` | `Capability` scaffold tokens |
 
 Add a tag there for every new purpose; do not reuse one whose strings could be
 confused with yours.
 
 ## Passport sign-in
 A site asks for a sign-in with a `PASSPORT_CHALLENGE` frame for its own pinned
-origin (`functions/passport`: `createChallenge`). The signer reads it, takes
+origin (`types/passport`: `createChallenge`). The signer reads it, takes
 the origin from the browser (never from the frame), shows it, and on approval
 answers with a `PASSPORT_ASSERTION` signed by the identity key. The assertion
 names the origin, the nonce, the sha256 of the challenge, and the network, and

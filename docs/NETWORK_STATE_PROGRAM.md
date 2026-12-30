@@ -9,8 +9,8 @@ Opcode catalog: [`MESSAGES.md`](../MESSAGES.md).
 Execution model: [`DISTRIBUTED_EXECUTION.md`](./DISTRIBUTED_EXECUTION.md), [`PROGRAM.md`](./PROGRAM.md).
 
 There is **no** `DistributedExecution` or `Statechain` Fabric type. Shared
-mutual state is the **sidechain document** helpers in
-`functions/sidechainState.js`.
+mutual state is the **sidechain document** on `Chain.sidechain`
+(`types/chain.js`).
 
 ---
 
@@ -138,7 +138,7 @@ Shared mutual state is:
 stateDigest = SHA256(canonicalJson({ version, clock, content }))
 ```
 
-APIs: `functions/sidechainState` (`createInitialState`, `stateDigest`,
+APIs: `Chain.sidechain` (`createInitialState`, `stateDigest`,
 `applyPatchesToState`, path policy, journal/snapshots, Beacon tip restore).
 
 ### Convergent `content` fields
@@ -247,6 +247,7 @@ Lightning ops) stay off the reduce path unless the Program maps them into
 
 ## 4. Simulator coverage
 
-`tests/simulator` exercises protocol flow with composable use-case packs
-(session/peering, chat, contracts, documents/inventory, state tips, Bitcoin tip
-gossip, chaos). See `tests/simulator/README.md` and scenario `protocol-flow`.
+A local simulator under `tests/simulator` (not part of this tree) exercises
+protocol flow with composable use-case packs (session/peering, chat, contracts,
+documents/inventory, state tips, Bitcoin tip gossip, chaos). See that tree's
+README and scenario `protocol-flow`.

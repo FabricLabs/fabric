@@ -9,25 +9,50 @@ const Key = require('./key');
 const Actor = require('./actor');
 
 class Codec {
+  /**
+   * @param {Object} [settings]
+   * @param {Key|Object} settings.key The {@link Key} (or Key settings) that
+   *   encrypts values. Required unless `ephemeral: true`: a random key would
+   *   make stored values unreadable after a restart.
+   * @param {boolean} [settings.ephemeral=false] Allow a random, in-memory key.
+   */
   constructor (settings = {}) {
+    const { key: keyInput, ...rest } = settings || {};
     this.settings = merge({
       type: 'FabricCodec',
       version: 0,
-      key: {
-        seed: null,
-        private: null,
-        public: null
-      },
+      ephemeral: false,
       buffer: true
-    }, this.settings, settings);
+    }, this.settings, rest);
 
-    this.key = new Key(this.settings.key);
+    if (keyInput instanceof Key) {
+      this.key = keyInput;
+    } else if (Codec.hasKeyMaterial(keyInput)) {
+      this.key = new Key(keyInput);
+    } else if (this.settings.ephemeral === true) {
+      this.key = new Key();
+    } else {
+      throw new Error('[FABRIC:CODEC] A key (or seed / xprv / private key) is required; pass ephemeral: true for a throwaway in-memory key.');
+    }
+    if (!this.key.private) {
+      throw new Error('[FABRIC:CODEC] The codec key has no private key.');
+    }
     this._state = {
       actors: {},
       labels: {}
     };
 
     return this;
+  }
+
+  /**
+   * True when `settings` name a private key to build a {@link Key} from.
+   * @param {*} settings
+   * @returns {boolean}
+   */
+  static hasKeyMaterial (settings) {
+    if (!settings || typeof settings !== 'object') return false;
+    return ['seed', 'mnemonic', 'xprv', 'private', 'wif'].some((name) => settings[name] != null && settings[name] !== '');
   }
 
   get type () {

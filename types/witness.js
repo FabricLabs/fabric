@@ -1574,7 +1574,7 @@ class FraudProof {
    * @private
    */
   _verifyWrongRun (fail) {
-    const verdict = require('../functions/computeJob').verifyWrongRun(this.artifacts);
+    const verdict = require('./program').computeJob.verifyWrongRun(this.artifacts);
     if (!verdict.ok) return fail(verdict.reason);
     return convict(verdict.offender, verdict.reason, { evidence: 'wrong-run' });
   }

@@ -6,8 +6,8 @@ const Program = require('../types/program');
 const {
   runExecutionProgram,
   executionProgramFromHub
-} = require('../functions/executionProgramRunner');
-const { buildExecutionRunOutput } = require('../functions/executionRunBridge');
+} = require('../types/machine').runner;
+const { buildExecutionRunOutput } = require('../types/program');
 
 describe('executionProgramRunner / Machine fabric-execution', function () {
   it('runs Push/Dup/Pop/ADD on Machine stack', function () {

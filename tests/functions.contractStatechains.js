@@ -1,9 +1,9 @@
 'use strict';
 
 const assert = require('assert');
-const Statechain = require('../functions/sidechainState');
-const contractStatechains = require('../functions/contractStatechains');
-const local = require('../functions/contractSidechainLocal');
+const Statechain = require('../types/chain').sidechain;
+const contractStatechains = require('../types/contract').sidechain;
+const local = require('../types/contract').sidechain.local;
 const fs = require('fs');
 const os = require('os');
 const path = require('path');

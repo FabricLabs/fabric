@@ -5,8 +5,8 @@ const crypto = require('crypto');
 const bitcoin = require('bitcoinjs-lib');
 const ecc = require('../types/ecc');
 const Htlc = require('../types/htlc');
-const publishedDocumentEnvelope = require('../functions/publishedDocumentEnvelope');
-const { networkForFabricName } = require('../types/policy');
+const publishedDocumentEnvelope = require('../types/document').publishEnvelope;
+const { networkForFabricName, buildHashlockTapscript } = require('../types/policy');
 const { BIP125_SEQUENCE_LOCKTIME_ONLY, sequenceSignalsOptInRbf } = require('../types/policy');
 const vectors = require('./fixtures/htlc-vectors.json');
 
@@ -199,6 +199,15 @@ describe('types/htlc', function () {
     assert.strictEqual(Htlc.fundingHints({ paymentAddress: htlc.address, amountSats: 0 }).bitcoinUri, '');
   });
 
+  it('requires a 32-byte preimage before hashing (OP_SIZE 32 OP_EQUALVERIFY)', function () {
+    const htlc = new Htlc(settings);
+    const chunks = bitcoin.script.decompile(htlc.claimScript);
+    assert.strictEqual(chunks[0], bitcoin.opcodes.OP_SIZE);
+    assert.strictEqual(bitcoin.script.number.decode(Buffer.from(chunks[1])), 32);
+    assert.strictEqual(chunks[2], bitcoin.opcodes.OP_EQUALVERIFY);
+    assert.strictEqual(chunks[3], bitcoin.opcodes.OP_SHA256);
+  });
+
   it('maps bare "test" to mainnet, never regtest', function () {
     assert.strictEqual(networkForFabricName('test'), bitcoin.networks.bitcoin);
     assert.strictEqual(new Htlc(Object.assign({}, settings, { network: 'test' })).address, vectors.networks.mainnet.address);
@@ -268,5 +277,116 @@ describe('types/htlc', function () {
       confirmations: 1,
       refundLocktimeHeight: 10000
     }), /claim-safety|inside 6 blocks|refund lock/);
+  });
+
+  it('refuses a hashlock preimage longer than a stack element', function () {
+    const commitmentHex = crypto.randomBytes(32).toString('hex');
+    assert.throws(() => buildHashlockTapscript({ commitmentHex, preimageBytes: 521 }), /1 to 520/);
+    assert.ok(buildHashlockTapscript({ commitmentHex, preimageBytes: 32 }).length > 0);
+  });
+});
+
+describe('types/htlc cooperative leaf', function () {
+  function setup (cooperative) {
+    const claimer = randomKeyPair();
+    const refunder = randomKeyPair();
+    const preimage = crypto.randomBytes(32);
+    const htlc = new Htlc({
+      network: 'regtest',
+      claimPubkey: claimer.publicKey,
+      refundPubkey: refunder.publicKey,
+      paymentHash: Htlc.sha256(preimage),
+      refundLocktime: 500,
+      cooperative
+    });
+    return { claimer, refunder, preimage, htlc };
+  }
+  const destination = bitcoin.address.fromOutputScript(
+    bitcoin.payments.p2wpkh({ pubkey: randomKeyPair().publicKey, network: bitcoin.networks.regtest }).output,
+    bitcoin.networks.regtest
+  );
+
+  it('leaves the two-leaf address alone unless cooperative is set', function () {
+    const a = setup(false);
+    assert.strictEqual(a.htlc.cooperative, false);
+    assert.throws(() => a.htlc.controlBlock('coop'));
+    const b = new Htlc({ network: 'regtest', claimPubkey: a.claimer.publicKey, refundPubkey: a.refunder.publicKey, paymentHash: Htlc.sha256(a.preimage), refundLocktime: 500, cooperative: true });
+    assert.notStrictEqual(a.htlc.address, b.address);
+  });
+
+  it('closes early with two signatures and no key handover', function () {
+    const { claimer, refunder, htlc } = setup(true);
+    const bundle = htlc.prepareCoop({ fundedTxHex: fund(htlc, 60_000, 7), destinationAddress: destination, feeSats: 800 });
+    const afterClaimer = htlc.signCoop(bundle.psbt.toBuffer(), claimer.privateKey);
+    // one signature is not enough
+    assert.throws(() => htlc.finalizeCoop(afterClaimer), /both cooperative signatures/);
+    const both = htlc.signCoop(afterClaimer, refunder.privateKey);
+    const { txHex } = htlc.finalizeCoop(both);
+    const tx = bitcoin.Transaction.fromHex(txHex);
+    assert.strictEqual(tx.ins[0].witness.length, 4);
+    assert.strictEqual(tx.ins[0].witness[0].length, 64);
+    assert.strictEqual(tx.ins[0].witness[1].length, 64);
+    assert.strictEqual(tx.outs.length, 1);
+  });
+
+  it('claim and refund still spend through the three-leaf tree', function () {
+    const { htlc, preimage, claimer, refunder } = setup(true);
+    const claim = htlc.prepareClaim({ fundedTxHex: fund(htlc, 50_000, 8), preimage, destinationAddress: destination, feeSats: 700 });
+    assert.ok(Htlc.signClaim(claim, claimer.privateKey).txHex);
+    const refund = htlc.prepareRefund({ fundedTxHex: fund(htlc, 50_000, 9), destinationAddress: destination, feeSats: 700 });
+    assert.ok(Htlc.signRefund(refund, refunder.privateKey).txHex);
+  });
+
+  it('refuses a PSBT for another escrow or another leaf', function () {
+    const a = setup(true);
+    const b = setup(true);
+    const bundle = a.htlc.prepareCoop({ fundedTxHex: fund(a.htlc, 60_000, 5), destinationAddress: destination, feeSats: 800 });
+    assert.throws(() => b.htlc.signCoop(bundle.psbt.toBuffer(), b.claimer.privateKey), /cooperative leaf|this escrow/);
+  });
+});
+
+describe('types/htlc cooperative signatures are checked', function () {
+  it('rejects a signature from the wrong key', function () {
+    const claimer = randomKeyPair();
+    const refunder = randomKeyPair();
+    const htlc = new Htlc({ network: 'regtest', claimPubkey: claimer.publicKey, refundPubkey: refunder.publicKey, paymentHash: Htlc.sha256(Buffer.alloc(32, 1)), refundLocktime: 500, cooperative: true });
+    const destination = bitcoin.address.fromOutputScript(bitcoin.payments.p2wpkh({ pubkey: refunder.publicKey, network: bitcoin.networks.regtest }).output, bitcoin.networks.regtest);
+    const bundle = htlc.prepareCoop({ fundedTxHex: fund(htlc, 60_000, 6), destinationAddress: destination, feeSats: 800 });
+    const one = htlc.signCoop(bundle.psbt.toBuffer(), claimer.privateKey);
+    const both = htlc.signCoop(one, refunder.privateKey);
+    // change the amount after signing: the signatures no longer cover it
+    const psbt = bitcoin.Psbt.fromBuffer(both, { network: bitcoin.networks.regtest });
+    psbt.data.globalMap.unsignedTx.tx.outs[0].value = 1n;
+    assert.throws(() => htlc.finalizeCoop(psbt), /does not verify/);
+  });
+});
+
+describe('types/htlc cooperative keys', function () {
+  it('refuses a cooperative escrow whose two keys share an x-only key', function () {
+    let priv;
+    do { priv = crypto.randomBytes(32); } while (!ecc.isPrivate(priv));
+    const key = Buffer.from(ecc.pointFromScalar(priv, true));
+    const flipped = Buffer.from(key);
+    flipped[0] = key[0] === 0x02 ? 0x03 : 0x02;
+    const base = { network: 'regtest', claimPubkey: key, refundPubkey: flipped, paymentHash: Buffer.alloc(32, 1), refundLocktime: 500 };
+    assert.throws(() => new Htlc(Object.assign({ cooperative: true }, base)), /two distinct x-only keys/);
+    assert.doesNotThrow(() => new Htlc(base), 'non-cooperative construction is unchanged');
+  });
+});
+
+describe('types/htlc fee by spend path', function () {
+  it('charges a cooperative escrow for its deeper claim and two-signature leaf', function () {
+    const claimer = randomKeyPair();
+    const refunder = randomKeyPair();
+    const base = { network: 'regtest', claimPubkey: claimer.publicKey, refundPubkey: refunder.publicKey, paymentHash: Buffer.alloc(32, 1), refundLocktime: 500 };
+    const plain = new Htlc(base);
+    const coop = new Htlc(Object.assign({ cooperative: true }, base));
+    assert.strictEqual(Htlc.spendFeeSats({ feerate: 10, controlBlock: plain.controlBlock('claim') }), 1620);
+    // One level deeper: 32 control-block bytes, 8 vB, so 170 vB at 10 sat/vB.
+    assert.strictEqual(Htlc.spendFeeSats({ feerate: 10, controlBlock: coop.controlBlock('claim') }), 1700);
+    assert.strictEqual(Htlc.spendFeeSats({ feerate: 10, controlBlock: coop.controlBlock('coop'), extraWitnessBytes: 32 }), 1700);
+    // An explicit fee and the plain two-leaf estimate are unchanged.
+    assert.strictEqual(Htlc.spendFeeSats({ feeSats: 1234, controlBlock: coop.controlBlock('claim') }), 1234);
+    assert.strictEqual(Htlc.spendFeeSats({ feerate: 10 }), 1620);
   });
 });

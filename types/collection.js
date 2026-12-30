@@ -354,7 +354,7 @@ class Collection extends Stack {
 
   /**
    * Provides the {@link Collection} as an {@link Array} of typed
-   * elements.  The type of these elments are defined by the collection's
+   * elements.  The type of these elements is defined by the collection's
    * type, supplied in the constructor.
    */
   toTypedArray () {

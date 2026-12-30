@@ -6,7 +6,7 @@ const {
   defineContract,
   resolveEnabledContracts,
   findCliContract
-} = require('../functions/cliContracts');
+} = require('../types/cli').contracts;
 const {
   createDocumentPurchaseSession,
   listRefundCandidates

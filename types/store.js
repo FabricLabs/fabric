@@ -5,6 +5,7 @@ const { tryParsePersistedJson } = require('../functions/wireJson');
 const { randomUnit } = require('../functions/bytes');
 
 // Dependencies
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
@@ -135,6 +136,19 @@ function decodePersisted (raw) {
 }
 
 /**
+ * Whether two stored secret values are the same bytes (hex text or Buffer).
+ * Length is compared first; equal-length buffers use timingSafeEqual.
+ * @private
+ */
+function sameStoredValue (a, b) {
+  if (a === undefined || a === null || b === undefined || b === null) return false;
+  const left = Buffer.isBuffer(a) ? a : Buffer.from(String(a), 'utf8');
+  const right = Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8');
+  if (left.length !== right.length) return false;
+  return crypto.timingSafeEqual(left, right);
+}
+
+/**
  * @classdesc Durable bag extending {@link Actor}. <code>type: 'leveldb'</code> (default) is Level;
  * <code>type: 'disk'</code> is a directory, implemented by {@link Filesystem}.
  * <code>settings.ledger</code> keeps a {@link Ledger} ({@link Datastore}).
@@ -221,24 +235,51 @@ class Store extends Actor {
    */
   static encryptedSettings (settings = {}) {
     const Codec = require('./codec');
+    const Key = require('./key');
     const envSeed = (typeof process !== 'undefined' && process.env && process.env.FABRIC_SEED) || null;
+    // Keep Key / Codec instances out of lodash.merge (it would deep-copy them).
+    const { key, codec: givenCodec, legacyKey, ...rest } = settings || {};
     const merged = merge({
       name: 'Keystore',
       path: './stores/keystore',
       type: 'EncryptedFabricStore',
       persistent: true,
-      mode: 'aes-256-cbc',
+      mode: 'aes-256-gcm',
       version: 0,
       seed: envSeed
-    }, settings);
+    }, rest);
 
-    const codec = merged.codec || new Codec({
-      key: merged.key,
-      mode: merged.mode,
-      version: merged.version
-    });
+    let codec = givenCodec || null;
+    if (!codec) {
+      let keySettings = key || null;
+      if (!keySettings && merged.seed) {
+        // `seed` (or FABRIC_SEED) may be a mnemonic, a hex seed, or an xprv.
+        const classified = Key.Material.classifyFabricKeyMaterial(merged.seed);
+        if (classified.kind === 'xprv') keySettings = { xprv: classified.xprv };
+        else if (classified.kind === 'mnemonic') keySettings = { mnemonic: classified.mnemonic };
+        else if (classified.kind === 'seedHex') keySettings = { seed: classified.seed };
+        else throw new Error('[FABRIC:STORE] Encrypted store seed is not a mnemonic, hex seed, or xprv.');
+      }
+      codec = new Codec({
+        key: keySettings,
+        ephemeral: merged.ephemeral === true,
+        version: merged.version
+      });
+    }
 
-    return merge(merged, { codec });
+    const out = merge(merged, {});
+    out.codec = codec;
+    if (key) out.key = key;
+    // Values written under an earlier key stay readable: decoded with
+    // `legacyCodec` when the current codec cannot open them, then rewritten.
+    if (legacyKey && !givenCodec) {
+      out.legacyCodec = new Codec({
+        key: legacyKey,
+        ephemeral: merged.ephemeral === true,
+        version: merged.version
+      });
+    }
+    return out;
   }
 
   /**
@@ -263,39 +304,86 @@ class Store extends Actor {
       throw new Error('Path is required for encrypted store writes.');
     }
 
-    const plaintext = (typeof value === 'string') ? value : JSON.stringify(value);
-    let secret = plaintext;
-
-    // Prefer configured codec for at-rest encryption; fallback keeps compatibility.
-    if (this.codec && typeof this.codec.encode === 'function') {
-      const encoded = this.codec.encode(plaintext);
-      const encodedBuffer = Buffer.isBuffer(encoded)
-        ? encoded
-        : Buffer.from(String(encoded), 'utf8');
-      secret = encodedBuffer.toString('hex');
+    // Never write a "secret" in the clear: without a codec there is nothing to encrypt with.
+    if (!this.codec || typeof this.codec.encode !== 'function') {
+      throw new Error('Encrypted store writes need a codec (see Store.openEncrypted).');
     }
-
+    const secret = this._encodeSecret(value);
     const name = this._getPathForKey(path);
     return this.set(`/secrets/${name}`, secret);
+  }
+
+  /**
+   * Encrypt a secret's value under the current codec, as stored (hex).
+   * @private
+   * @param {*} value
+   * @returns {string}
+   */
+  _encodeSecret (value) {
+    const plaintext = (typeof value === 'string') ? value : JSON.stringify(value);
+    const encoded = this.codec.encode(plaintext);
+    const encodedBuffer = Buffer.isBuffer(encoded)
+      ? encoded
+      : Buffer.from(String(encoded), 'utf8');
+    return encodedBuffer.toString('hex');
+  }
+
+  /**
+   * Re-encrypt a secret read under the legacy codec, in its key's write lane,
+   * only while the stored value is still the one that was read: a write
+   * queued after the read is never overwritten with the old plaintext.
+   * @private
+   * @param {string} name hashed secret name
+   * @param {*} legacyStored the stored value as read
+   * @param {*} plaintext what it decrypted to
+   * @returns {Promise<boolean>} true when rewritten
+   */
+  async _migrateLegacySecret (name, legacyStored, plaintext) {
+    const key = `/secrets/${name}`;
+    const encoded = this._encodeSecret(Buffer.isBuffer(plaintext) ? plaintext.toString('utf8') : plaintext);
+    return this._enqueueWrite(key, async () => {
+      const current = await this._read(key);
+      if (!sameStoredValue(current, legacyStored)) return false;
+      await this._set(key, encoded, await this.getRouteInfo(key));
+      return true;
+    });
   }
 
   async _getEncrypted (path, _passphrase = '') {
     if (typeof path !== 'string' || !path.length) return null;
 
     const name = this._getPathForKey(path);
-    const secret = await this.get(`/secrets/${name}`);
-    if (secret == null) return null;
+    const stored = await this.get(`/secrets/${name}`);
+    if (stored === undefined || stored === null) return null;
 
-    let decrypted = secret;
+    let decrypted = stored;
 
     if (this.codec && typeof this.codec.decode === 'function') {
-      let payload = secret;
+      let payload = stored;
       if (!Buffer.isBuffer(payload)) {
-        const serialized = String(secret);
+        const serialized = String(stored);
         const isHex = /^[0-9a-fA-F]+$/.test(serialized) && serialized.length % 2 === 0;
         payload = Buffer.from(serialized, isHex ? 'hex' : 'utf8');
       }
       decrypted = this.codec.decode(payload);
+      const legacy = this.settings && this.settings.legacyCodec;
+      if (decrypted == null && legacy && typeof legacy.decode === 'function') {
+        let opened = null;
+        try {
+          opened = legacy.decode(payload);
+        } catch (_) {
+          opened = null;
+        }
+        if (opened != null) {
+          decrypted = opened;
+          try {
+            const rewritten = await this._migrateLegacySecret(name, stored, opened);
+            if (rewritten) this.emit('debug', `[FABRIC:STORE] Re-encrypted ${name} under the current key.`);
+          } catch (err) {
+            this.emit('warning', `[FABRIC:STORE] Could not re-encrypt ${name}: ${err && err.message}`);
+          }
+        }
+      }
     }
 
     return decrypted;
@@ -621,6 +709,15 @@ class Store extends Actor {
         if (raw === undefined || raw === null) return null;
         const value = decodePersisted(raw);
         const info = await this.getDataInfo(value);
+        // A write may have filled this key while the read awaited: keep it
+        // rather than restoring the older database snapshot.
+        let current;
+        try {
+          current = pointer.get(this._state.content, route.path);
+        } catch (_) {
+          current = undefined;
+        }
+        if (current !== undefined) return current;
         this._state.metadata[route.index] = info;
         this._state.indices[route.index] = route.pointer;
         setContent(this._state.content, route.path, value);
@@ -707,7 +804,7 @@ class Store extends Actor {
       if (!Object.prototype.hasOwnProperty.call(node, tokens[i])) {
         return this._persistedParentError(tokens, i, path);
       }
-      node = node[tokens[i]];
+      node = ownProperty(node, tokens[i]);
     }
     if (node === null || typeof node !== 'object') return beneath;
     if (Array.isArray(node) && tokens.length && !isArrayIndex(tokens[tokens.length - 1])) return `${path} names a non-index key under an array`;
@@ -737,7 +834,7 @@ class Store extends Actor {
       if (!Object.prototype.hasOwnProperty.call(node, tokens[i])) {
         return this._persistedParentError(tokens, i, path, { scalar: false });
       }
-      node = node[tokens[i]];
+      node = ownProperty(node, tokens[i]);
     }
     return null;
   }
@@ -851,8 +948,8 @@ class Store extends Actor {
       }
     }
     if (pointer.has(this._state.content, route.path)) pointer.remove(this._state.content, route.path);
-    delete this._state.indices[route.index];
-    delete this._state.metadata[route.index];
+    Reflect.deleteProperty(this._state.indices, route.index);
+    Reflect.deleteProperty(this._state.metadata, route.index);
     this.commit();
     return null;
   }
@@ -861,6 +958,15 @@ class Store extends Actor {
   async _set (key, value, route) {
     const parentError = await this._parentError(route.path);
     if (parentError) throw new Error(`[FABRIC:STORE] ${parentError}`);
+    // Load persisted ancestors before the child is placed in memory. A child
+    // write must not invent a parent that hides fields Level already holds.
+    if (this.db && this.settings.persistent !== false) {
+      try {
+        await this._hydrateMissingParents(pointer.parse(route.path));
+      } catch (E) {
+        if (this.settings.strict) throw E;
+      }
+    }
     const persisting = !!this.db && this.settings.persistent !== false;
     const json = persistedJson(value);
     const sizeError = persisting ? persistedSizeError(route.path, json) : null;
@@ -913,6 +1019,7 @@ class Store extends Actor {
       const levelOpts = {};
       if (this.codec && typeof this.codec.encode === 'function' && typeof this.codec.decode === 'function') {
         const codec = this.codec;
+        const legacy = (this.settings.legacyCodec && typeof this.settings.legacyCodec.decode === 'function') ? this.settings.legacyCodec : null;
         levelOpts.valueEncoding = {
           name: 'fabric-codec',
           format: 'buffer',
@@ -922,7 +1029,14 @@ class Store extends Actor {
             return Buffer.isBuffer(out) ? out : Buffer.from(typeof out === 'string' ? out : JSON.stringify(out), 'utf8');
           },
           decode: function decodeFabricValue (buffer) {
-            return codec.decode(buffer);
+            const out = codec.decode(buffer);
+            if (out != null || !legacy) return out;
+            // Written under the key an earlier release used.
+            try {
+              return legacy.decode(buffer);
+            } catch (_) {
+              return null;
+            }
           }
         };
       }

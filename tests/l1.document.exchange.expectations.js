@@ -14,7 +14,7 @@ const {
   purchaseContentHashHex,
   documentPublishEnvelopeBuffer,
   inventoryHtlcPreimage32
-} = require('../functions/publishedDocumentEnvelope');
+} = require('../types/document').publishEnvelope;
 
 describe('L1 document exchange expectations', function () {
   describe('publishedDocumentEnvelope (hub / L1 binding)', function () {
@@ -104,7 +104,7 @@ describe('L1 document exchange expectations', function () {
         documentPublishEnvelopeBuffer,
         inventoryHtlcPreimage32FromEnvelopeBuffer,
         assertUnsignedDocumentPublishEnvelope
-      } = require('../functions/publishedDocumentEnvelope');
+      } = require('../types/document').publishEnvelope;
       const Key = require('../types/key');
       const unsigned = documentPublishEnvelopeBuffer(docId, parsed);
       assertUnsignedDocumentPublishEnvelope(unsigned);
@@ -209,22 +209,17 @@ describe('L1 document exchange expectations', function () {
       assert.strictEqual(purchaseContentHashHex(docId, wire.value), purchaseContentHashHex(docId, parsed));
     });
 
-    it('pricing gossip is distinct from canonical envelope bytes', function () {
+    it('a priced publish gossips nothing hashed (it is sold by exchange)', function () {
       const peer = new Peer({ listen: false, peersDb: null });
       const docId = 'align-doc-2';
-      const body = 'x';
-      const parsed = peer._buildDocumentParsedForPublish(docId, body);
-      const envBuf = documentPublishEnvelopeBuffer(docId, parsed);
-
       const captured = [];
       peer.broadcast = (buf) => captured.push(buf);
-
-      peer._publishDocument(docId, body, 99);
-
-      assert.strictEqual(captured.length, 2);
-      assert.ok(unsignedCopy(captured[0]).equals(envBuf));
-      const second = Message.fromBuffer(captured[1]);
-      assert.strictEqual(second.type, 'P2P_DOCUMENT_PUBLISH');
+      peer._publishDocument(docId, 'x', 99);
+      assert.strictEqual(captured.length, 0);
+      const item = peer._sealedBlobInventoryItems({}).find((it) => it.id === docId);
+      assert.ok(item, 'listed for exchange');
+      assert.strictEqual(item.exchange, 1);
+      assert.strictEqual(item.contentHash, undefined);
     });
   });
 
@@ -238,7 +233,7 @@ describe('L1 document exchange expectations', function () {
       assert.ok(/on\('DocumentRequest'/.test(src), 'CLI should register DocumentRequest listener');
       // Publish + rateSats live in cliDocumentExchange (CLI thin-delegates after extract).
       const exchangeSrc = fs.readFileSync(
-        path.join(__dirname, '../functions/cliDocumentExchange.js'),
+        path.join(__dirname, '../types/documentBook.js'),
         'utf8'
       );
       assert.ok(

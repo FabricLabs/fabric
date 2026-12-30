@@ -10,7 +10,7 @@ const Key = require('../types/key');
 const {
   composeGarblerPublish,
   finalizeBlindedExecution
-} = require('../functions/blindedExecutionCircuit');
+} = require('../types/program').blinded;
 
 describe('adversarialEnvironment.basics (@fabric/core)', function () {
   it('refuses a single-party blinded-execution publish (needs evaluator)', function () {

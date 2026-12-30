@@ -111,6 +111,71 @@ describe('@fabric/core/services/watchtower', function () {
     assert.ok(tower.file(signed, { sessionPubkey: session.pub }).hint, 'a current session may file for itself');
   });
 
+  it('refuses oversized blobs and keeps session-only clients in their own pool', function () {
+    const operator = crypto.randomBytes(32);
+    const registered = crypto.randomBytes(32);
+    const regX = Witness.xOnlyPubkeyHex(registered);
+    const opts = { localPrivateKey: operator, admit: (x) => x === regX, maxFilings: 12, maxSessionFilings: 4, maxPerSessionClient: 2 };
+    const tower = new Watchtower(opts);
+    const filing = () => ({ commitmentTxid: crypto.randomBytes(32).toString('hex'), transactions: ['00'] });
+    assert.throws(() => tower.file(Watchtower.appointment({ commitmentTxid: crypto.randomBytes(32).toString('hex'), transactions: ['ab'.repeat(40000)] }, registered)), /blob too large/);
+    let sessionAccepted = 0;
+    let perClientRefused = 0;
+    for (let i = 0; i < 6; i++) {
+      const key = crypto.randomBytes(32);
+      for (let j = 0; j < 3; j++) {
+        try {
+          tower.file(Watchtower.appointment(filing(), key), { sessionPubkey: Witness.xOnlyPubkeyHex(key) });
+          sessionAccepted++;
+        } catch (err) {
+          if (/client filing cap/.test(err.message)) perClientRefused++;
+        }
+      }
+    }
+    assert.strictEqual(sessionAccepted, 4, 'sessions share a pool of 4');
+    assert.ok(perClientRefused >= 1, 'two per session client');
+    let registeredAccepted = 0;
+    for (let i = 0; i < 12; i++) {
+      try { tower.file(Watchtower.appointment(filing(), registered)); registeredAccepted++; } catch (_) {}
+    }
+    assert.strictEqual(registeredAccepted, 8, 'registered clients keep the rest of the tower');
+    const restored = new Watchtower(opts);
+    assert.strictEqual(restored.import(tower.export()), 12, 'session filings survive a restart');
+  });
+
+  it('a replacement entering the session pool needs room, and restore keeps exactly the session rows', function () {
+    const operator = crypto.randomBytes(32);
+    const a = crypto.randomBytes(32);
+    const b = crypto.randomBytes(32);
+    const aX = Witness.xOnlyPubkeyHex(a);
+    const bX = Witness.xOnlyPubkeyHex(b);
+    let aRegistered = true;
+    const opts = { localPrivateKey: operator, admit: (x) => aRegistered && x === aX, maxFilings: 3, maxSessionFilings: 2, maxPerSessionClient: 2 };
+    const tower = new Watchtower(opts);
+    const txid = () => crypto.randomBytes(32).toString('hex');
+    const a1 = txid();
+    const a2 = txid();
+    tower.file(Watchtower.appointment({ commitmentTxid: a1, transactions: ['01'] }, a));
+    tower.file(Watchtower.appointment({ commitmentTxid: a2, transactions: ['02'] }, a));
+    const b1 = Watchtower.appointment({ commitmentTxid: txid(), transactions: ['03'] }, b);
+    tower.file(b1, { sessionPubkey: bX });
+    aRegistered = false;
+    // A1 moves into the session pool (1 of 2 used): room for it.
+    tower.file(Watchtower.appointment({ commitmentTxid: a1, transactions: ['11'] }, a), { sessionPubkey: aX });
+    // A2 would be a third session filing.
+    assert.throws(() => tower.file(Watchtower.appointment({ commitmentTxid: a2, transactions: ['12'] }, a), { sessionPubkey: aX }), /session filing cap/);
+    // A same-class fee update at capacity is fine.
+    tower.file(Watchtower.appointment({ commitmentTxid: a1, transactions: ['21'] }, a), { sessionPubkey: aX });
+
+    const snapshot = tower.export();
+    assert.deepStrictEqual(snapshot.sessionFilings.sort(), [`${aX}|${a1.slice(0, 32)}`, `${bX}|${b1.hint}`].sort());
+    const restored = new Watchtower(opts);
+    restored.import(snapshot);
+    const hints = restored.export().filings.map((row) => row.hint).sort();
+    // A2 was registered-only and A is no longer registered: dropped. B1 survives.
+    assert.deepStrictEqual(hints, [a1.slice(0, 32), b1.hint].sort());
+  });
+
   it('restores filings across a restart and replaces a hint in place', function () {
     const operator = party();
     const tower = new Watchtower({ localPrivateKey: operator.priv, maxPerClient: 2, maxFilings: 2 });

@@ -14,25 +14,25 @@ describe('@fabric/core Machine / Program edge cases', function () {
       steps: ['OP_THIS_DOES_NOT_EXIST']
     });
     assert.strictEqual(result.ok, false);
-    assert.match(result.error || '', /opcode not defined/);
+    assert.match(result.error || '', /not a bitcoin opcode/);
     assert.strictEqual(result.tip, null);
   });
 
   it('compute refuses a script past maxSteps and a stack past maxStack', async function () {
-    const wide = new Machine({ deterministic: true, maxStack: 300 });
+    const wide = new Machine({ deterministic: true, maxStack: 1024 });
     wide.define('OP_TRUE', () => true);
     const tooLong = await wide.runProgram({
       language: 'fabric-opcodes',
-      steps: Array(257).fill('OP_TRUE')
+      steps: Array(16385).fill('OP_TRUE')
     });
     assert.strictEqual(tooLong.ok, false);
-    assert.match(tooLong.error || '', /maxSteps \(256\)/);
+    assert.match(tooLong.error || '', /maxSteps \(16384\)/);
 
-    const deep = new Machine({ deterministic: true, maxSteps: 300 });
+    const deep = new Machine({ deterministic: true, maxSteps: 16384 });
     deep.define('OP_TRUE', () => true);
     const overflow = await deep.runProgram({
       language: 'fabric-opcodes',
-      steps: Array(65).fill('OP_TRUE')
+      steps: Array(1025).fill('OP_TRUE')
     });
     assert.strictEqual(overflow.ok, false);
     assert.match(overflow.error || '', /stack overflow/);
@@ -45,7 +45,7 @@ describe('@fabric/core Machine / Program edge cases', function () {
 
     const blocked = await machine.runProgram({
       language: 'fabric-opcodes',
-      steps: ['OP_EVIL']
+      steps: ['OP_FALSE']
     });
     assert.strictEqual(blocked.ok, false);
     assert.match(blocked.error || '', /allow-list/);
@@ -175,9 +175,10 @@ describe('@fabric/core Machine / Program edge cases', function () {
     assert.strictEqual(machine.status, 'STOPPED');
   });
 
-  it('solidity language remains an unsupported stub at compile', function () {
+  it('solidity is rejected at compile', function () {
     const prog = Program.from({ language: 'solidity', source: 'contract C {}' });
     const compiled = prog.compile();
     assert.strictEqual(compiled.ok, false);
+    assert.ok(/unsupported language/.test(compiled.error));
   });
 });

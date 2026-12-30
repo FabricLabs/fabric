@@ -11,7 +11,7 @@ const {
   PASSWORD_MIN_LENGTH,
   DEFAULT_ITERATIONS,
   LEGACY_ITERATIONS
-} = require('../functions/sealedBlob');
+} = require('../types/key').seal;
 
 describe('@fabric/core/functions/sealedBlob', function () {
   const password = 'test-pass-ok!';

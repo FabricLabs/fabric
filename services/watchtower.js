@@ -20,6 +20,12 @@ const VERSION = 1;
 const HINT_HEX = 32;
 const MAX_PER_CLIENT = 64;
 const MAX_FILINGS = 4096;
+/** Largest encrypted blob accepted (base64 characters). A justice bundle for one commitment is a few KiB. */
+const MAX_BLOB_BYTES = 64 * 1024;
+/** Filings all session-only clients (a current Passport session, not registered) may hold together. */
+const MAX_SESSION_FILINGS = 1024;
+/** Filings one session-only client may hold. */
+const MAX_PER_SESSION_CLIENT = 8;
 const CONTRACT_ID = crypto.createHash('sha256').update('fabric-watchtower').digest('hex');
 
 /**
@@ -113,13 +119,19 @@ class Watchtower extends Service {
    * @param {function(string): boolean} [settings.admit] other clients this node has registered
    * @param {number} [settings.maxPerClient]
    * @param {number} [settings.maxFilings]
+   * @param {number} [settings.maxBlobBytes] largest blob (base64 characters)
+   * @param {number} [settings.maxSessionFilings] pool shared by session-only clients, inside `maxFilings`
+   * @param {number} [settings.maxPerSessionClient] filings per session-only client
    */
   constructor (settings = {}) {
     super(settings);
     this.settings = Object.assign({
       name: 'Watchtower',
       maxPerClient: MAX_PER_CLIENT,
-      maxFilings: MAX_FILINGS
+      maxFilings: MAX_FILINGS,
+      maxBlobBytes: MAX_BLOB_BYTES,
+      maxSessionFilings: MAX_SESSION_FILINGS,
+      maxPerSessionClient: MAX_PER_SESSION_CLIENT
     }, settings);
     const priv = priv32(settings.localPrivateKey);
     this.localPubkey = priv ? Witness.xOnlyPubkeyHex(priv) : (Key.pubkeyXOnly(settings.localPubkey) || null);
@@ -129,6 +141,13 @@ class Watchtower extends Service {
      * @type {Map<string, object>}
      */
     this._filings = new Map();
+    /**
+     * Filings admitted only by a current session (not a registered client),
+     * `${client}|${hint}`. They draw from `maxSessionFilings`, so registered
+     * clients and the operator always keep the rest of the tower.
+     * @type {Set<string>}
+     */
+    this._sessionFilings = new Set();
   }
 
   /**
@@ -177,7 +196,8 @@ class Watchtower extends Service {
     const client = Key.pubkeyXOnly(appointment.pubkey);
     if (!client) throw new Error('Watchtower: appointment pubkey invalid');
     const sessionOk = opts.sessionPubkey && Key.pubkeysMatch(opts.sessionPubkey, client);
-    if (!sessionOk && !this.isAdmitted(client)) {
+    const registered = this.isAdmitted(client);
+    if (!sessionOk && !registered) {
       const err = new Error('Watchtower: client is not registered');
       err.code = 'UNREGISTERED';
       throw err;
@@ -188,11 +208,21 @@ class Watchtower extends Service {
       throw new Error('Watchtower: nonce must be 12 bytes');
     }
     if (typeof appointment.blob !== 'string' || !appointment.blob) throw new Error('Watchtower: blob required');
+    if (appointment.blob.length > this.settings.maxBlobBytes) throw new Error('Watchtower: blob too large');
     const id = `${client}|${hint}`;
     const prev = this._filings.get(id);
+    const sessionOnly = !registered;
     if (!prev) {
-      if (this._countClient(client) >= this.settings.maxPerClient) throw new Error('Watchtower: client filing cap');
+      const perClient = sessionOnly ? Math.min(this.settings.maxPerClient, this.settings.maxPerSessionClient) : this.settings.maxPerClient;
+      if (this._countClient(client) >= perClient) throw new Error('Watchtower: client filing cap');
+      if (sessionOnly && this._sessionFilings.size >= this.settings.maxSessionFilings) throw new Error('Watchtower: session filing cap');
+      // Registered clients may use the whole tower except what sessions hold;
+      // sessions never take more than their pool.
       if (this._filings.size >= this.settings.maxFilings) throw new Error('Watchtower: tower filing cap');
+    } else if (sessionOnly && !this._sessionFilings.has(id) && this._sessionFilings.size >= this.settings.maxSessionFilings) {
+      // A registered filing replaced through a session enters the session
+      // pool: it needs room there. Same-class fee updates never do.
+      throw new Error('Watchtower: session filing cap');
     }
     const stored = {
       type: TYPE,
@@ -204,6 +234,8 @@ class Watchtower extends Service {
       signature: String(appointment.signature).toLowerCase()
     };
     this._filings.set(id, stored);
+    if (sessionOnly) this._sessionFilings.add(id);
+    else this._sessionFilings.delete(id);
     return { hint, client, updated: !prev || prev.blob !== stored.blob };
   }
 
@@ -241,7 +273,9 @@ class Watchtower extends Service {
   drop (client, hint) {
     const id = Key.pubkeyXOnly(client);
     if (!id) return;
-    this._filings.delete(`${id}|${String(hint || '').toLowerCase()}`);
+    const key = `${id}|${String(hint || '').toLowerCase()}`;
+    this._filings.delete(key);
+    this._sessionFilings.delete(key);
   }
 
   /** @returns {number} */
@@ -252,7 +286,10 @@ class Watchtower extends Service {
     return {
       type: 'WatchtowerState',
       version: 1,
-      filings: [...this._filings.values()]
+      filings: [...this._filings.values()],
+      // Exactly the filings admitted by a session (`client|hint`); on import
+      // only these rows are re-admitted that way and rejoin the session pool.
+      sessionFilings: [...this._sessionFilings]
     };
   }
 
@@ -264,8 +301,12 @@ class Watchtower extends Service {
    */
   import (snapshot = {}) {
     const list = snapshot && Array.isArray(snapshot.filings) ? snapshot.filings : [];
+    const sessions = new Set(snapshot && Array.isArray(snapshot.sessionFilings) ? snapshot.sessionFilings.map((id) => String(id).toLowerCase()) : []);
     for (const row of list) {
-      try { this.file(row); } catch (_) { /* drop malformed, unregistered, or over-cap rows */ }
+      const client = Key.pubkeyXOnly(row && row.pubkey);
+      const id = client ? `${client}|${String((row && row.hint) || '').toLowerCase()}` : null;
+      const opts = id && sessions.has(id) ? { sessionPubkey: client } : {};
+      try { this.file(row, opts); } catch (_) { /* drop malformed, unregistered, or over-cap rows */ }
     }
     return this._filings.size;
   }
@@ -294,6 +335,9 @@ Watchtower.CONTRACT_ID = CONTRACT_ID;
 Watchtower.TYPE = TYPE;
 Watchtower.MAX_PER_CLIENT = MAX_PER_CLIENT;
 Watchtower.MAX_FILINGS = MAX_FILINGS;
+Watchtower.MAX_BLOB_BYTES = MAX_BLOB_BYTES;
+Watchtower.MAX_SESSION_FILINGS = MAX_SESSION_FILINGS;
+Watchtower.MAX_PER_SESSION_CLIENT = MAX_PER_SESSION_CLIENT;
 Watchtower.open = openFiling;
 Watchtower.broadcastSettled = broadcastSettled;
 

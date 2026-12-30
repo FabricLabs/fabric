@@ -156,8 +156,24 @@ class Identity extends Actor {
     return this;
   }
 
+  /**
+   * Sign bytes as this identity, under the `Fabric/Identity` tag (never the
+   * generic `Fabric/Sign`). Verify with {@link Identity#verify}.
+   * @param {Buffer|string} data
+   * @returns {Buffer} BIP340 signature
+   */
   sign (data = Buffer.from('', 'hex')) {
-    return this.fabricKey.sign(data);
+    return this.fabricKey.sign(data, Key.TAGS.IDENTITY);
+  }
+
+  /**
+   * Verify a signature from {@link Identity#sign}.
+   * @param {Buffer|string} data
+   * @param {Buffer|string} signature
+   * @returns {boolean}
+   */
+  verify (data, signature) {
+    return this.fabricKey.verify(data, signature, Key.TAGS.IDENTITY);
   }
 
   /**
@@ -181,7 +197,7 @@ class Identity extends Actor {
 
   _signAsSchnorr (input) {
     if (!input) input = this.pubkeyhash;
-    this._signature = this.fabricKey.sign(input);
+    this._signature = this.fabricKey.sign(input, Key.TAGS.IDENTITY);
     return this;
   }
 

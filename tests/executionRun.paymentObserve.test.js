@@ -13,7 +13,7 @@ const {
   buildExecutionRunOutput,
   computeExecutionRunCommitmentHex,
   computeFabricProgramRunFromExecution
-} = require('../functions/executionRunBridge');
+} = require('../types/program');
 
 describe('executionRunBridge / FabricProgramRun forward digest', function () {
   it('keeps legacy ExecutionRun digest stable', function () {

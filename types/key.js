@@ -393,6 +393,9 @@ const SIGNING_TAGS = Object.freeze({
   CONTRACT_STATE: 'Fabric/ContractState',
   SIDECHAIN_STATE: 'Fabric/SidechainState',
   BLOCK_AUTHOR: 'Fabric/BlockAuthor',
+  // Schnorr over a run's Bitcoin serialization. The signature stays beside
+  // the transaction; the txid is the run commitment.
+  RUN: 'Fabric/Run',
   BLS_BINDING: 'Fabric/BLSBinding',
   SESSION_KEY: 'Fabric/SessionKey',
   MESSAGE_RECEIPT: 'Fabric/MessageReceipt',
@@ -403,7 +406,17 @@ const SIGNING_TAGS = Object.freeze({
   // (a Passport sign-in, a delegation grant, a group contract).
   PASSPORT_COSIGNER: 'Fabric/PassportCosigner',
   ORACLE_ATTESTATION: 'Fabric/OracleAttestation',
-  FEDERATION_INVITE: 'Fabric/FederationInvite'
+  FEDERATION_INVITE: 'Fabric/FederationInvite',
+  // Signed capability tokens (`Token#toSignedString`, Hub admin tokens).
+  TOKEN: 'Fabric/Token',
+  // Negotiated blob exchanges (`types/documentExchange`): open, terms, funded, reveal, abort.
+  DOCUMENT_EXCHANGE: 'Fabric/DocumentExchange',
+  // Purpose-specific signers that used to share `Fabric/Sign`, so none of
+  // them can be used as a signing oracle for another (or for `Key#sign`).
+  IDENTITY: 'Fabric/Identity',
+  CONTRACT: 'Fabric/Contract',
+  SERVICE: 'Fabric/Service',
+  CAPABILITY: 'Fabric/Capability'
 });
 const { payments } = require('bitcoinjs-lib');
 
@@ -434,6 +447,12 @@ const taggedHash = Hash256.tagged;
  * @private
  */
 const KEY_SIGN_TAG = SIGNING_TAGS.SIGN;
+
+/** {@link Key#encrypt}: format prefix, HKDF salt + AES-GCM AAD, sizes. */
+const KEY_ENCRYPT_PREFIX = 'fgcm1';
+const KEY_ENCRYPT_LABEL = 'Fabric/KeyEncrypt/v1';
+const KEY_ENCRYPT_IV_BYTES = 12;
+const KEY_ENCRYPT_TAG_BYTES = 16;
 const SCHNORR_TAG_PATTERN = /^Fabric\/[A-Za-z0-9/._-]{1,96}$/;
 
 /**
@@ -523,7 +542,7 @@ class Key extends EventEmitter {
       network: 'main',
       curve: 'secp256k1',
       derivation: FABRIC_KEY_DERIVATION_PATH,
-      mode: 'aes-256-cbc',
+      mode: 'aes-256-gcm',
       prefix: '00',
       public: null,
       private: null,
@@ -658,7 +677,7 @@ class Key extends EventEmitter {
         this.status = 'seeded';
         break;
       }
-      case 'FROM_WIF':
+      case 'FROM_WIF': {
         const decoded = decodeCheck(this.settings.wif);
         const privateKey = decoded.slice(1, 33);
         const isCompressed = decoded.length === 34 && decoded[33] === 0x01;
@@ -666,6 +685,7 @@ class Key extends EventEmitter {
         this.private = Buffer.isBuffer(privateKey) ? privateKey : Buffer.from(privateKey);
         if (!isCompressed) this._pubUncompressed = true;
         break;
+      }
       case 'FROM_XPRV':
         this.master = this.bip32.fromBase58(this.settings.xprv);
         this.xprv = this.master.toBase58();
@@ -677,19 +697,21 @@ class Key extends EventEmitter {
         this.xpub = this.master.neutered().toBase58();
         this._point = secpPointFromPublicKey(this.master.publicKey);
         break;
-      case 'FROM_PRIVATE_KEY':
+      case 'FROM_PRIVATE_KEY': {
         // Key is private
         const provision = (this.settings.private instanceof Buffer) ? this.settings.private : Buffer.from(this.settings.private, 'hex');
         this._point = secpPointFromPrivateKey(provision);
         this.private = provision;
         break;
-      case 'FROM_PUBLIC_KEY':
+      }
+      case 'FROM_PUBLIC_KEY': {
         const pubkey = this.settings.pubkey || this.settings.public;
         // Key is only public
         const pubkeyBuf = (pubkey instanceof Buffer) ? pubkey : Buffer.from(pubkey, 'hex');
         this._point = secpPointFromPublicKey(pubkeyBuf);
         break;
-      case 'FROM_RANDOM':
+      }
+      case 'FROM_RANDOM': {
         this.mnemonic = bip39.generateMnemonic();
         // TODO: set property `seed` as the actual derived seed, not the seed phrase
         const interim = bip39.mnemonicToSeedSync(this.mnemonic);
@@ -698,6 +720,7 @@ class Key extends EventEmitter {
         this.xpub = this.master.neutered().toBase58();
         this._point = secpPointFromPrivateKey(this.master.privateKey);
         break;
+      }
     }
 
     // Read the pair (for modes that use master, set private from master)
@@ -891,6 +914,28 @@ class Key extends EventEmitter {
     };
   }
 
+  /**
+   * AES-256-GCM key for {@link Key#encrypt}: HKDF-SHA256 over the private key
+   * with a purpose label, so the signing key is never used as a cipher key.
+   * @private
+   * @returns {Buffer}
+   */
+  _encryptionKey () {
+    const HKDF = require('./hkdf');
+    const hkdf = new HKDF({
+      algorithm: 'sha256',
+      initial: privateKeyToBuffer(this.private),
+      salt: Buffer.from(KEY_ENCRYPT_LABEL, 'utf8')
+    });
+    return Buffer.from(hkdf.derive(Buffer.from('aes-256-gcm', 'utf8'), 32));
+  }
+
+  /**
+   * Encrypt a UTF-8 string to this key (authenticated). Output:
+   * `fgcm1:<iv hex>:<tag hex>:<ciphertext hex>`.
+   * @param {string} value
+   * @returns {string|null} `null` without a private key or on failure.
+   */
   encrypt (value) {
     if (!this.private) {
       if (this.settings.debug) console.error('[FABRIC:KEY]', 'Cannot encrypt without private key');
@@ -898,21 +943,25 @@ class Key extends EventEmitter {
     }
 
     try {
-      const ivbuff = crypto.randomBytes(16);
-      // Derive a 32-byte key from the private key using SHA-256
-      const key = crypto.createHash('sha256')
-        .update(this.private.toString('hex'))
-        .digest();
-      const cipher = crypto.createCipheriv(this.settings.mode, key, ivbuff);
-      let encrypted = cipher.update(value, 'utf8', 'hex');
-      encrypted += cipher.final('hex');
-      return ivbuff.toString('hex') + ':' + encrypted;
+      const iv = crypto.randomBytes(KEY_ENCRYPT_IV_BYTES);
+      const cipher = crypto.createCipheriv('aes-256-gcm', this._encryptionKey(), iv, { authTagLength: KEY_ENCRYPT_TAG_BYTES });
+      cipher.setAAD(Buffer.from(KEY_ENCRYPT_LABEL, 'utf8'));
+      const ciphertext = Buffer.concat([cipher.update(String(value), 'utf8'), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      return [KEY_ENCRYPT_PREFIX, iv.toString('hex'), tag.toString('hex'), ciphertext.toString('hex')].join(':');
     } catch {
       if (this.settings.debug) console.error('[FABRIC:KEY]', 'Encryption failed');
       return null;
     }
   }
 
+  /**
+   * Decrypt {@link Key#encrypt} output. Also opens the old unauthenticated
+   * `<iv>:<ciphertext>` AES-256-CBC form so stored data can be read and
+   * re-encrypted; set `settings.legacyDecrypt: false` to refuse it.
+   * @param {string|Buffer} text
+   * @returns {string|null} `null` when it does not open.
+   */
   decrypt (text) {
     if (!text) return null;
     if (!this.private) {
@@ -920,29 +969,51 @@ class Key extends EventEmitter {
       return null;
     }
     if (text instanceof Buffer) text = text.toString('utf8');
+    if (typeof text !== 'string' || !text.includes(':')) return null;
 
     try {
-      if (typeof text !== 'string' || !text.includes(':')) return null;
       const parts = text.split(':');
-      const ivHex = parts.shift();
-      if (!/^[0-9a-fA-F]{32}$/.test(ivHex || '')) return null;
-      const blobHex = parts.join(':');
-      if (!blobHex || !/^[0-9a-fA-F]+$/.test(blobHex)) return null;
+      if (parts[0] === KEY_ENCRYPT_PREFIX) {
+        if (parts.length !== 4) return null;
+        const [, ivHex, tagHex, ctHex] = parts;
+        const isHexOf = (value, bytes) => typeof value === 'string' && value.length === bytes * 2 && /^[0-9a-fA-F]+$/.test(value);
+        if (!isHexOf(ivHex, KEY_ENCRYPT_IV_BYTES)) return null;
+        if (!isHexOf(tagHex, KEY_ENCRYPT_TAG_BYTES)) return null;
+        if (typeof ctHex !== 'string' || ctHex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(ctHex)) return null;
+        const decipher = crypto.createDecipheriv('aes-256-gcm', this._encryptionKey(), Buffer.from(ivHex, 'hex'), { authTagLength: KEY_ENCRYPT_TAG_BYTES });
+        decipher.setAAD(Buffer.from(KEY_ENCRYPT_LABEL, 'utf8'));
+        decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+        return Buffer.concat([decipher.update(Buffer.from(ctHex, 'hex')), decipher.final()]).toString('utf8');
+      }
 
-      const iv = Buffer.from(ivHex, 'hex');
-      const blob = Buffer.from(parts.join(':'), 'hex');
-      // Use the same key derivation as encrypt
-      const key = crypto.createHash('sha256')
-        .update(this.private.toString('hex'))
-        .digest();
-      const decipher = crypto.createDecipheriv(this.settings.mode, key, iv);
-      let decrypted = decipher.update(blob, 'hex', 'utf8');
-      decrypted += decipher.final('utf8');
-      return decrypted;
+      if (this.settings.legacyDecrypt === false) return null;
+      return this._decryptLegacyCbc(parts);
     } catch {
       if (this.settings.debug) console.error('[FABRIC:KEY]', 'Decryption failed');
       return null;
     }
+  }
+
+  /**
+   * Old `Key#encrypt` format: AES-256-CBC, key SHA256(hex private key), no
+   * MAC. Read-only, for migrating stored data; never written.
+   * @private
+   * @deprecated
+   * @param {string[]} parts `text.split(':')`
+   * @returns {string|null}
+   */
+  _decryptLegacyCbc (parts) {
+    const ivHex = parts.shift();
+    if (!/^[0-9a-fA-F]{32}$/.test(ivHex || '')) return null;
+    const blobHex = parts.join(':');
+    if (!blobHex || !/^[0-9a-fA-F]+$/.test(blobHex)) return null;
+    const key = crypto.createHash('sha256')
+      .update(this.private.toString('hex'))
+      .digest();
+    const decipher = crypto.createDecipheriv('aes-256-cbc', key, Buffer.from(ivHex, 'hex'));
+    let decrypted = decipher.update(Buffer.from(blobHex, 'hex'), undefined, 'utf8');
+    decrypted += decipher.final('utf8');
+    return decrypted;
   }
 
   _sign (msg, tag = KEY_SIGN_TAG) {
@@ -1094,6 +1165,40 @@ class Key extends EventEmitter {
    * This method should be called when the key is no longer needed
    * to prevent sensitive data from remaining in memory.
    */
+  /**
+   * Public view for `JSON.stringify`. Never includes the private key, xprv,
+   * xpub, seed, mnemonic, passphrase, or password — a Key held by a Peer,
+   * Identity, or settings object must not leak them into logs or payloads.
+   * @returns {{ type: string, public: (string|null), address: (string|null), network: string }}
+   */
+  toJSON () {
+    const data = this['@data'] || {};
+    // The current key first: `Key.Mnemonic` swaps `public` (as a hex string)
+    // after construction, so `@data` can name the key it replaced.
+    let pub = null;
+    if (typeof this.public === 'string' && this.public) {
+      pub = this.public;
+    } else {
+      try { pub = this.pubkey; } catch (_) { pub = null; }
+    }
+    if (!pub) pub = data.public || null;
+    return {
+      type: 'Key',
+      public: pub,
+      address: data.address || null,
+      network: this.settings && this.settings.network
+    };
+  }
+
+  /**
+   * Redacted form for `console.log` / `util.inspect`.
+   * @returns {string}
+   */
+  [Symbol.for('nodejs.util.inspect.custom')] () {
+    const view = this.toJSON();
+    return `Key { public: ${view.public ? `'${view.public}'` : 'null'}, private: ${this.private ? '[redacted]' : 'null'} }`;
+  }
+
   secure () {
     // Update state before clearing key material, so commit can still be signed.
     this._state.status = 'secured';
@@ -1192,6 +1297,309 @@ Key.hasPrivateSigningMaterial = keyHasPrivateSigningMaterial;
 
 module.exports = Key;
 
+const keySeal = (function () {
+
+/**
+ * Password-sealed JSON blobs (AES-256-GCM + PBKDF2-SHA256).
+ *
+ * Generic at-rest encryption used by `fabric setup` wallets, and the same
+ * scheme as Hub identity backup v2 (`aes-256-gcm-pbkdf2-sha256`, 600000
+ * iterations, 12-byte IV, tag appended to ciphertext). Envelopes sealed before
+ * that name their own count (older ones may omit it: 210000); `needsReseal`
+ * tells callers to seal again once the password is known. Callers keep public
+ * fields outside the seal; only secret material goes in the blob.
+ *
+ * @fileoverview Generic password-sealed JSON (AES-GCM / PBKDF2).
+ * @module functions/sealedBlob
+ */
+
+const crypto = require('crypto');
+
+const SEAL_SCHEME = 'aes-256-gcm-pbkdf2-sha256';
+const ARGON2_SCHEME = 'aes-256-gcm-argon2id';
+const ARGON2_KDF = 'argon2id';
+/** 64 MiB, two passes, one lane. Unlock of one master; not the default for every seal. */
+const ARGON2_MEMORY_KIB = 65536;
+const ARGON2_TIME = 2;
+const ARGON2_PARALLELISM = 1;
+const SEAL_TYPE = 'FabricSealedBlob';
+const SEAL_VERSION = 1;
+const KDF_NAME = 'pbkdf2';
+const KDF_HASH = 'sha256';
+const DEFAULT_ITERATIONS = 600000;
+const LEGACY_ITERATIONS = 210000;
+const MIN_ITERATIONS = 100000;
+const MAX_ITERATIONS = 5000000;
+const PASSWORD_MIN_LENGTH = 8;
+const SALT_BYTES = 16;
+const IV_BYTES = 12;
+const KEY_BYTES = 32;
+const TAG_BYTES = 16;
+
+/**
+ * @param {string} password
+ * @returns {string}
+ */
+function normalizePassword (password) {
+  if (password == null || typeof password !== 'string') {
+    throw new Error('Password is required.');
+  }
+  const pwd = password.normalize('NFKC');
+  if (pwd.length < PASSWORD_MIN_LENGTH) {
+    const err = new Error(`Password must be at least ${PASSWORD_MIN_LENGTH} characters.`);
+    err.code = 'FABRIC_PASSWORD_POLICY';
+    throw err;
+  }
+  return pwd;
+}
+
+/**
+ * @param {Buffer|Uint8Array} buf
+ * @returns {string}
+ */
+function b64encode (buf) {
+  return Buffer.from(buf).toString('base64');
+}
+
+/**
+ * @param {string} s
+ * @returns {Buffer}
+ */
+function b64decode (s) {
+  if (s == null || typeof s !== 'string' || !s.trim()) {
+    throw new Error('Invalid sealed blob encoding.');
+  }
+  return Buffer.from(s.trim(), 'base64');
+}
+
+/**
+ * @param {string} password
+ * @param {Buffer} salt
+ * @param {number} iterations
+ * @returns {Buffer}
+ */
+function deriveKey (password, salt, iterations) {
+  return crypto.pbkdf2Sync(password, salt, iterations, KEY_BYTES, KDF_HASH);
+}
+
+/**
+ * @param {*} obj
+ * @returns {object|null}
+ */
+function extractEnvelope (obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  if (obj.seal && typeof obj.seal === 'object') return obj.seal;
+  if (obj.ciphertext && (obj.iv || obj.nonce) && obj.kdf) return obj;
+  return null;
+}
+
+/**
+ * @param {*} obj
+ * @returns {boolean}
+ */
+function isSealedEnvelope (obj) {
+  const env = extractEnvelope(obj);
+  if (!env || !env.ciphertext || !env.kdf) return false;
+  const scheme = String(env.encryption || env.format || '');
+  if (scheme && scheme !== SEAL_SCHEME && scheme !== ARGON2_SCHEME) return false;
+  return true;
+}
+
+/**
+ * True when a persisted wallet/identity JSON is password-sealed.
+ *
+ * @param {*} parsed
+ * @returns {boolean}
+ */
+function isPasswordProtectedDocument (parsed) {
+  if (!parsed || typeof parsed !== 'object') return false;
+  if (parsed.passwordProtected === true && isSealedEnvelope(parsed)) return true;
+  if ((parsed.format === SEAL_SCHEME || parsed.format === ARGON2_SCHEME) && isSealedEnvelope(parsed)) return true;
+  return isSealedEnvelope(parsed) && !!(parsed.object && (parsed.object.xpub || parsed.object.id));
+}
+
+/**
+ * @param {string} password
+ * @param {Buffer} salt
+ * @returns {Buffer}
+ * @private
+ */
+function argon2Key (password, salt) {
+  const { argon2id } = require('@noble/hashes/argon2.js');
+  return Buffer.from(argon2id(password, salt, {
+    t: ARGON2_TIME,
+    m: ARGON2_MEMORY_KIB,
+    p: ARGON2_PARALLELISM,
+    dkLen: KEY_BYTES
+  }));
+}
+
+/**
+ * @param {Buffer} key
+ * @param {object} env
+ * @returns {*}
+ * @private
+ */
+function decryptEnvelope (key, env) {
+  const iv = b64decode(env.iv || env.nonce);
+  const raw = b64decode(env.ciphertext);
+  if (iv.length !== IV_BYTES) throw new Error('Invalid seal IV.');
+  if (raw.length <= TAG_BYTES) throw new Error('Invalid seal ciphertext.');
+  const tag = raw.subarray(raw.length - TAG_BYTES);
+  const body = raw.subarray(0, raw.length - TAG_BYTES);
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv, { authTagLength: TAG_BYTES });
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(body), decipher.final()]);
+    return JSON.parse(plain.toString('utf8'));
+  } catch (exception) {
+    const err = new Error('Decryption failed (wrong password or corrupt blob).');
+    err.code = 'FABRIC_SEAL_DECRYPT';
+    err.cause = exception;
+    throw err;
+  }
+}
+
+/**
+ * @param {*} plaintext
+ * @param {string} pwd
+ * @param {Object} opts
+ * @returns {object}
+ * @private
+ */
+function sealArgon2 (plaintext, pwd, opts) {
+  const salt = crypto.randomBytes(SALT_BYTES);
+  const iv = crypto.randomBytes(IV_BYTES);
+  const key = argon2Key(pwd, salt);
+  const plain = Buffer.from(JSON.stringify(plaintext), 'utf8');
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: TAG_BYTES });
+  const body = Buffer.concat([cipher.update(plain), cipher.final()]);
+  const ciphertext = Buffer.concat([body, cipher.getAuthTag()]);
+  return {
+    type: opts.type || SEAL_TYPE,
+    version: opts.version != null ? opts.version : SEAL_VERSION,
+    encryption: ARGON2_SCHEME,
+    kdf: {
+      name: ARGON2_KDF,
+      memory: ARGON2_MEMORY_KIB,
+      time: ARGON2_TIME,
+      parallelism: ARGON2_PARALLELISM,
+      salt: b64encode(salt)
+    },
+    iv: b64encode(iv),
+    ciphertext: b64encode(ciphertext)
+  };
+}
+
+/**
+ * Seal a JSON-serializable value with a password.
+ *
+ * @param {*} plaintext
+ * @param {string} password
+ * @param {Object} [opts]
+ * @param {number} [opts.iterations]
+ * @param {string} [opts.kdf] `argon2id` seals the account master; omit for PBKDF2
+ * @param {string} [opts.type]
+ * @param {number} [opts.version]
+ * @returns {object} Envelope (safe to persist / JSON.stringify)
+ */
+function sealJson (plaintext, password, opts = {}) {
+  const pwd = normalizePassword(password);
+  if (opts.kdf === ARGON2_KDF) return sealArgon2(plaintext, pwd, opts);
+  const iterations = Number.isFinite(opts.iterations)
+    ? Math.floor(opts.iterations)
+    : DEFAULT_ITERATIONS;
+  if (iterations < MIN_ITERATIONS || iterations > MAX_ITERATIONS) {
+    throw new Error('Invalid PBKDF2 iteration count.');
+  }
+
+  const salt = crypto.randomBytes(SALT_BYTES);
+  const iv = crypto.randomBytes(IV_BYTES);
+  const key = deriveKey(pwd, salt, iterations);
+  const plain = Buffer.from(JSON.stringify(plaintext), 'utf8');
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: TAG_BYTES });
+  const body = Buffer.concat([cipher.update(plain), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const ciphertext = Buffer.concat([body, tag]);
+
+  return {
+    type: opts.type || SEAL_TYPE,
+    version: opts.version != null ? opts.version : SEAL_VERSION,
+    encryption: SEAL_SCHEME,
+    kdf: {
+      name: KDF_NAME,
+      hash: KDF_HASH,
+      iterations,
+      salt: b64encode(salt)
+    },
+    iv: b64encode(iv),
+    ciphertext: b64encode(ciphertext)
+  };
+}
+
+/**
+ * Open a sealed envelope (core `FabricSealedBlob`, Hub backup v2, or a document
+ * with a nested `seal` field).
+ *
+ * @param {object} document
+ * @param {string} password
+ * @returns {*} Parsed plaintext
+ */
+function openSealedJson (document, password) {
+  const pwd = normalizePassword(password);
+  const env = extractEnvelope(document);
+  if (!env) throw new Error('Not a sealed blob.');
+  const scheme = String(env.encryption || env.format || SEAL_SCHEME);
+  const kdfName = env.kdf && env.kdf.name;
+  if (scheme === ARGON2_SCHEME || kdfName === ARGON2_KDF) {
+    const salt = b64decode(env.kdf && env.kdf.salt);
+    return decryptEnvelope(argon2Key(pwd, salt), env);
+  }
+  if (scheme !== SEAL_SCHEME) {
+    throw new Error(`Unsupported seal scheme: ${scheme}`);
+  }
+
+  const iterations = Number(env.kdf && env.kdf.iterations) || LEGACY_ITERATIONS;
+  if (iterations < MIN_ITERATIONS || iterations > MAX_ITERATIONS) {
+    throw new Error('Invalid PBKDF2 iteration count.');
+  }
+  const salt = b64decode(env.kdf && env.kdf.salt);
+  return decryptEnvelope(deriveKey(pwd, salt, iterations), env);
+}
+
+/**
+ * True when a PBKDF2 envelope was sealed with fewer iterations than today's
+ * default; open it and seal the plaintext again. An Argon2id seal does not.
+ *
+ * @param {*} document Envelope or a document with a nested `seal`.
+ * @returns {boolean}
+ */
+function needsReseal (document) {
+  const env = extractEnvelope(document);
+  if (!env) return false;
+  if (env.kdf && env.kdf.name === ARGON2_KDF) return false;
+  const iterations = Number(env.kdf && env.kdf.iterations) || LEGACY_ITERATIONS;
+  return iterations < DEFAULT_ITERATIONS;
+}
+
+return {
+  SEAL_SCHEME,
+  ARGON2_SCHEME,
+  ARGON2_MEMORY_KIB,
+  SEAL_TYPE,
+  SEAL_VERSION,
+  DEFAULT_ITERATIONS,
+  LEGACY_ITERATIONS,
+  PASSWORD_MIN_LENGTH,
+  extractEnvelope,
+  isPasswordProtectedDocument,
+  isSealedEnvelope,
+  needsReseal,
+  openSealedJson,
+  sealJson
+};
+
+})();
 const accountKeys = (function () {
   const { networks, payments } = require('bitcoinjs-lib');
   function bip86 () {
@@ -1199,7 +1607,7 @@ const accountKeys = (function () {
   }
   const bip39Accounts = require('../functions/bip39');
   const { encodeCheck: encodeCheckAccount, decodeCheck: decodeCheckAccount } = require('../functions/base58');
-  const { sealJson, openSealedJson } = require('../functions/sealedBlob');
+  const { sealJson, openSealedJson } = keySeal;
   const signingTags = SIGNING_TAGS;
   const {
     assertBip32ChildIndex,
@@ -1908,8 +2316,7 @@ function resolveFabricOperatorKeySettings (env = process.env, opts = {}) {
 
   if (allowWallet) {
     try {
-      const { loadIdentityFromWalletFile } = require('../functions/fabricWalletIdentity');
-      const wallet = loadIdentityFromWalletFile({
+      const wallet = Key.loadIdentityFromWalletFile({
         home: env && env.HOME,
         password: opts.password != null ? opts.password : (env && env.FABRIC_PASSWORD)
       });
@@ -1939,9 +2346,19 @@ function loadIdentityFromWalletFile (opts = {}) {
   const os = require('os');
   const path = require('path');
   const Environment = require('./environment');
-  const home = opts.home || process.env.HOME || os.homedir();
-  const store = opts.store || path.join(home, '.fabric');
-  const walletPath = opts.walletPath || path.join(store, 'wallet.json');
+  // Each location must be an absolute path: no relative segments resolved
+  // against the working directory, and no NUL bytes.
+  const absolute = (value) => {
+    const text = String(value == null ? '' : value);
+    if (!text || text.includes('\0') || !path.isAbsolute(text)) return null;
+    return path.normalize(text);
+  };
+  const home = absolute(opts.home || process.env.HOME || os.homedir());
+  if (!home) return null;
+  const store = opts.store ? absolute(opts.store) : `${home.replace(/[\\/]+$/, '')}${path.sep}.fabric`;
+  if (!store) return null;
+  const walletPath = opts.walletPath ? absolute(opts.walletPath) : `${store.replace(/[\\/]+$/, '')}${path.sep}wallet.json`;
+  if (!walletPath) return null;
   const environment = new Environment({
     home,
     path: walletPath,
@@ -1972,3 +2389,199 @@ function loadIdentityFromWalletFile (opts = {}) {
 }
 Key.loadIdentityFromWalletFile = loadIdentityFromWalletFile;
 
+
+Key.seal = keySeal;
+const keyLock = (function () {
+
+/**
+ * In-memory identity / wallet lock session.
+ *
+ * Holds secret material only while unlocked. Auto-relock after an idle
+ * timeout (Hub IdentityManager default: 30 minutes; 0 disables). Used by
+ * `fabric setup`, the shell (`/unlock` `/lock`), and any consumer that
+ * should not keep xprv/seed in RAM indefinitely.
+ *
+ * @fileoverview Generic lock / unlock / idle-timeout session for secret material.
+ * @module functions/identityLock
+ */
+
+const EventEmitter = require('events');
+
+const DEFAULT_LOCK_TIMEOUT_MINUTES = 30;
+const MIN_LOCK_TIMEOUT_MINUTES = 1;
+const MAX_LOCK_TIMEOUT_MINUTES = 24 * 60;
+
+/**
+ * Clamp idle-lock minutes. `0` disables auto-lock. Negative or non-numeric
+ * input becomes {@link DEFAULT_LOCK_TIMEOUT_MINUTES} (does not throw).
+ * @param {number} minutes
+ * @returns {number} Clamped minutes (0 disables).
+ */
+function clampLockTimeoutMinutes (minutes) {
+  const n = Math.floor(Number(minutes));
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_LOCK_TIMEOUT_MINUTES;
+  if (n === 0) return 0;
+  return Math.min(MAX_LOCK_TIMEOUT_MINUTES, Math.max(MIN_LOCK_TIMEOUT_MINUTES, n));
+}
+
+/**
+ * @param {number} minutes
+ * @returns {number}
+ */
+function lockTimeoutMinutesToMs (minutes) {
+  const n = clampLockTimeoutMinutes(minutes);
+  if (!n) return 0;
+  return n * 60 * 1000;
+}
+
+/**
+ * @param {Object} [opts]
+ * @param {number} [opts.timeoutMinutes]
+ * @param {number} [opts.timeoutMs] Test override (takes precedence when set).
+ * @param {Function} [opts.now]
+ * @param {Function} [opts.setTimeout]
+ * @param {Function} [opts.clearTimeout]
+ * @class IdentityLock
+ */
+class IdentityLock extends EventEmitter {
+  constructor (opts = {}) {
+    super();
+    this._now = typeof opts.now === 'function' ? opts.now : Date.now;
+    this._setTimeout = typeof opts.setTimeout === 'function' ? opts.setTimeout : setTimeout;
+    this._clearTimeout = typeof opts.clearTimeout === 'function' ? opts.clearTimeout : clearTimeout;
+    this._timeoutMinutes = clampLockTimeoutMinutes(
+      opts.timeoutMinutes != null ? opts.timeoutMinutes : DEFAULT_LOCK_TIMEOUT_MINUTES
+    );
+    if (Number.isFinite(opts.timeoutMs) && opts.timeoutMs >= 0) {
+      this._timeoutMsOverride = opts.timeoutMs;
+    } else {
+      this._timeoutMsOverride = null;
+    }
+    this._payload = null;
+    this._unlockedAt = 0;
+    this._timer = null;
+  }
+
+  get locked () {
+    return this._payload == null;
+  }
+
+  get timeoutMinutes () {
+    return this._timeoutMinutes;
+  }
+
+  get timeoutMs () {
+    if (this._timeoutMsOverride != null) return this._timeoutMsOverride;
+    return lockTimeoutMinutesToMs(this._timeoutMinutes);
+  }
+
+  /**
+   * @returns {{ locked: boolean, timeoutMinutes: number, unlockedAt: number, remainingMs: number|null }}
+   */
+  snapshot () {
+    const locked = this.locked;
+    let remainingMs = null;
+    if (!locked && this.timeoutMs > 0 && this._unlockedAt) {
+      remainingMs = Math.max(0, this.timeoutMs - (this._now() - this._unlockedAt));
+    }
+    return {
+      locked,
+      timeoutMinutes: this._timeoutMinutes,
+      unlockedAt: locked ? 0 : this._unlockedAt,
+      remainingMs
+    };
+  }
+
+  /**
+   * @param {*} payload Secret material held only while unlocked.
+   * @returns {IdentityLock}
+   */
+  unlock (payload) {
+    if (payload == null) throw new Error('Unlock payload is required.');
+    this._payload = payload;
+    this._unlockedAt = this._now();
+    this._arm();
+    this.emit('unlock', this.snapshot());
+    return this;
+  }
+
+  /**
+   * Drop secret material and cancel the idle timer.
+   * @returns {IdentityLock}
+   */
+  lock () {
+    const wasUnlocked = !this.locked;
+    this._payload = null;
+    this._unlockedAt = 0;
+    this._disarm();
+    if (wasUnlocked) this.emit('lock', this.snapshot());
+    return this;
+  }
+
+  /**
+   * Reset the idle timer while unlocked (keystroke / command).
+   * @returns {IdentityLock}
+   */
+  touch () {
+    if (this.locked) return this;
+    this._unlockedAt = this._now();
+    this._arm();
+    this.emit('touch', this.snapshot());
+    return this;
+  }
+
+  /**
+   * @returns {*} Current payload, or null when locked.
+   */
+  peek () {
+    return this._payload;
+  }
+
+  /**
+   * @param {number} minutes 0 disables auto-lock.
+   * @returns {IdentityLock}
+   */
+  setTimeoutMinutes (minutes) {
+    this._timeoutMinutes = clampLockTimeoutMinutes(minutes);
+    this._timeoutMsOverride = null;
+    if (!this.locked) this._arm();
+    this.emit('timeout', this.snapshot());
+    return this;
+  }
+
+  /**
+   * @private
+   */
+  _disarm () {
+    if (this._timer != null) {
+      this._clearTimeout(this._timer);
+      this._timer = null;
+    }
+  }
+
+  /**
+   * @private
+   */
+  _arm () {
+    this._disarm();
+    const ms = this.timeoutMs;
+    if (!ms || this.locked) return;
+    this._timer = this._setTimeout(() => {
+      this._timer = null;
+      this.lock();
+    }, ms);
+    if (this._timer && typeof this._timer.unref === 'function') this._timer.unref();
+  }
+}
+
+return {
+  IdentityLock,
+  DEFAULT_LOCK_TIMEOUT_MINUTES,
+  MIN_LOCK_TIMEOUT_MINUTES,
+  MAX_LOCK_TIMEOUT_MINUTES,
+  clampLockTimeoutMinutes,
+  lockTimeoutMinutesToMs
+};
+
+})();
+Key.lock = keyLock;

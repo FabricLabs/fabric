@@ -5,8 +5,8 @@ const crypto = require('crypto');
 const Key = require('../types/key');
 const de = require('../types/beacon');
 const { jsonSafe, stableStringify } = require('../functions/fabricCanonicalJson');
-const { parseDistributedManifestV1 } = require('../functions/fabricProgramManifest');
-const sc = require('../functions/sidechainState');
+const { parseDistributedManifestV1 } = require('../types/program');
+const sc = require('../types/chain').sidechain;
 const Message = require('../types/message');
 const SIGNING_TAGS = require('../types/key').TAGS;
 
@@ -21,7 +21,7 @@ de.jsonSafe = jsonSafe;
 de.stableStringify = stableStringify;
 de.parseDistributedManifestV1 = parseDistributedManifestV1;
 
-describe('@fabric/core/functions/sidechainState', function () {
+describe('Chain.sidechain', function () {
   it('contract namespace paths and parent seal patches', function () {
     const id = 'ab'.repeat(32);
     const paths = sc.storePathsForContract(id);
@@ -495,9 +495,9 @@ describe('@fabric/core/functions/sidechainState', function () {
   });
 });
 
-const fh = require('../functions/fabricHallmark');
+const fh = require('../types/hallmark');
 
-describe('@fabric/core/functions/fabricHallmark', function () {
+describe('types/hallmark', function () {
   const tip = 'ab'.repeat(32);
   const contractId = 'cd'.repeat(32);
   const sidechain = { clock: 3, stateDigest: '11'.repeat(32) };

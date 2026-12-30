@@ -18,7 +18,7 @@ Fabric separates **who authorized a transition** from **what was committed** and
 | `CONTRACT_PUBLISH` | AMP + authority list in genesis body | Publisher is listed in `validators` / `members.signers` / `spendPolicy.validators` (empty authority list → open publish; **non-empty list requires a wire signer**) |
 | Device-link / identity cluster | UTF-8 challenge strings | Mutual Schnorr attestation between devices |
 
-Helpers: `functions/sidechainState.js`, `Beacon` (`types/beacon.js`), `functions/contractStateSigning.js`, `Contract.publishSignerAuthorized` (`types/contract.js`).
+Helpers: `Chain.sidechain` (`types/chain.js`), `Beacon` (`types/beacon.js`), `Contract.stateSigning`, `Contract.publishSignerAuthorized` (`types/contract.js`).
 
 Operator identity for those signatures is the Fabric Environment (`fabric setup` / `FABRIC_XPRV` / sealed `~/.fabric/wallet.json`). See `functions/fabricOperatorIdentity.js` — exclusive xprv-first so Hub and publishers do not split on Key’s mnemonic-first constructor.
 
@@ -43,7 +43,7 @@ Digests answer **what** changed. They do not prove **who** approved the change u
 | Magic / format | Module | Purpose | Validator-signed? |
 |----------------|--------|---------|-------------------|
 | `fab100` | Hub `sidechainBlockScan` | Scan OP_RETURN for sidechain signals | No — read-only |
-| `c0d3f33d` (40 bytes) | `functions/fabricHallmark.js` | Hallmark commitment over tip + contract + sidechain/contracts digests | No — Hub wallet tx (admin-gated) |
+| `c0d3f33d` (40 bytes) | `types/hallmark.js` | Hallmark commitment over tip + contract + sidechain/contracts digests | No — Hub wallet tx (admin-gated) |
 | 32-byte run hash | Hub `AnchorExecutionRunCommitment` | Execution run anchor (regtest today) | No — admin + wallet |
 | Bitcoin block/tx documents | `bitcoinBlockDocument.js` | Immutable L1 snapshot catalog | Content hash; AMP on publish/transfer |
 
