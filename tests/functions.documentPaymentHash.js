@@ -7,9 +7,9 @@ const {
   resolveDocumentContentHashHex,
   purchaseContentHashHex,
   paymentHashHexFromKey
-} = require('../functions/documentPaymentHash');
-const { prepareSealedSale } = require('../functions/documentSealedExchange');
-const { blobPaymentHashHex } = require('../functions/documentBlobManifest');
+} = require('../types/document').resolveContentHash;
+const { sealPlaintext } = require('../types/document');
+const Document = require('../types/document');
 
 describe('functions/documentPaymentHash', function () {
   const docId = 'pay-hash-doc';
@@ -42,7 +42,7 @@ describe('functions/documentPaymentHash', function () {
   });
 
   it('resolves sealed binding from content key (preferred over envelope)', function () {
-    const sale = prepareSealedSale(Buffer.from('secret'));
+    const sale = sealPlaintext(Buffer.from('secret'));
     const resolved = resolveDocumentContentHashHex({
       documentId: docId,
       parsed,
@@ -72,7 +72,7 @@ describe('functions/documentPaymentHash', function () {
       blob: { index: 0, blobHashHex }
     });
     assert.strictEqual(resolved.binding, 'blob');
-    assert.strictEqual(resolved.contentHashHex, blobPaymentHashHex({
+    assert.strictEqual(resolved.contentHashHex, Document.blobPaymentHash({
       documentId: docId,
       blobIndex: 0,
       blobHashHex

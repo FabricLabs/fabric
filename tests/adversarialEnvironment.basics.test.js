@@ -2,7 +2,7 @@
 
 /**
  * Basics tied to SECURITY.md § Adversarial environment.
- * Not a substitute for tests/protocol-v1 adversarial Peer coverage.
+ * Not a substitute for a full adversarial Peer delivery matrix.
  */
 
 const assert = require('assert');
@@ -10,7 +10,7 @@ const Key = require('../types/key');
 const {
   composeGarblerPublish,
   finalizeBlindedExecution
-} = require('../functions/blindedExecutionCircuit');
+} = require('../types/program').blinded;
 
 describe('adversarialEnvironment.basics (@fabric/core)', function () {
   it('refuses a single-party blinded-execution publish (needs evaluator)', function () {

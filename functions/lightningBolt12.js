@@ -1,5 +1,13 @@
 'use strict';
 
+/**
+ * Lightning-encoded string helpers (BOLT11 / BOLT12 prefixes) with no
+ * dependencies, so browser-reachable types (`types/bech32`) can classify
+ * payment strings without loading `services/lightning`.
+ * Re-exported as `Lightning.Bolt12` by `services/lightning`.
+ * @module functions/lightningBolt12
+ */
+
 /** BOLT12 offer encoding uses HRP `lno` → strings begin with `lno1` (bech32m). */
 const BOLT12_OFFER_PREFIX = 'lno1';
 
@@ -84,7 +92,10 @@ const FabricLightningOfferRole = Object.freeze({
   lightning_bolt12_invoice_request: 'lightning_bolt12_invoice_request'
 });
 
-/** @type {typeof FabricLightningOfferRole} Preferred name; same frozen object as {@link FabricLightningOfferRole}. */
+/**
+ * Preferred name; same frozen object as {@link FabricLightningOfferRole}.
+ * @type {Object}
+ */
 const FabricLightningMarketRole = FabricLightningOfferRole;
 
 module.exports = {

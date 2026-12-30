@@ -56,10 +56,18 @@ class Collection extends Stack {
     return this;
   }
 
+  /**
+   * Route templates from `settings.routes`.
+   * @type {Object}
+   */
   get routes () {
     return this.settings.routes;
   }
 
+  /**
+   * Store path the collection is kept under.
+   * @type {string}
+   */
   get path () {
     return this._path;
   }
@@ -70,8 +78,8 @@ class Collection extends Stack {
   }
 
   /**
-   * Current elements of the collection as a {@link MerkleTree}.
-   * @returns {MerkleTree}
+   * Current elements of the collection as a {@link Tree}.
+   * @returns {Tree}
    */
   asMerkleTree () {
     let list = pointer.get(this.value, this.path);
@@ -346,7 +354,7 @@ class Collection extends Stack {
 
   /**
    * Provides the {@link Collection} as an {@link Array} of typed
-   * elements.  The type of these elments are defined by the collection's
+   * elements.  The type of these elements is defined by the collection's
    * type, supplied in the constructor.
    */
   toTypedArray () {

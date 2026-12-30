@@ -573,7 +573,8 @@ describe('@fabric/core/types/environment', function () {
         reloaded.unlockWallet(password);
         assert.ok(reloaded.wallet && reloaded.wallet.key);
         assert.strictEqual(reloaded.wallet.version, doc.walletVersion);
-        assert.ok(String(reloaded.wallet.key.seed || '').includes(FIXTURE_SEED.split(' ')[0]));
+        assert.strictEqual(reloaded.wallet.key.master.toBase58(), require('../types/key').Accounts.importSeed(FIXTURE_SEED));
+        assert.strictEqual(reloaded.wallet.key.seed || null, null, 'only the master xprv is sealed');
         reloaded.lockWallet();
       } finally {
         for (const k of Object.keys(prev)) {
@@ -677,7 +678,7 @@ describe('@fabric/core/types/environment', function () {
     });
 
     it('clamps persisted lockTimeoutMinutes on load', function () {
-      const { MAX_LOCK_TIMEOUT_MINUTES, DEFAULT_LOCK_TIMEOUT_MINUTES } = require('../functions/identityLock');
+      const { MAX_LOCK_TIMEOUT_MINUTES, DEFAULT_LOCK_TIMEOUT_MINUTES } = require('../types/key').lock;
       const prev = {
         NODE_ENV: process.env.NODE_ENV,
         FABRIC_SEED: process.env.FABRIC_SEED,
@@ -1016,6 +1017,7 @@ describe('@fabric/core/types/environment', function () {
         assert.strictEqual(e._defaultRPCPortForNetwork('regtest'), 18443);
         assert.strictEqual(e._defaultRPCPortForNetwork('testnet'), 18332);
         assert.strictEqual(e._defaultRPCPortForNetwork('testnet4'), 48332);
+        assert.strictEqual(e._defaultRPCPortForNetwork('testnet5'), 18352);
         assert.strictEqual(e._defaultRPCPortForNetwork('signet'), 38332);
       });
 
@@ -1038,6 +1040,7 @@ describe('@fabric/core/types/environment', function () {
         assert.strictEqual(e._getChainSubdirectory('mainnet'), '');
         assert.strictEqual(e._getChainSubdirectory('regtest'), 'regtest');
         assert.strictEqual(e._getChainSubdirectory('testnet4'), 'testnet4');
+        assert.strictEqual(e._getChainSubdirectory('testnet5'), 'testnet5');
       });
 
       it('_readBitcoinConf parses regtest RPC, flags, and comments', function () {
@@ -1062,6 +1065,20 @@ describe('@fabric/core/types/environment', function () {
           assert.strictEqual(cfg.rpc.rpcuser, 'testuser');
           assert.strictEqual(cfg.rpc.rpcpassword, 'secret');
           assert.strictEqual(cfg.general.txindex, true);
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      });
+
+      it('_readBitcoinConf selects testnet5 and its RPC port', function () {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabric-btc-conf-'));
+        try {
+          const confPath = path.join(dir, 'bitcoin.conf');
+          fs.writeFileSync(confPath, 'testnet5=1\n', 'utf8');
+          const cfg = new Environment()._readBitcoinConf(confPath);
+          assert.strictEqual(cfg.network.testnet5, 1);
+          assert.strictEqual(cfg.network.active, 'testnet5');
+          assert.strictEqual(cfg.rpc.rpcport, 18352);
         } finally {
           fs.rmSync(dir, { recursive: true, force: true });
         }
@@ -1178,7 +1195,7 @@ const {
   keySettingsFromEnv,
   MIN_SEED_BYTES,
   MAX_SEED_BYTES
-} = require('../functions/fabricKeyMaterial');
+} = require('../types/key').Material;
 
 const SAMPLE_MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 
@@ -1229,9 +1246,9 @@ const {
   readHubAdminToken,
   upsertFabricHomeEnv,
   HOME_ENV_KEYS
-} = require('../functions/fabricHomeEnv');
+} = Environment;
 
-describe('@fabric/core/functions/fabricHomeEnv', function () {
+describe('@fabric/core/types/environment home', function () {
   it('parses KEY=VALUE lines and ignores comments', function () {
     const parsed = parseDotEnvText([
       '# comment',
@@ -1248,10 +1265,11 @@ describe('@fabric/core/functions/fabricHomeEnv', function () {
   it('fills missing env keys from ~/.fabric/env without overriding process env', function () {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabric-home-env-'));
     try {
-      upsertFabricHomeEnv({
-        FABRIC_XPRV: 'xprv-from-file',
-        FABRIC_SEED: 'aa'.repeat(32)
-      }, { store: dir });
+      // Hand-written secrets are still read; upsert never writes them.
+      fs.writeFileSync(path.join(dir, 'env'), [
+        'FABRIC_XPRV=xprv-from-file',
+        `FABRIC_SEED=${'aa'.repeat(32)}`
+      ].join('\n') + '\n', { encoding: 'utf8', mode: 0o600 });
       const env = { FABRIC_XPRV: 'xprv-already-set' };
       const n = loadFabricHomeEnv(env, { store: dir });
       assert.ok(n >= 1);
@@ -1260,6 +1278,48 @@ describe('@fabric/core/functions/fabricHomeEnv', function () {
       assert.ok(HOME_ENV_KEYS.has('FABRIC_XPRV'));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('upsertFabricHomeEnv refuses to write secret material', function () {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabric-home-env-secret-'));
+    try {
+      for (const key of ['FABRIC_XPRV', 'FABRIC_SEED', 'FABRIC_MNEMONIC', 'FABRIC_PASSWORD', 'FABRIC_PASSPHRASE']) {
+        assert.throws(() => upsertFabricHomeEnv({ [key]: 'secret' }, { store: dir }), /secret material/);
+      }
+      assert.ok(!fs.existsSync(path.join(dir, 'env')));
+      upsertFabricHomeEnv({ FABRIC_XPUB: 'xpub-public', FABRIC_XPRV: null }, { store: dir });
+      const parsed = parseDotEnvText(fs.readFileSync(path.join(dir, 'env'), 'utf8'));
+      assert.strictEqual(parsed.FABRIC_XPUB, 'xpub-public');
+      assert.strictEqual(parsed.FABRIC_XPRV, undefined);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('home-env stamps no identity for a wallet.json key and drops its own old FABRIC_XPUB', function () {
+    const { runEnsureHomeEnvCli } = require('../types/environment/home');
+    const iso = withIsolatedHome('fabric-home-env-wallet-');
+    const origLoad = Key.loadIdentityFromWalletFile;
+    const origLog = console.log;
+    try {
+      iso.clearIdentityEnv();
+      const key = new Key({ mnemonic: FIXTURE_SEED });
+      fs.mkdirSync(iso.store, { recursive: true });
+      fs.writeFileSync(path.join(iso.store, 'env'), `FABRIC_XPUB=${key.xpub}\nFABRIC_NETWORK=regtest\n`, { mode: 0o600 });
+      Key.loadIdentityFromWalletFile = () => ({ xprv: key.xprv });
+      console.log = () => {};
+      assert.strictEqual(runEnsureHomeEnvCli(['node', 'home.js', '--wallet-only']), 0);
+      console.log = origLog;
+      const written = parseDotEnvText(fs.readFileSync(path.join(iso.store, 'env'), 'utf8'));
+      assert.strictEqual(written.FABRIC_XPRV, undefined);
+      assert.strictEqual(written.FABRIC_XPUB, undefined, 'a stamped xpub would shadow wallet.json as watch-only');
+      assert.strictEqual(written.FABRIC_NETWORK, 'regtest');
+      assert.ok(written.FABRIC_HUB_ADMIN_TOKEN_FILE);
+    } finally {
+      console.log = origLog;
+      Key.loadIdentityFromWalletFile = origLoad;
+      iso.restore();
     }
   });
 
@@ -1301,7 +1361,7 @@ const {
   isPasswordProtectedDocument,
   SEAL_SCHEME,
   PASSWORD_MIN_LENGTH
-} = require('../functions/sealedBlob');
+} = require('../types/key').seal;
 
 describe('@fabric/core/functions/sealedBlob', function () {
   const password = 'test-pass-ok!';
@@ -1314,7 +1374,7 @@ describe('@fabric/core/functions/sealedBlob', function () {
     assert.ok(envelope.ciphertext);
     assert.ok(envelope.iv);
     assert.ok(envelope.kdf && envelope.kdf.salt);
-    assert.strictEqual(envelope.kdf.iterations, 210000);
+    assert.strictEqual(envelope.kdf.iterations, 600000);
     const opened = openSealedJson(envelope, password);
     assert.deepStrictEqual(opened, secret);
   });
@@ -1362,7 +1422,7 @@ describe('@fabric/core/functions/sealedBlob', function () {
 });
 
 const Token = require('../types/token');
-const { loadIdentityFromWalletFile } = require('../functions/fabricWalletIdentity');
+const { loadIdentityFromWalletFile } = Key;
 
 describe('@fabric/core operator env (seed hex + home admin token)', function () {
   it('classifies xprv, raw seed hex, and mnemonic', function () {
@@ -1487,7 +1547,7 @@ describe('@fabric/core operator env (seed hex + home admin token)', function () 
 });
 
 const SetupTui = require('../types/setup');
-const fabricSetup = require('../functions/fabricSetup');
+const fabricSetup = require('../types/setup');
 
 const TEST_PASSWORD = 'test-pass-ok!';
 
@@ -1821,7 +1881,9 @@ describe('@fabric/core/functions/fabricSetup', function () {
 
         environment.unlockWallet(TEST_PASSWORD);
         assert.strictEqual(fabricSetup.snapshotEnvironment(environment).status, 'unlocked');
-        assert.strictEqual(fabricSetup.revealSecrets(environment).seed, created.seed);
+        const revealed = fabricSetup.revealSecrets(environment);
+        assert.strictEqual(revealed.seed, null, 'the mnemonic is never stored');
+        assert.match(String(revealed.xprv), /^xprv/);
 
         environment.setLockTimeoutMinutes(15);
         const snap = fabricSetup.snapshotEnvironment(environment);

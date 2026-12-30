@@ -6,11 +6,11 @@ const {
   defineContract,
   resolveEnabledContracts,
   findCliContract
-} = require('../functions/cliContracts');
+} = require('../types/cli').contracts;
 const {
   createDocumentPurchaseSession,
   listRefundCandidates
-} = require('../functions/documentMarket');
+} = require('../types/documentBook');
 
 describe('functions/cliContracts', function () {
   it('catalog includes core + documents-market with refunds', function () {

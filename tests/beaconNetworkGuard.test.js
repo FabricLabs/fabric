@@ -4,7 +4,6 @@ const assert = require('assert');
 const {
   BEACON_NETWORK_PATH,
   BEACON_CHAIN_PATH,
-  SIDECHAIN_STATE_PATH,
   normalizeBitcoinNetwork,
   readNetworkBinding,
   writeNetworkBinding,
@@ -12,7 +11,8 @@ const {
   resetBeaconNetworkStores,
   ensureBeaconNetworkBinding,
   hasBeaconOrSidechainData
-} = require('../functions/beaconNetworkGuard');
+} = require('../types/beacon').networkGuard;
+const { SIDECHAIN_STATE_PATH } = require('../types/chain').sidechain;
 
 function memoryFs (seed = {}) {
   const data = Object.assign(Object.create(null), seed);

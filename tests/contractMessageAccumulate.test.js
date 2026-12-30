@@ -8,21 +8,21 @@ const {
   ingestMessageBuffer,
   ingestContractPublishBuffer,
   foldContractState,
-  stateDigest,
   bufferFromPaste,
   tipFromDoc,
   loadDoc,
   normalizeGenesis,
   resolveMaxJournalEntries
-} = require('../functions/contractMessageAccumulate');
-const { pubkeyXOnly } = require('../functions/groupChatSeal');
+} = require('../types/contract').Journal.accumulate;
+const { stateDigest } = require('../types/chain').sidechain;
+const { pubkeyXOnly } = require('../types/key');
 const {
   signProposalVote
-} = require('../functions/groupChangeGovernance');
+} = require('../types/federation').governance;
 const {
   OP_CONTRACT_SIGN,
-  issueContractCapability
-} = require('../functions/contractCapability');
+  issueCapability
+} = require('../types/contract');
 const {
   createPending,
   markReceived,
@@ -32,8 +32,9 @@ const {
   allPhasesComplete,
   aggregatePhaseFlags,
   pendingForRelay
-} = require('../functions/contractMessageCommit');
+} = require('../types/contract').Journal.commit;
 const { signContractMessage } = require('./fixtures/contractMessage');
+const SIGNING_TAGS = require('../types/key').TAGS;
 
 describe('@fabric/core contractMessageAccumulate', function () {
   const contractId = 'c'.repeat(64);
@@ -256,7 +257,7 @@ describe('@fabric/core contractMessageAccumulate', function () {
     const delegate = new Key();
     const store = createMemoryStore();
     const genesis = { signers: [owner.pubkey] };
-    const tok = issueContractCapability({
+    const tok = issueCapability({
       issuerKey: owner,
       subject: delegate.pubkey,
       contractId,
@@ -441,7 +442,7 @@ describe('@fabric/core contractMessageAccumulate', function () {
     assert.ok(store.get('contractmessagecommits', chatRes.entry.hash), 'sync filter opens pending 2PC');
 
     const wireHash = chatRes.entry.hash;
-    const receiptSig = Buffer.from(b.signSchnorr(receiptSigningMessage(wireHash))).toString('hex');
+    const receiptSig = Buffer.from(b.signSchnorr(receiptSigningMessage(wireHash), SIGNING_TAGS.MESSAGE_RECEIPT)).toString('hex');
     const receipt = signContractMessage(b, contractId, 'MessageReceipt', {
       messageId: wireHash,
       receiptAt: '2026-01-01T00:00:01.000Z',
@@ -474,7 +475,7 @@ describe('@fabric/core contractMessageAccumulate', function () {
     const {
       isSyncTrackedType,
       ensureDeliveryPending
-    } = require('../functions/contractMessageAccumulate');
+    } = require('../types/contract').Journal.accumulate;
     assert.strictEqual(isSyncTrackedType('GroupChange'), true);
     assert.strictEqual(isSyncTrackedType('GroupChat'), true);
     assert.strictEqual(isSyncTrackedType('MessageReceipt'), false);
@@ -860,8 +861,8 @@ describe('@fabric/core contractMessageCommit', function () {
     assert.strictEqual(aggregatePhaseFlags(record).received, true);
     assert.strictEqual(allPhasesComplete(record), false);
     const msg = receiptSigningMessage(record.id);
-    const sigA = Buffer.from(a.signSchnorr(msg)).toString('hex');
-    const sigB = Buffer.from(b.signSchnorr(msg)).toString('hex');
+    const sigA = Buffer.from(a.signSchnorr(msg, SIGNING_TAGS.MESSAGE_RECEIPT)).toString('hex');
+    const sigB = Buffer.from(b.signSchnorr(msg, SIGNING_TAGS.MESSAGE_RECEIPT)).toString('hex');
     markReceipt(record, a.pubkey, null, sigA);
     markReceipt(record, b.pubkey, null, sigB);
     assert.strictEqual(allPhasesComplete(record), true);
@@ -890,13 +891,13 @@ describe('@fabric/core contractMessageCommit', function () {
     markReceived(record, a.pubkey);
     assert.throws(() => markReceipt(record, a.pubkey), /receiptSig required/);
     assert.throws(() => markReceipt(record, a.pubkey, null, 'ab'.repeat(32)), /invalid receiptSig/);
-    const wrong = Buffer.from(a.signSchnorr(receiptSigningMessage('other'))).toString('hex');
+    const wrong = Buffer.from(a.signSchnorr(receiptSigningMessage('other'), SIGNING_TAGS.MESSAGE_RECEIPT)).toString('hex');
     assert.throws(() => markReceipt(record, a.pubkey, null, wrong), /invalid receiptSig/);
   });
 
   it('markReceived initializes peers map when missing (legacy records)', function () {
     const a = new Key();
-    const x = require('../functions/groupChatSeal').pubkeyXOnly(a.pubkey);
+    const x = require('../types/key').pubkeyXOnly(a.pubkey);
     const record = {
       id: 'm4',
       contractId: 'c'.repeat(64),
@@ -913,7 +914,7 @@ describe('@fabric/core contractMessageCommit', function () {
       normalizePubkeyList,
       authorAllowedByReaders,
       authorizeIngest
-    } = require('../functions/contractMessageAccumulate');
+    } = require('../types/contract').Journal.accumulate;
     const cid = 'c'.repeat(64);
     const readers = normalizePubkeyList(['*', '02' + 'ab'.repeat(32)]);
     assert.ok(readers.includes('*'));

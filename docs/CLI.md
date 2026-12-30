@@ -1,11 +1,16 @@
-# Fabric CLI (terminal)
-The Fabric TUI (`types/cli.js`) is a slash-command shell over a local Fabric peer,
-optional Bitcoin/Lightning services, and contract-driven workflows (document
-exchange, HTLCs, programs, …).
+# Fabric TUI (terminal interface)
+The TUI is the terminal interface, and it includes the UI. `types/cli.js` is the
+slash-command shell over a local Fabric peer, optional Bitcoin/Lightning services,
+and contract-driven workflows (document exchange, HTLCs, programs, …).
+
+The CLI is the `fabric` binary. It is interactive: `fabric setup` is a CLI command
+that opens the setup UI on a TTY. Only `fabric run` streams. See
+[CLI-BINARY.md](CLI-BINARY.md).
 
 ## Setup (environment keys)
-`fabric setup` is a **thin** Blessed screen (`types/setup.js`) over
-[`functions/fabricSetup.js`](../functions/fabricSetup.js). It does **not** start a
+`fabric setup` is a Blessed screen (`types/setup.js`). The wallet
+library (snapshot, backup, restore, generate) is the statics on that class.
+It does **not** start a
 Peer or Bitcoin/Lightning. Use it to inspect the current environment (wallet path,
 Fabric identity, XPUB) and to **view / backup / restore / generate** keys.
 
@@ -83,7 +88,7 @@ the Blessed TUI in `types/cli.js` only adapts results into the log. See
 | `core` | on (required) | help, quit, settings, `/contracts`, `/unlock`, `/lock` |
 | `network` | on | peers, connect, disconnect, services |
 | `documents` | on | import/publish/request/approve/inventory |
-| `documents-market` | on | offers, buy, confirm, claimwatch, **refunds**, refund, relayfees |
+| `documents-market` | on | offers, buy, confirm, **refunds**, refund, relayfees (`claimwatch` is retired) |
 | `wallet` | on | wallet / fund / generate / lock |
 | `execution` | on | create, deploy, subscribe, accept, state |
 | `bitcoin` | on | bitcoin / lightning / sync |

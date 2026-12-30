@@ -61,7 +61,7 @@ class Capability extends Entity {
 
     const json = JSON.stringify(token);
     const hash = crypto.createHash('sha256').update(Buffer.from(json, 'utf8')).digest('hex');
-    const signature = this.key.sign(Buffer.from(hash, 'hex'));
+    const signature = this.key.sign(Buffer.from(hash, 'hex'), Key.TAGS.CAPABILITY);
 
     return {
       json: json,

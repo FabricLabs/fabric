@@ -5,13 +5,12 @@ names from `Message.WIRE_TYPE_DECODE_ORDER`) and defines the **Program +
 manifest** shape that lets Fabric-speaking peers derive a **common state** —
 a list of fields and their values — across the network.
 
-Companion diagram: [`contracts/protocol.dot`](../contracts/protocol.dot).  
 Opcode catalog: [`MESSAGES.md`](../MESSAGES.md).  
 Execution model: [`DISTRIBUTED_EXECUTION.md`](./DISTRIBUTED_EXECUTION.md), [`PROGRAM.md`](./PROGRAM.md).
 
 There is **no** `DistributedExecution` or `Statechain` Fabric type. Shared
-mutual state is the **sidechain document** helpers in
-`functions/sidechainState.js`.
+mutual state is the **sidechain document** on `Chain.sidechain`
+(`types/chain.js`).
 
 ---
 
@@ -92,7 +91,6 @@ Body/activity type (not yet a dedicated outer opcode): `SIDECHAIN_STATE_PATCH`.
 | `0x0003` | 3 | `BLOCK_CANDIDATE` |
 | `0x0021` | 33 | `P2P_START_CHAIN` |
 | `0x0055` | 85 | `P2P_CHAIN_SYNC_REQUEST` |
-| `0x0056` | 86 | `P2P_FLUSH_CHAIN` |
 | `0x0039` | 57 | `P2P_TRANSACTION` |
 | `0x0042` | 66 | `P2P_CALL` |
 | `0x3e80` | 16000 | `JSON_CALL` |
@@ -140,7 +138,7 @@ Shared mutual state is:
 stateDigest = SHA256(canonicalJson({ version, clock, content }))
 ```
 
-APIs: `functions/sidechainState` (`createInitialState`, `stateDigest`,
+APIs: `Chain.sidechain` (`createInitialState`, `stateDigest`,
 `applyPatchesToState`, path policy, journal/snapshots, Beacon tip restore).
 
 ### Convergent `content` fields
@@ -249,6 +247,7 @@ Lightning ops) stay off the reduce path unless the Program maps them into
 
 ## 4. Simulator coverage
 
-`tests/simulator` exercises protocol flow with composable use-case packs
-(session/peering, chat, contracts, documents/inventory, state tips, Bitcoin tip
-gossip, chaos). See `tests/simulator/README.md` and scenario `protocol-flow`.
+A local simulator under `tests/simulator` (not part of this tree) exercises
+protocol flow with composable use-case packs (session/peering, chat, contracts,
+documents/inventory, state tips, Bitcoin tip gossip, chaos). See that tree's
+README and scenario `protocol-flow`.

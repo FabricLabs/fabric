@@ -45,7 +45,7 @@ function randomGenericPayload (sender) {
     'P2P_PING',
     'P2P_PEERING_OFFER',
     'P2P_GOSSIP',
-    'P2P_FLUSH_CHAIN',
+    'P2P_CHAIN_SYNC_REQUEST',
     'CHAT',
     'UNKNOWN_CHAOS'
   ];
@@ -179,7 +179,7 @@ describe('fuzz: live peer chaos (TCP + NOISE)', function () {
 
 /**
  * Opt-in public playnet neighbor storm (signed Ping / BASE / chat / unknown).
- * Does not send P2P_FLUSH_CHAIN, P2P_FILE_SEND, or GHSA advisory documents.
+ * Does not send P2P_FILE_SEND or GHSA advisory documents.
  *
  *   FABRIC_PLAYNET_CHAOS=1 FABRIC_PLAYNET_PEERS=hub.fabric.pub:7777,relay.goon.vc:7777 \
  *     npm test -- tests/fuzz/p2p.chaosPeers.fuzz.js
@@ -192,9 +192,7 @@ describe('fuzz: playnet neighbor chaos', function () {
 
   (runLive ? it : it.skip)('dials playnet peers and sends a signed neighbor storm', async function () {
     this.timeout(120000);
-    try {
-      require('../../functions/fabricHomeEnv').loadFabricHomeEnv();
-    } catch (_) { /* older pin */ }
+    require('../../types/environment').loadFabricHomeEnv();
 
     const xprv = String(process.env.FABRIC_XPRV || '').trim();
     const mnemonic = String(process.env.FABRIC_MNEMONIC || '').trim();

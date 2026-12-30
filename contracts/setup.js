@@ -1,15 +1,15 @@
 /**
  * OP_SETUP () : Configures the local Fabric environment.
  *
- * Interactive (TTY): lightweight Blessed TUI over {@link module:functions/fabricSetup}
+ * Interactive (TTY): lightweight Blessed TUI ({@link SetupTui}).
  * — view public key data, backup, restore, generate / regenerate.
  * One-shot flags (`--no-tui`, `--json`, `--backup`, `--restore`, `--force`) skip the TUI.
  */
 
 'use strict';
 
-const fabricSetup = require('../functions/fabricSetup');
 const SetupTui = require('../types/setup');
+const fabricSetup = SetupTui;
 
 /**
  * @param {Object} [opts] Commander command options.

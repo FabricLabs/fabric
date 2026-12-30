@@ -11,7 +11,7 @@ const Peer = require('../types/peer');
 const {
   documentPublishEnvelopeBuffer,
   purchaseContentHashHex
-} = require('../functions/publishedDocumentEnvelope');
+} = require('../types/document').publishEnvelope;
 
 describe('@fabric/core Peer logical first-writer-wins registration', function () {
   function offlinePeer (overrides = {}) {
@@ -62,7 +62,7 @@ describe('@fabric/core Peer logical first-writer-wins registration', function ()
     );
     assert.strictEqual(
       peer._logicalRegistrationKey('FlushChain', { snapshotBlockHash: 'CD'.repeat(32) }),
-      `flush:${'cd'.repeat(32)}`
+      null
     );
     const signer = 'ee'.repeat(32);
     assert.strictEqual(
@@ -104,9 +104,9 @@ describe('@fabric/core Peer logical first-writer-wins registration', function ()
     peer.on('contract:publish', () => { publishes++; });
     peer.relayFrom = function () { relays++; };
 
-    const wireOwner = Message.fromVector(['CONTRACT_PUBLISH', JSON.stringify(definition)])
+    const wireOwner = Message.fromLegacyBody('CONTRACT_PUBLISH', definition)
       .signWithKey(owner);
-    const wireAttacker = Message.fromVector(['CONTRACT_PUBLISH', JSON.stringify(definition)])
+    const wireAttacker = Message.fromLegacyBody('CONTRACT_PUBLISH', definition)
       .signWithKey(attacker);
 
     peer._handleGenericMessage({
@@ -167,7 +167,7 @@ describe('@fabric/core Peer logical first-writer-wins registration', function ()
 
   it('P2P_PEER_ANNOUNCE duplicate does not grow candidates', function () {
     const peer = offlinePeer();
-    const obj = { host: '10.9.8.7', port: 7777, pubkey: 'ab'.repeat(32) };
+    const obj = { host: '198.51.100.87', port: 7777, pubkey: 'ab'.repeat(32) };
     peer._handleGenericMessage({ type: 'P2P_PEER_ANNOUNCE', object: obj }, { name: 'o1' });
     peer._handleGenericMessage({ type: 'P2P_PEER_ANNOUNCE', object: obj }, { name: 'o2' });
     assert.strictEqual(peer.candidates.length, 1);
@@ -205,15 +205,15 @@ describe('@fabric/core Peer logical first-writer-wins registration', function ()
     peer.on('bitcoinBlock', () => { emits++; });
     peer.relayFrom = function () { relays++; };
 
-    const w1 = Message.fromVector(['BitcoinBlock', JSON.stringify(payload)]).signWithKey(k1);
-    const w2 = Message.fromVector(['BitcoinBlock', JSON.stringify(payload)]).signWithKey(k2);
+    const w1 = Message.fromLegacyBody('BitcoinBlock', payload).signWithKey(k1);
+    const w2 = Message.fromLegacyBody('BitcoinBlock', payload).signWithKey(k2);
     peer._handleFabricMessage(w1.toBuffer(), { name: 'p1' }, null);
     peer._handleFabricMessage(w2.toBuffer(), { name: 'p2' }, null);
     assert.strictEqual(emits, 1);
     assert.strictEqual(relays, 1);
 
     const next = { tip: 'cd'.repeat(32), height: 101, network: 'regtest' };
-    const w3 = Message.fromVector(['BitcoinBlock', JSON.stringify(next)]).signWithKey(k1);
+    const w3 = Message.fromLegacyBody('BitcoinBlock', next).signWithKey(k1);
     peer._handleFabricMessage(w3.toBuffer(), { name: 'p1' }, null);
     assert.strictEqual(emits, 2);
   });
@@ -240,51 +240,5 @@ describe('@fabric/core Peer logical first-writer-wins registration', function ()
     const a3 = Message.fromVector(['P2P_PEER_ALIAS', 'Neorion']).signWithKey(k2);
     peer._handleFabricMessage(a3.toBuffer(), { name: 'c2' }, null);
     assert.strictEqual(emits, 3);
-  });
-
-  it('DocumentContentKeyReveal duplicate is no-op', function () {
-    const { paymentHashHexFromKey } = require('../functions/documentSealedExchange');
-    const peer = offlinePeer();
-    const keyHex = '11'.repeat(32);
-    const reveal = {
-      documentId: 'doc-reveal-1',
-      keyHex,
-      paymentHashHex: paymentHashHexFromKey(keyHex)
-    };
-    assert.strictEqual(
-      peer._claimLogicalRegistration('DocumentContentKeyReveal', reveal, 'aa'.repeat(32)).duplicate,
-      false
-    );
-    assert.strictEqual(
-      peer._claimLogicalRegistration('DocumentContentKeyReveal', reveal, 'bb'.repeat(32)).duplicate,
-      true
-    );
-  });
-
-  it('DocumentContentKeyReveal junk paymentHash does not claim logical slot', function () {
-    const { paymentHashHexFromKey } = require('../functions/documentSealedExchange');
-    const peer = offlinePeer();
-    const realKey = '33'.repeat(32);
-    const realPay = paymentHashHexFromKey(realKey);
-    const junk = {
-      documentId: 'doc-reveal-junk',
-      keyHex: '44'.repeat(32),
-      paymentHashHex: realPay
-    };
-    assert.strictEqual(
-      peer._logicalRegistrationKey('DocumentContentKeyReveal', junk),
-      null,
-      'mismatched key/paymentHash must not produce a claim key'
-    );
-    assert.strictEqual(
-      peer._claimLogicalRegistration('DocumentContentKeyReveal', junk, 'aa'.repeat(32)).key,
-      null
-    );
-    // Real preimage still claims its derived slot.
-    const good = { documentId: 'doc-reveal-junk', keyHex: realKey, paymentHashHex: realPay };
-    assert.strictEqual(
-      peer._claimLogicalRegistration('DocumentContentKeyReveal', good, 'aa'.repeat(32)).duplicate,
-      false
-    );
   });
 });

@@ -19,9 +19,9 @@ We've designed Fabric to extend the existing Bitcoin ecosystem, deriving all spe
 #### BIP32 Extensions
 ```text
 mainnet Master: m
-mainnet Identity #0: m/44'/7777'/0'/0/0
-mainnet Identity #0, address 1: m/44'/7777'/0'/0/1
-regtest / testnet / signet Identity #0: m/44'/7778'/0'/0/0
+mainnet Identity #0: m/7777'/7777'/0'/0/0
+mainnet Identity #0, address 1: m/7777'/7777'/0'/0/1
+regtest / testnet / signet Identity #0: m/7777'/7778'/0'/0/0
 Bitcoin funds (any network): m/44'/0'/account'/change/index
 ```
 
@@ -35,7 +35,6 @@ Fabric protocol coin types: **7777** (Bitcoin mainnet), **7778** (all others). S
 | [VISION.md](VISION.md) | Product vision, architecture snapshot, documentation map |
 | [DEVELOPERS.md](DEVELOPERS.md) | Repo layout, tests, core types, storage |
 | [PROTOCOL.md](PROTOCOL.md) | Wire entry → [docs/MESSAGE_BODY.md](docs/MESSAGE_BODY.md) |
-| [examples/gossip-network/index.html](examples/gossip-network/index.html) | Walkthroughs: public gossip mesh, then Application Resource Contracts |
 | [docs/BOLT_COMPATIBILITY.md](docs/BOLT_COMPATIBILITY.md) | Lightning BOLT #1–#12 vs `lightningd` / `Lightning` |
 | [docs/FABRIC_LIGHTNING_OFFERS.md](docs/FABRIC_LIGHTNING_OFFERS.md) | Fabric **markets** vs BOLT12; `Lightning.Bolt12` |
 | [docs/FABRIC_PAYMENT_BECH32.md](docs/FABRIC_PAYMENT_BECH32.md) | Fabric-routed payments `fa1…`; `Lightning.FabricPayment` |
@@ -102,7 +101,7 @@ Before tagging or publishing, use [`docs/PRODUCTION.md`](docs/PRODUCTION.md) (pr
 ## Native Dependencies
 **npm install does not build the C addon** — JavaScript is the canonical protocol for 0.1.0.
 Optional `fabric.node`: `npm run build:c` or `FABRIC_BUILD_NATIVE=1` (see [BUILD.md](BUILD.md)).
-Typical toolchain for an optional native build: **Node 24.15.x**, **Python 3**, **secp256k1**,
+Typical toolchain for an optional native build: **Node 26.15.1**, **Python 3**, **secp256k1**,
 **libwally-core**, and **noise**.
 
 JS tests do not require `fabric.node`.  Separately, **`level`** and **`zeromq`**
@@ -182,7 +181,7 @@ Either Fabric libraries or projects running Fabric, this list encompasses the mo
 The best place to get started is in [the #learning channel][learning], a
 collection of impassioned educators eager to help you.
 
-Fabric on Twitter: [@FabricProtocol][twitter]
+Fabric on X: [@FabricProtocol][x]
 
 [fabric]: fabric:
 
@@ -255,7 +254,7 @@ Fabric on Twitter: [@FabricProtocol][twitter]
 [coordination]: https://i.imgur.com/Ki3fbTh.gif
 [bitcoin-donations]: bitcoin:3CHGLadfbcKrM1sS5uYtASaq75VAuMSMpb
 [bitcoin-donations-image]: https://fabric.pub/assets/3CHGLadfbcKrM1sS5uYtASaq75VAuMSMpb.png
-[twitter]: https://twitter.com/FabricProtocol
+[x]: https://x.com/FabricProtocol
 [join]: https://chat.fabric.pub#register
 [actor-model]: http://hdl.handle.net/1721.1/6935
 [specification]: https://dev.fabric.pub/snippets/specification.html

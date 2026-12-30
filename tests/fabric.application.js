@@ -17,6 +17,31 @@ describe('@fabric/core/types/service (FabricShell)', function () {
       assert.equal(typeof FabricShell, 'function');
     });
 
+    it('keeps the encrypted store in memory when no key is configured, and keys it from a seed', function () {
+      const saved = process.env.FABRIC_SEED;
+      delete process.env.FABRIC_SEED;
+      try {
+        const bare = new FabricShell();
+        assert.strictEqual(bare.store.settings.persistent, false, 'a random, unsaved node key never writes to disk');
+        const seed = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+        const a = new FabricShell({ seed, path: './stores/test-shell-a' });
+        const b = new FabricShell({ seed, path: './stores/test-shell-b' });
+        assert.notStrictEqual(a.store.settings.persistent, false);
+        assert.strictEqual(a.store.codec.key.pubkey, b.store.codec.key.pubkey, 'the same seed gives the same codec key on every run');
+
+        // Top-level key material is not the node's key (the Peer reads only `settings.key`).
+        const xprv = new (require('../types/key'))({ seed }).xprv;
+        const loose = new FabricShell({ xprv, path: './stores/test-shell-c' });
+        assert.strictEqual(loose.store.settings.persistent, false, 'top-level xprv leaves a random node key: memory only');
+        const keyed1 = new FabricShell({ key: { xprv }, path: './stores/test-shell-d' });
+        const keyed2 = new FabricShell({ key: { xprv }, path: './stores/test-shell-e' });
+        assert.notStrictEqual(keyed1.store.settings.persistent, false);
+        assert.strictEqual(keyed1.store.codec.key.pubkey, keyed2.store.codec.key.pubkey, 'settings.key gives the same store key on every run');
+      } finally {
+        if (saved !== undefined) process.env.FABRIC_SEED = saved;
+      }
+    });
+
     it('has a normal lifecycle', async function () {
       const app = new FabricShell();
       await app.start();
@@ -179,10 +204,35 @@ describe('@fabric/core/types/service (FabricShell)', function () {
         }
       }
 
+      const debug = [];
+      app.on('debug', (line) => debug.push(String(line)));
       app._registerService('relay', RelayService);
-      app.emit('identity', { id: 'actor-1' });
-      assert.ok(messages.some((x) => x.includes('Registering actor on service "relay"')));
+      app.emit('identity', { id: 'actor-1', secret: 'do-not-print' });
       assert.ok(errors.some((x) => x.includes('actor register failed')));
+      assert.ok(!messages.some((x) => /Registering actor|Registered Actor|do-not-print/.test(x)));
+      assert.ok(!debug.some((x) => x.includes('do-not-print')));
+    });
+
+    it('registerService identity handler logs only the actor id', function () {
+      const app = new FabricShell();
+      app.settings.services = ['relay'];
+      const messages = [];
+      const debug = [];
+      app._appendMessage = async function (m) { messages.push(String(m)); };
+      app.on('debug', (line) => debug.push(String(line)));
+      app.node = { id: 'node-1', relayFrom: function () {} };
+
+      class RelayService extends require('../types/service') {
+        _registerActor (identity) {
+          return { id: identity.id, secret: identity.secret };
+        }
+      }
+
+      app._registerService('relay', RelayService);
+      app.emit('identity', { id: 'actor-9', secret: 'do-not-print' });
+      assert.ok(debug.some((x) => x.includes('Registered actor on "relay": actor-9')));
+      assert.ok(!debug.some((x) => x.includes('do-not-print')));
+      assert.ok(!messages.some((x) => /Registered Actor|do-not-print/.test(x)));
     });
 
     it('registerService duplicate returns warning path', function () {
@@ -212,12 +262,12 @@ const Actor = require('../types/actor');
 const Key = require('../types/key');
 const Message = require('../types/message');
 const Peer = require('../types/peer');
-const { pubkeyXOnly } = require('../functions/groupChatSeal');
+const { pubkeyXOnly } = require('../types/key');
 const {
   signingStringForGroupChangeProposal,
   signProposalVote,
   verifyProposalVote
-} = require('../functions/groupChangeGovernance');
+} = require('../types/federation').governance;
 const {
   createMemoryStore,
   ingestMessageBuffer,
@@ -225,21 +275,18 @@ const {
   normalizeGenesis,
   isSyncTrackedType,
   loadDoc
-} = require('../functions/contractMessageAccumulate');
+} = require('../types/contract').Journal.accumulate;
 const {
   enqueueMessageBuffer,
   entryHexList,
   listQueuedMessages
-} = require('../functions/contractMessageQueue');
+} = require('../types/contract').Journal.queue;
 const {
   createPending,
   markReceived,
   phaseFlags
-} = require('../functions/contractMessageCommit');
-const {
-  normalizeArcGenesis,
-  resolveSpend
-} = require('../functions/contractSpend');
+} = require('../types/contract').Journal.commit;
+const Contract = require('../types/contract');
 
 /** Representative Federation group messageTypes allow-list (application catalogs may extend). */
 const FEDERATION_GROUP_MESSAGE_TYPES = Object.freeze([
@@ -299,11 +346,11 @@ function hubPlaynetDefinition (ownerKey) {
 }
 
 function signContractMessage (key, contractId, type, object) {
-  return Message.fromVector(['CONTRACT_MESSAGE', JSON.stringify({
+  return Message.fromLegacyBody('CONTRACT_MESSAGE', {
     contract: contractId,
     type,
     object
-  })]).signWithKey(key);
+  }).signWithKey(key);
 }
 
 /**
@@ -380,7 +427,7 @@ describe('application ARC interop (Hub + Federation groups)', function () {
     const owner = new Key();
     const store = createMemoryStore();
     const def = federationGroupDefinition(owner);
-    const pub = Message.fromVector(['CONTRACT_PUBLISH', JSON.stringify(def)]).signWithKey(owner);
+    const pub = Message.fromLegacyBody('CONTRACT_PUBLISH', def).signWithKey(owner);
     const seeded = ingestContractPublishBuffer(store, pub.toBuffer());
     assert.strictEqual(seeded.accepted, true, seeded.error);
     assert.ok(seeded.contractId);
@@ -411,7 +458,7 @@ describe('application ARC interop (Hub + Federation groups)', function () {
     });
     const seeded = ingestContractPublishBuffer(
       store,
-      Message.fromVector(['CONTRACT_PUBLISH', JSON.stringify(def)]).signWithKey(a).toBuffer()
+      Message.fromLegacyBody('CONTRACT_PUBLISH', def).signWithKey(a).toBuffer()
     );
     assert.strictEqual(seeded.accepted, true, seeded.error);
     const contractId = seeded.contractId;
@@ -463,7 +510,7 @@ describe('application ARC interop (Hub + Federation groups)', function () {
     const def = federationGroupDefinition(owner);
     const seeded = ingestContractPublishBuffer(
       store,
-      Message.fromVector(['CONTRACT_PUBLISH', JSON.stringify(def)]).signWithKey(owner).toBuffer()
+      Message.fromLegacyBody('CONTRACT_PUBLISH', def).signWithKey(owner).toBuffer()
     );
     const change = ingestMessageBuffer(
       store,
@@ -488,7 +535,7 @@ describe('application ARC interop (Hub + Federation groups)', function () {
     const def = federationGroupDefinition(owner);
     const seeded = ingestContractPublishBuffer(
       store,
-      Message.fromVector(['CONTRACT_PUBLISH', JSON.stringify(def)]).signWithKey(owner).toBuffer()
+      Message.fromLegacyBody('CONTRACT_PUBLISH', def).signWithKey(owner).toBuffer()
     );
     const denied = ingestMessageBuffer(
       store,
@@ -506,13 +553,13 @@ describe('application ARC interop (Hub + Federation groups)', function () {
     const owner = new Key();
     const definition = hubPlaynetDefinition(owner);
     const contractId = new Actor(definition).id;
-    const arc = normalizeArcGenesis(definition);
+    const arc = Contract.normalizeGenesis(definition);
     assert.ok(arc.members.signers.length);
     assert.deepStrictEqual(arc.primitives.messageTypes.slice(0, 3), [
       'GroupChat', 'GroupChange', 'GroupChangeProposal'
     ]);
     const tipHash = 'ab'.repeat(32);
-    const spend = resolveSpend({
+    const spend = Contract.resolveSpend({
       genesis: arc,
       tip: {
         contractId,
@@ -541,7 +588,7 @@ describe('application ARC interop (Hub + Federation groups)', function () {
     const def = hubPlaynetDefinition(owner);
     const seeded = ingestContractPublishBuffer(
       store,
-      Message.fromVector(['CONTRACT_PUBLISH', JSON.stringify(def)]).signWithKey(owner).toBuffer()
+      Message.fromLegacyBody('CONTRACT_PUBLISH', def).signWithKey(owner).toBuffer()
     );
     const msg = signContractMessage(owner, seeded.contractId, 'GroupChat', {
       body: 'queued-from-hub',
@@ -564,7 +611,7 @@ describe('application ARC interop (Hub + Federation groups)', function () {
     peer.peers[origin] = { publicKey: owner.pubkey };
 
     const def = federationGroupDefinition(owner);
-    const publish = Message.fromVector(['CONTRACT_PUBLISH', JSON.stringify(def)]).signWithKey(owner);
+    const publish = Message.fromLegacyBody('CONTRACT_PUBLISH', def).signWithKey(owner);
     peer._handleFabricMessage(publish.toBuffer(), { name: origin }, null);
     const contractId = new Actor(def).id;
     assert.ok(peer._signerMayPatchContract(contractId, owner.pubkey));
@@ -602,13 +649,13 @@ describe('application ARC interop (Hub + Federation groups)', function () {
     const owner = new Key();
     const attacker = new Key();
     const def = federationGroupDefinition(owner);
-    const hijack = Message.fromVector(['CONTRACT_PUBLISH', JSON.stringify(def)]).signWithKey(attacker);
+    const hijack = Message.fromLegacyBody('CONTRACT_PUBLISH', def).signWithKey(attacker);
     peer._handleFabricMessage(hijack.toBuffer(), { name: '127.0.0.1:18445' }, null);
     const contractId = new Actor(def).id;
     assert.strictEqual(peer._signerMayPatchContract(contractId, attacker.pubkey), false);
     assert.ok(!peer.contracts[contractId]);
 
-    const legit = Message.fromVector(['CONTRACT_PUBLISH', JSON.stringify(def)]).signWithKey(owner);
+    const legit = Message.fromLegacyBody('CONTRACT_PUBLISH', def).signWithKey(owner);
     peer._handleFabricMessage(legit.toBuffer(), { name: '127.0.0.1:18444' }, null);
     assert.ok(peer.contracts[contractId]);
     assert.ok(peer._signerMayPatchContract(contractId, owner.pubkey));

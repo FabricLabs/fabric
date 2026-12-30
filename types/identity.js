@@ -13,7 +13,7 @@ const {
 /**
  * @classdesc <strong>BIP32/BIP39 identity</strong> wrapping {@link Key}: mnemonic / xprv / passphrase.
  * Protocol identity (pubkey / Schnorr sign / Bech32 id) uses the Fabric derivation path
- * <code>m/44'/{7777|7778}'/account'/0/index</code> — coin type <strong>7777</strong> on Bitcoin
+ * <code>m/7777'/{7777|7778}'/account'/0/index</code> — coin type <strong>7777</strong> on Bitcoin
  * mainnet, <strong>7778</strong> on all other networks (see {@link Identity#derivation} and
  * IDENTITY.md). The HD <strong>master</strong> remains available as {@link Identity#master} /
  * {@link Identity#key} so Bitcoin funds can derive under BIP44 coin type <code>0</code> (see
@@ -156,8 +156,24 @@ class Identity extends Actor {
     return this;
   }
 
+  /**
+   * Sign bytes as this identity, under the `Fabric/Identity` tag (never the
+   * generic `Fabric/Sign`). Verify with {@link Identity#verify}.
+   * @param {Buffer|string} data
+   * @returns {Buffer} BIP340 signature
+   */
   sign (data = Buffer.from('', 'hex')) {
-    return this.fabricKey.sign(data);
+    return this.fabricKey.sign(data, Key.TAGS.IDENTITY);
+  }
+
+  /**
+   * Verify a signature from {@link Identity#sign}.
+   * @param {Buffer|string} data
+   * @param {Buffer|string} signature
+   * @returns {boolean}
+   */
+  verify (data, signature) {
+    return this.fabricKey.verify(data, signature, Key.TAGS.IDENTITY);
   }
 
   /**
@@ -181,14 +197,14 @@ class Identity extends Actor {
 
   _signAsSchnorr (input) {
     if (!input) input = this.pubkeyhash;
-    this._signature = this.fabricKey.sign(input);
+    this._signature = this.fabricKey.sign(input, Key.TAGS.IDENTITY);
     return this;
   }
 
   /**
    * True when `key` matches the BIP32 child of `parent` at this identity's
    * Fabric derivation path (or an explicit `path`).
-   * @param {Key|string|{ pubkey?: string }} key Candidate key or pubkey hex.
+   * @param {Key|string|{ pubkey: (string|undefined) }} key Candidate key or pubkey hex.
    * @param {Key} [parent=this.master] Parent HD key.
    * @param {string} [path] Override derivation path (default {@link Identity#derivation}).
    * @returns {boolean}

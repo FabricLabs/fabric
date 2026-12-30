@@ -1,5 +1,4 @@
 # Fabric Chain
-
 `Chain` is a ledger of Bitcoin-shaped **[`Block`](../types/block.js)** values.
 Consensus policy on the Chain chooses how a tip is accepted — not a parallel
 entry type:
@@ -14,14 +13,14 @@ entry type:
 (`signblockscript`, threshold block signers); application **data** blocks for
 authored observations.
 
-**Sidechain document helpers** (`functions/sidechainState`) hold the sealed JSON
-document. Tip digests feed that document / app snapshots — raw gossip never
-becomes Beacon consensus.
+**Sidechain.** A sidechain is a `Chain` of `Block`s. Bitcoin blocks and
+transactions are the standard encoding (`chain.toBitcoin()`, `block.toBitcoin()`,
+`transaction.toBitcoin()`). `chain.document()` is the JSON encoding of Fabric
+transitions carried on those blocks. JSON is not the chain. A sidechain is the local name for that Chain when it holds L2 state. L1 is always Bitcoin, the mainchain. Peg-in and peg-out are on-chain transactions.
 
 Related: [DISTRIBUTED_EXECUTION.md](./DISTRIBUTED_EXECUTION.md), [PROGRAM.md](./PROGRAM.md).
 
 ## Module
-
 ```js
 const Chain = require('@fabric/core/types/chain');
 const Block = require('@fabric/core/types/block');
@@ -29,7 +28,6 @@ const Block = require('@fabric/core/types/block');
 ```
 
 ### Block header (Bitcoin-shaped)
-
 | Field | Role |
 |-------|------|
 | `parent` | Previous tip id (`null` at genesis) |
@@ -43,15 +41,24 @@ const Block = require('@fabric/core/types/block');
 | `signatures` / `federationWitness` | Optional Elements-style multi-sig |
 
 Methods: `digest()`, `signingString()`, `sign(key)`, `addSignature(pubkey, sig)`,
-`validate({ consensus, validators, threshold, bits })`, `toRecord()` / `fromRecord()`.
+`validate({ consensus, validators, threshold, bits })`, `toRecord()` / `fromRecord()`,
+`addMessage`, `toMessageCollection()`, `fromMessageCollection(doc)`.
+
+`transactions` are the Bitcoin-shaped leaves. Fabric Messages are the block's
+other body (`Block.messages`). Passing a `FabricMessageCollection` document
+constructs a block whose `data.root` and `data.merkleRoot` are that
+collection, and whose id commits to them. Adding a message to any other
+block keeps the playnet id.
 
 ### Chain API
-
 | Concern | API |
 |---------|-----|
 | Construct | `Chain.create({ consensus })`, `fromJSON` / `toJSON` |
 | Mutate | `append(block)`, `pop`, `merge`, `truncateAt`, `pruneByBeaconHeight` |
-| Read | `tip`, `height`, `entries` / `blocks`, `at`, `replay`, `digest` |
+| Read | `tip`, `height`, `entries` / `blocks`, `at`, `replay`, `digest`, `document`, `isSubsidyComplete()`, `work`, `chainwork`, `subsidyAt(height)` |
+| Work | `pow` designates `work: 'bitcoin'`. `Chain.compareWork(a, b)` orders cumulative work |
+| Encode | `toBitcoin()` (standard), `toJSON()` / `document()` (JSON output), `encode('bitcoin'\|'json')` |
+| Fabric transition | `apply(patches, policy)` appends a block; the JSON view is derived |
 | Split | `split({ by: 'clock'\|'time'\|'author'\|'predicate', ... })` |
 | Verify | `verify(validators?, threshold?)` |
 | Beacon codec | `fromBeaconMessages`, `toBeaconMessages` |
@@ -62,8 +69,7 @@ Deprecated aliases: `seal: 'block'|'federation'|'gossip'` maps to
 `consensus: 'pow'|'federation'|'gossip'` for one release (`SEAL_*` exports remain).
 
 ## Consensus rules (short)
-
-- **pow:** playnet Block ledger; optional PoW when `settings.bits` is set.
+- **pow:** playnet Block ledger. The work function is Bitcoin's: double-SHA256 of the 80-byte header, compared as an integer against the compact target. A block that carries a header or a compact `bits` must meet that target. Cumulative work is Bitcoin's block proof. With `bits` unset, append does not invent a target. A small playnet `bits` (at most `0xff`) is mined at the regtest limit `0x207fffff`.
 - **federation:** `append` requires `parent === tip.id`; `merge` rejects forks;
   `verify` checks `federationWitness` (Beacon epochs use
   `signingStringForBeaconEpoch`).

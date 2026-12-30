@@ -17,17 +17,15 @@
  * else an ephemeral key (printed as xpub only).
  */
 
-try {
-  require('../functions/fabricHomeEnv').loadFabricHomeEnv();
-} catch (_) { /* older pin / missing home env */ }
+require('../types/environment').loadFabricHomeEnv();
 
 const {
   GOSSIP_NETWORK_TYPES,
   gossipRelayPeerSettings,
   listPublicGossipFloodNames,
   classifyGossipWireType
-} = require('../functions/gossipNetwork');
-const { keySettingsFromEnv } = require('../functions/fabricKeyMaterial');
+} = require('../types/network');
+const { keySettingsFromEnv } = require('../types/key').Material;
 const { resolveFabricPeerInterface } = require('../functions/fabricListenInterface');
 
 function printHelp () {
@@ -74,7 +72,7 @@ function resolveKeySettings () {
   const fromEnv = keySettingsFromEnv(process.env);
   if (fromEnv) return { key: fromEnv, source: 'env' };
   try {
-    const wallet = require('../functions/fabricWalletIdentity').loadIdentityFromWalletFile();
+    const wallet = require('../types/key').loadIdentityFromWalletFile();
     if (wallet && wallet.xprv) return { key: { xprv: wallet.xprv }, source: 'wallet.json' };
   } catch (_) { /* no sealed wallet */ }
   return { key: {}, source: 'ephemeral' };

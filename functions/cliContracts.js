@@ -1,6 +1,14 @@
 'use strict';
 
 /**
+ * Built-in CLI contract catalog, with no dependencies so browser-reachable
+ * types (`types/documentBook`) can read it without loading `types/cli`
+ * (and with it `blessed` and the Bitcoin / Lightning services).
+ * Re-exported as `CLI.contracts` by `types/cli`.
+ * @module functions/cliContracts
+ */
+
+/**
  * CLI **shell packs** — local contracts that implement the `cli.shell` interface.
  *
  * In Fabric, **contracts** means *all* agreements beyond the base peer protocol.
@@ -113,7 +121,11 @@ const CLI_CONTRACTS = Object.freeze([
       claimwatch: '_handleClaimWatchCommand',
       refund: '_handleRefundCommand',
       refunds: '_handleRefundsCommand',
-      relayfees: '_handleRelayFeesCommand'
+      relayfees: '_handleRelayFeesCommand',
+      commit: '_handleStorageCommitCommand',
+      challenge: '_handleStorageChallengeCommand',
+      respond: '_handleStorageRespondCommand',
+      sweep: '_handleStorageSweepCommand'
     }
   }),
   defineContract({
@@ -146,8 +158,7 @@ const CLI_CONTRACTS = Object.freeze([
     commands: {
       bitcoin: '_handleBitcoinRequest',
       lightning: '_handleLightningRequest',
-      sync: '_handleChainSyncRequest',
-      flushchain: '_handleFlushChainCli'
+      sync: '_handleChainSyncRequest'
     }
   }),
   defineContract({

@@ -8,6 +8,7 @@ const settings = require('../settings/test');
 
 const Actor = require('../types/actor');
 const Filesystem = require('../types/filesystem');
+const Message = require('../types/message');
 
 describe('@fabric/core/types/filesystem', function () {
   describe('Filesystem', function () {
@@ -33,6 +34,31 @@ describe('@fabric/core/types/filesystem', function () {
       // Clean up the temporary directory
       if (fs.existsSync(testDir)) {
         fs.rmSync(testDir, { recursive: true, force: true });
+      }
+    });
+
+    it('refuses to stage a directory that contains this filesystem', async function () {
+      const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'fabric-fs-'));
+      const source = path.join(parent, 'source');
+      const root = path.join(source, 'store');
+      fs.mkdirSync(root, { recursive: true });
+      fs.writeFileSync(path.join(source, 'a.txt'), 'alpha');
+      const filesystem = new Filesystem({ path: root });
+      await filesystem.start();
+      assert.throws(() => filesystem.stage(source), /contains this filesystem/);
+      assert.strictEqual(fs.existsSync(path.join(root, 'source', 'store', 'source')), false);
+      fs.rmSync(parent, { recursive: true, force: true });
+    });
+
+    it('drops a leaf it cannot read', async function () {
+      await filesystem.start();
+      fs.writeFileSync(path.join(testDir, 'locked.txt'), 'secret');
+      const realOpen = fs.openSync;
+      fs.openSync = () => { throw new Error('denied'); };
+      try {
+        assert.deepStrictEqual(filesystem.leaves, []);
+      } finally {
+        fs.openSync = realOpen;
       }
     });
 
@@ -80,8 +106,8 @@ describe('@fabric/core/types/filesystem', function () {
 
       // Publish files
       await filesystem.publish('author.txt', actor.state.name);
-      await filesystem.publish('author.json', actor.export());
-      await filesystem.publish('actor.json', actor.generic);
+      await filesystem.publish('author.json', JSON.stringify(actor.export(), null, 2));
+      await filesystem.publish('actor.json', JSON.stringify(actor.generic, null, 2));
 
       assert.ok(filesystem);
       assert.ok(filesystem.id);
@@ -309,6 +335,73 @@ describe('@fabric/core/types/filesystem', function () {
       const leaves = filesystem.leaves;
       assert.ok(leaves.length === Object.keys(files).length);
       assert.ok(leaves.every(leaf => typeof leaf === 'string' && leaf.length === 64));
+    });
+
+    it('commits event documents and reloads them through History', async function () {
+      const History = require('../types/history');
+      const Datastore = require('../types/datastore');
+      await filesystem.start();
+      filesystem._state.documents = { evt: { type: 'HistoryEvent' } };
+      filesystem._log = ['evt'];
+      filesystem.commit();
+      assert.strictEqual(fs.existsSync(path.join(testDir, '.fabric', 'STATE.json')), false);
+      const text = fs.readFileSync(path.join(testDir, '.fabric', 'STATE'), 'utf8').trim();
+      const message = Message.fromBuffer(Buffer.from(text, 'hex'));
+      const fields = message.toFields();
+      assert.ok(fields);
+      assert.ok(Buffer.isBuffer(fields.eventLog));
+      const again = new Filesystem({ path: testDir });
+      await again.start();
+      assert.strictEqual(again._state.documents.evt.type, 'HistoryEvent');
+      assert.deepStrictEqual(again._log, ['evt']);
+
+      const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'history-'));
+      const history = new History({ path: dir });
+      const published = [];
+      history.publish = async (name) => { published.push(name); return true; };
+      await history.acceptEvent({ kind: 'a' });
+      await history.acceptEvent({ kind: 'b' });
+      assert.strictEqual(published.length, 2);
+      assert.notStrictEqual(published[0], published[1]);
+      assert.strictEqual(history.writeFile('note.txt', Buffer.from('hello')), true);
+      history._state.content = history._state.content || {};
+      history._state.content.files = ['note.txt'];
+      const files = await history._syncFiles();
+      assert.strictEqual(Buffer.from(files['note.txt'].content).toString(), 'hello');
+      assert.strictEqual(files['note.txt'].hash.length, 64);
+      history._syncFiles = async () => { throw new Error('disk'); };
+      await history.start();
+      assert.strictEqual(history._state.status, 'ERROR');
+      assert.strictEqual(history._state.notices.length, 1);
+      fs.rmSync(dir, { recursive: true, force: true });
+
+      const datastore = new Datastore({ persistent: false });
+      assert.ok(datastore.ledger);
+      assert.ok(datastore.ping());
+    });
+
+    it('ignores a JSON state file and reloads events from the state message', async function () {
+      const legacyDir = path.join(testDir, '.fabric');
+      fs.mkdirSync(legacyDir, { recursive: true });
+      const legacy = {
+        files: [],
+        documents: { A: { type: 'HistoryEvent', object: { content: 'a' } } },
+        log: ['A']
+      };
+      fs.writeFileSync(path.join(legacyDir, 'STATE'), Buffer.from(JSON.stringify(legacy)).toString('hex'));
+      await filesystem.start();
+      assert.strictEqual(filesystem._state.documents.A, undefined);
+      filesystem._state.documents = { A: { type: 'HistoryEvent', object: { content: 'a' } } };
+      filesystem._log = ['A'];
+      await filesystem.acceptEvent('b');
+      assert.strictEqual(filesystem._log.length, 2);
+      filesystem.commit();
+      const again = new Filesystem({ path: testDir });
+      await again.start();
+      assert.strictEqual(again._state.documents.A.type, 'HistoryEvent');
+      assert.strictEqual(again._state.documents.A.object.content, 'a');
+      assert.strictEqual(again._log.length, 2);
+      assert.strictEqual(again._state.content.documents, undefined);
     });
   });
 });

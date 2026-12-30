@@ -1,9 +1,9 @@
 'use strict';
 
 const assert = require('assert');
-const lb = require('../../functions/lightningBolt12');
-const fp = require('../../functions/fabricPaymentBech32');
 const Lightning = require('../../services/lightning');
+const lb = Lightning.Bolt12;
+const fp = Lightning.FabricPayment;
 
 describe('@fabric/core/functions/lightningBolt12', function () {
   it('classifies lno1 as bolt12_offer', function () {

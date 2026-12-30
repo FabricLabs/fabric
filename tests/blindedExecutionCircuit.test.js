@@ -9,7 +9,7 @@ const Machine = require('../types/machine');
 const Program = require('../types/program');
 const {
   buildContractProposalPayload
-} = require('../functions/contractProposal');
+} = require('../types/contract').proposal;
 const {
   composeGarblerPublish,
   recordProposalDecision,
@@ -18,8 +18,9 @@ const {
   decisionSigningMessage,
   HASHLOCK_LEAF_ID,
   DECISION_SIGNING_VERSION
-} = require('../functions/blindedExecutionCircuit');
-const { toAddress, synthesizeDefaultLadder } = require('../functions/contractTaproot');
+} = require('../types/program').blinded;
+const { toAddress, synthesizeDefaultLadder } = require('../types/policy');
+const SIGNING_TAGS = require('../types/key').TAGS;
 
 describe('functions/blindedExecutionCircuit', function () {
   const keys = [];
@@ -38,7 +39,7 @@ describe('functions/blindedExecutionCircuit', function () {
       decision,
       at
     });
-    return Buffer.from(keys[keyIndex].signSchnorr(msg)).toString('hex');
+    return Buffer.from(keys[keyIndex].signSchnorr(msg, SIGNING_TAGS.CIRCUIT_DECISION)).toString('hex');
   }
 
   it('composeGarblerPublish requires an evaluator party and is digest-stable', function () {
@@ -74,6 +75,7 @@ describe('functions/blindedExecutionCircuit', function () {
     assert.deepStrictEqual(a.roles.evaluators, [pk(1).toLowerCase()]);
     assert.strictEqual(a.definition['@type'], 'FabricContract');
     assert.ok(a.definition.interfaces.includes('fabric.blinded-execution'));
+    assert.strictEqual(a.definition.spendPolicy.requireProgramRun, true);
     assert.strictEqual(a.definition.blindedExecution.circuitCommitment, a.circuitCommitment);
     assert.strictEqual(a.finalized, false);
     assert.strictEqual(a.coordinationRoot, null);

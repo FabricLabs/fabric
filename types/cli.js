@@ -29,20 +29,22 @@ const Environment = require('./environment');
 const Filesystem = require('./filesystem');
 const Wallet = require('./wallet');
 const Key = require('./key');
+const Htlc = require('./htlc');
 
 // Functions
 const truncateMiddle = require('../functions/truncateMiddle');
 const { chatTextOf, chatActorIdOf, formatChatLogLine } = require('../functions/fabricChatText');
 const { tryParsePersistedJson, tryParseWireJson, messageDataToString } = require('../functions/wireJson');
-const {
-  CliDocumentExchange,
-  listRefundCandidates
-} = require('../functions/cliDocumentExchange');
+const { stringifyRedacted } = require('../functions/redactSecrets');
+const { CliDocumentExchange } = require('./documentBook').exchange;
+const { findSession, listRefundCandidates } = require('./documentBook');
+const cliContracts = require('../functions/cliContracts');
 const {
   CLI_CONTRACTS,
   resolveEnabledContracts,
   findCliContract
-} = require('../functions/cliContracts');
+} = cliContracts;
+
 
 // Services
 const Bitcoin = require('../services/bitcoin');
@@ -60,10 +62,62 @@ const Lightning = require('../services/lightning');
 // ```
 const blessed = require('blessed');
 
+/** One bitcoin in satoshis. A decimal, not `1e8`, so the value is exact. */
+const SATS_PER_BTC = 100000000;
+
+/**
+ * A NOISE handshake-timeout log line, or null. The address is the optional
+ * final parenthetical. Scanned linearly: a `.*` before the marker backtracks.
+ * @param {string} text
+ * @returns {{ address: (string|null) }|null}
+ * @private
+ */
+function noiseHandshakeTimeout (text) {
+  if (typeof text !== 'string') return null;
+  if (!text.startsWith('NOISE decrypt error:') && !text.startsWith('NOISE encrypt error:')) return null;
+  const marker = 'noise_handshake_timeout ';
+  const at = text.lastIndexOf(marker);
+  if (at < 0) return null;
+  let i = at + marker.length;
+  if (text[i] !== '(') return null;
+  const reasonEnd = text.indexOf(')', i + 1);
+  if (reasonEnd < 0 || reasonEnd === i + 1) return null;
+  i = reasonEnd + 1;
+  if (i === text.length) return { address: null };
+  if (text[i] !== ' ' || text[i + 1] !== '(') return null;
+  const addrEnd = text.indexOf(')', i + 2);
+  if (addrEnd < 0 || addrEnd !== text.length - 1) return null;
+  const address = text.slice(i + 2, addrEnd);
+  if (!address || /\s/.test(address)) return null;
+  return { address };
+}
+
 /**
  * Provides a Command Line Interface (CLI) for interacting with
  * the Fabric network using a terminal emulator.
  */
+
+function loadLocalSettings () {
+  try {
+    return require('../settings/local');
+  } catch (error) {
+    if (error && error.code !== 'MODULE_NOT_FOUND') throw error;
+  }
+  try {
+    return require('../settings/local.example');
+  } catch (error) {
+    if (error && error.code !== 'MODULE_NOT_FOUND') throw error;
+  }
+  return {};
+}
+
+function oxfordJoin (list) {
+  if (!Array.isArray(list) || list.length === 0) return '';
+  if (list.length === 1) return list[0];
+  if (list.length === 2) return list.join(' and ');
+  return list.slice(0, -1).join(', ') + ', and ' + list.slice(-1);
+}
+
 class CLI extends FabricShell {
   /**
    * Create a terminal-based interface for a {@link User}.
@@ -97,7 +151,8 @@ class CLI extends FabricShell {
       testnet: 18332,
       signet: 38332,
       regtest: 18443,
-      testnet4: 48332
+      testnet4: 48332,
+      testnet5: 18352
     };
 
     const explicitRPCPort = settings.bitcoin && Object.prototype.hasOwnProperty.call(settings.bitcoin, 'rpcport');
@@ -134,7 +189,8 @@ class CLI extends FabricShell {
       signet: './stores/bitcoin-signet',
       mainnet: './stores/bitcoin-mainnet',
       testnet: './stores/bitcoin-testnet',
-      testnet4: './stores/bitcoin-testnet4'
+      testnet4: './stores/bitcoin-testnet4',
+      testnet5: './stores/bitcoin-testnet5'
     };
 
     // Assign Settings
@@ -238,7 +294,8 @@ class CLI extends FabricShell {
       getSettings: () => this.settings,
       getNetworkName: () => (this.settings && this.settings.network) || 'regtest',
       onNotice: (msg) => this._appendMessage(msg),
-      onWarning: (msg) => this._appendWarning(msg)
+      onWarning: (msg) => this._appendWarning(msg),
+      onDocumentStored: (documentId, buffer) => this._storeDocument(documentId, buffer)
     });
     this.documents = this.documentExchange.documents;
     /** Last remote inventory catalogs keyed by peer address. */
@@ -350,19 +407,12 @@ class CLI extends FabricShell {
       relayPrivateDocumentRequests: this.settings.relayPrivateDocumentRequests !== false,
       attachInventoryHtlc: !!this.settings.attachInventoryHtlc,
       inventoryHtlcLocktimeHeight: this.settings.inventoryHtlcLocktimeHeight || null,
+      // Live tip for the seller's refund lock. Mainnet makes no HTLC offer without one.
+      tipHeight: () => this._bitcoinTip || null,
       documentRelayFeeSats: this.settings.documentRelayFeeSats != null ? this.settings.documentRelayFeeSats : null,
       documentRelayFeeBps: this.settings.documentRelayFeeBps != null ? this.settings.documentRelayFeeBps : 100,
       documentRelayMaxHops: this.settings.documentRelayMaxHops != null ? this.settings.documentRelayMaxHops : 4
     };
-    if (Array.isArray(this.settings.flushChainAuthorizedPubkeys)) {
-      peerOpts.flushChainAuthorizedPubkeys = this.settings.flushChainAuthorizedPubkeys;
-    }
-    if (this.settings.flushChainMinTrustedScore != null) {
-      const t = Number(this.settings.flushChainMinTrustedScore);
-      if (Number.isFinite(t)) {
-        peerOpts.flushChainMinTrustedScore = t;
-      }
-    }
 
     // Create and assign Peer instance as the `node` property
     this.node = new Peer(peerOpts);
@@ -497,7 +547,6 @@ class CLI extends FabricShell {
     this.node.on('peer', this._handlePeer.bind(this));
     this.node.on('peer:candidate', this._handlePeerCandidate.bind(this));
     this.node.on('session:update', this._handleSessionUpdate.bind(this));
-    this.node.on('flushChain', this._handlePeerFlushChain.bind(this));
 
     // ## Document Exchange
     this.node.on('DocumentPublish', this._handlePeerDocumentPublish.bind(this));
@@ -507,9 +556,6 @@ class CLI extends FabricShell {
     this.node.on('file', this._handlePeerFileReceive.bind(this));
     this.node.on('documentReceived', this._handlePeerDocumentReceived.bind(this));
     this.node.on('documentBlobRejected', this._handlePeerDocumentBlobRejected.bind(this));
-    this.node.on('documentCiphertextReceived', this._handlePeerDocumentCiphertextReceived.bind(this));
-    this.node.on('documentAwaitingKey', this._handlePeerDocumentAwaitingKey.bind(this));
-    this.node.on('documentOpened', this._handlePeerDocumentOpened.bind(this));
 
     // ## Anchor handlers
     // ### Bitcoin
@@ -658,9 +704,79 @@ class CLI extends FabricShell {
   }
 
   /**
+   * Managed child processes this stop waits on.
+   * @returns {Array<Object>}
+   * @private
+   */
+  _shutdownSubprocesses () {
+    const steps = [];
+    const lightning = this.lightning;
+    const bitcoin = this.bitcoin;
+    if (this.settings && this.settings.lightning && this.settings.lightning.enable &&
+        lightning && lightning.settings && lightning.settings.managed && lightning._child) {
+      steps.push({ name: 'Lightning', state: 'waiting' });
+    }
+    if (this.settings && this.settings.bitcoin && this.settings.bitcoin.enable &&
+        bitcoin && bitcoin._nodeProcess) {
+      steps.push({ name: 'Bitcoin', state: 'waiting' });
+    }
+    return steps;
+  }
+
+  /**
+   * Lines for the quit modal.
+   * @param {Array<Object>} steps
+   * @returns {Array<string>}
+   * @private
+   */
+  _shutdownModalLines (steps) {
+    const lines = ['Waiting for subprocesses to stop.', ''];
+    for (const step of steps) lines.push(`  ${step.name.padEnd(10)} ${step.state}`);
+    return lines;
+  }
+
+  _renderShutdownModal (steps) {
+    if (!this.settings || !this.settings.render || !this.screen || !steps || !steps.length) return;
+    const content = this._shutdownModalLines(steps).join('\n');
+    if (!this.elements) this.elements = {};
+    let box = this.elements.shutdown;
+    if (!box) {
+      if (typeof this.screen.append !== 'function') {
+        if (typeof this.screen.render === 'function') this.screen.render();
+        return;
+      }
+      box = blessed.box({
+        parent: this.screen,
+        top: 'center',
+        left: 'center',
+        width: 46,
+        height: 'shrink',
+        padding: { left: 1, right: 1 },
+        border: { type: 'line' },
+        label: ' Stopping ',
+        content,
+        tags: false,
+        style: {
+          border: { fg: 'cyan' },
+          bg: 'black',
+          fg: 'white'
+        }
+      });
+      this.elements.shutdown = box;
+    } else if (typeof box.setContent === 'function') {
+      box.setContent(content);
+    }
+    if (typeof box.setFront === 'function') box.setFront();
+    if (typeof this.screen.render === 'function') this.screen.render();
+  }
+
+  /**
    * Disconnect all interfaces and exit the process.
    */
   async stop () {
+    if (this._stopping) return;
+    this._stopping = true;
+
     // Clear all reconnection timers
     for (const address in this.reconnectTimers) {
       clearTimeout(this.reconnectTimers[address]);
@@ -683,23 +799,44 @@ class CLI extends FabricShell {
     }
 
     // Stop anchors before tearing down the peer node to avoid orphaned managed daemons.
+    const steps = this._shutdownSubprocesses();
+    const paint = () => this._renderShutdownModal(steps);
+    const mark = (name, state) => {
+      const step = steps.find((item) => item.name === name);
+      if (!step) return;
+      step.state = state;
+      paint();
+    };
+    paint();
+
     if (this.settings.lightning && this.settings.lightning.enable && this.lightning && typeof this.lightning.stop === 'function') {
+      mark('Lightning', 'stopping');
       try {
         await this.lightning.stop();
+        mark('Lightning', 'stopped');
       } catch (exception) {
+        mark('Lightning', 'failed');
         this._appendError(`[FABRIC:CLI] Lightning stop error: ${exception.message || exception}`);
       }
     }
 
     if (this.settings.bitcoin && this.settings.bitcoin.enable && this.bitcoin && typeof this.bitcoin.stop === 'function') {
+      mark('Bitcoin', 'stopping');
       try {
         await this.bitcoin.stop();
+        mark('Bitcoin', 'stopped');
       } catch (exception) {
+        mark('Bitcoin', 'failed');
         this._appendError(`[FABRIC:CLI] Bitcoin stop error: ${exception.message || exception}`);
       }
     }
 
-    await this.node.stop();
+    try {
+      await this.node.stop();
+    } catch (exception) {
+      this._stopping = false;
+      throw exception;
+    }
     this._restoreConsoleBridge();
     return process.exit(0);
   }
@@ -855,7 +992,8 @@ class CLI extends FabricShell {
 
   /**
    * Load enabled CLI contracts and register their slash-commands.
-   * @param {{ reset?: boolean }} [opts]
+   * @param {Object} [opts]
+   * @param {boolean} [opts.reset] drop previously registered commands before loading
    */
   _loadCliContracts (opts = {}) {
     if (opts.reset) {
@@ -1087,6 +1225,40 @@ class CLI extends FabricShell {
     this.fs.publish('STATE', JSON.stringify(state, null, '  '));
   }
 
+  /**
+   * Write the Peer's state to `STATE` now, not at the next `state` event
+   * (which only the P2P pong path emits): a document just bought or
+   * received must survive a restart.
+   * @private
+   */
+  _persistPeerState () {
+    if (!this.node || !this.fs || typeof this.fs.publish !== 'function') return;
+    try {
+      this.fs.publish('STATE', JSON.stringify(this.node.state, null, '  '));
+    } catch (err) {
+      this._appendWarning(`[FABRIC:CLI] could not write STATE: ${err && err.message ? err.message : err}`);
+    }
+  }
+
+  /**
+   * Keep a document that arrived whole (verified transfer or document
+   * exchange) in the library and on disk.
+   * @private
+   * @param {string} documentId
+   * @param {Buffer} buffer
+   */
+  _storeDocument (documentId, buffer) {
+    const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || '');
+    this.documents[documentId] = buf;
+    this._state.content.documents[documentId] = buf.toString('hex');
+    if (this.node && typeof this.node._storeReceivedDocument === 'function') {
+      this.node._storeReceivedDocument(documentId, buf);
+    } else {
+      this._syncDocumentToPeer(documentId, buf.toString('utf8'));
+    }
+    this._persistPeerState();
+  }
+
   async _handleSourceLog (msg) {
     this._appendMessage(msg);
   }
@@ -1263,7 +1435,8 @@ class CLI extends FabricShell {
 
   /**
    * Apply a headless {@link CliDocumentExchange} result to the Blessed log.
-   * @param {{ ok: boolean, error?: string, message?: string }} result
+   * @param {Object} result
+   * @param {boolean} result.ok `false` logs `error`; `true` logs `message` when one is set
    */
   _applyExchangeResult (result) {
     if (!result) return;
@@ -1295,6 +1468,14 @@ class CLI extends FabricShell {
     const opts = {};
     if (maxSatsArg != null && /^\d+$/.test(String(maxSatsArg))) {
       opts.maxSats = Number(maxSatsArg);
+    }
+    // A document some peer lists for exchange (free or priced) is fetched the
+    // way /buy fetches it: one protocol, each chunk checked as it arrives.
+    const listed = this.documentExchange && typeof this.documentExchange.exchangeListings === 'function'
+      ? this.documentExchange.exchangeListings(documentId, directedPeer || 'auto')
+      : [];
+    if (listed.length) {
+      return this._applyExchangeResult(this.documentExchange.buy(documentId, directedPeer || 'auto', opts.maxSats != null ? opts.maxSats : null));
     }
     const ok = this.node.requestDocument(documentId, directedPeer, opts);
     if (!ok) {
@@ -1330,6 +1511,22 @@ class CLI extends FabricShell {
 
   async _handleConfirmCommand (params) {
     this._applyExchangeResult(await this.documentExchange.confirm(params[1], params[2]));
+  }
+
+  async _handleStorageCommitCommand (params) {
+    this._applyExchangeResult(this.documentExchange.storageCommit(params));
+  }
+
+  async _handleStorageChallengeCommand (params) {
+    this._applyExchangeResult(this.documentExchange.storageChallenge(params));
+  }
+
+  async _handleStorageRespondCommand (params) {
+    this._applyExchangeResult(this.documentExchange.storageRespond(params));
+  }
+
+  async _handleStorageSweepCommand (params) {
+    this._applyExchangeResult(this.documentExchange.storageSweep(params));
   }
 
   /**
@@ -1432,16 +1629,15 @@ class CLI extends FabricShell {
       case 'CollectionSnapshot':
         break;
       default:
-        if (this.settings.debug || Number(this.settings.verbosity) >= 3) {
-          this._appendMessage(`Bitcoin service emitted message: ${JSON.stringify(message)}`);
+        if (this.settings.debug || Number(this.settings.verbosity) >= 4) {
+          this._appendDebug(`Bitcoin service emitted message: ${JSON.stringify(message)}`);
         }
         break;
     }
   }
 
   async _handleBitcoinLog (log) {
-    if (!this.settings.debug && Number(this.settings.verbosity) < 3) return;
-    this._appendMessage(`[SERVICES:BITCOIN] ${log}`);
+    this._appendDebug(`[SERVICES:BITCOIN] ${log}`);
   }
 
   async _handleBitcoinCommit (_commit) {
@@ -1453,15 +1649,27 @@ class CLI extends FabricShell {
       this._state.content.bitcoin.best = sync.best;
       this.commit();
     }
-    if (this.settings.debug || Number(this.settings.verbosity) >= 3) {
-      this._appendMessage(`Bitcoin service emitted sync: ${JSON.stringify(sync)}`);
+    if (this.settings.debug || Number(this.settings.verbosity) >= 4) {
+      this._appendDebug(`Bitcoin service emitted sync: ${JSON.stringify(sync)}`);
     }
+  }
+
+  /**
+   * Remember the chain height for the Peer's `tipHeight`. The latest report wins, so a reorg
+   * can lower it.
+   * @param {number|string} height
+   * @private
+   */
+  _noteBitcoinTip (height) {
+    const tip = Math.floor(Number(height));
+    if (Number.isFinite(tip) && tip > 0) this._bitcoinTip = tip;
   }
 
   async _handleBitcoinBlock (_block) {
     // Wallet ingest is handled by `this.wallet.trust(this.bitcoin)`.
     this._syncChainDisplay();
     if (_block && _block.height != null) {
+      this._noteBitcoinTip(_block.height);
       await this._checkRefundMaturity(_block.height);
     }
   }
@@ -1501,61 +1709,24 @@ class CLI extends FabricShell {
   }
 
   async _handleWalletHtlcClaim (ev) {
-    if (!ev || !ev.preimageHex) return;
-    const session = ev.settlementId
-      ? findSession(this.purchaseSessions, ev.settlementId)
-      : null;
-    const documentId = (session && session.documentId) ||
-      (ev.documentId) ||
-      null;
-    // Prefer settlement match; else try any awaiting_key session with this payment hash.
-    let target = session;
-    if (!target && ev.paymentHashHex) {
-      for (const row of this.purchaseSessions.values()) {
-        if (row && row.contentHashHex === ev.paymentHashHex &&
-            (row.status === 'awaiting_key' || row.status === 'delivery_pending')) {
-          target = row;
-          break;
-        }
-      }
-    }
-    if (!target) {
-      if (documentId && this.node) {
-        const opened = this.node.openSealedDeliveryWithPreimage(documentId, ev.preimageHex);
-        if (opened.ok) {
-          this._appendMessage(`Opened ${documentId} from wallet claim watch (${ev.txid}).`);
-        }
-      }
-      return;
-    }
-    if (target.status === 'complete') return;
-    target.claimTxid = ev.txid || target.claimTxid;
-    if (!this.node) return;
-    const opened = this.node.openSealedDeliveryWithPreimage(target.documentId, ev.preimageHex);
-    if (opened.ok) {
-      target.status = 'complete';
-      target.openedFrom = 'wallet_claim_watch';
-      this._appendMessage(
-        `Auto-opened ${target.documentId} from on-chain claim ${ev.txid} (wallet watch).`
-      );
-    } else if (opened.error && /no pending sealed delivery/i.test(opened.error)) {
-      target.claimTxid = ev.txid;
-      this._appendMessage(
-        `Claim preimage stored for ${target.settlementId}; awaiting sealed ciphertext then retry open.`
-      );
-      target.pendingClaimPreimageHex = ev.preimageHex;
-    } else {
-      this._appendWarning(`Wallet claim open failed: ${opened.error}`);
-    }
+    if (!ev || !ev.settlementId) return;
+    const session = findSession(this.purchaseSessions, ev.settlementId);
+    if (!session) return;
+    // The seller claimed: record it. The claim preimage opens nothing (sealed
+    // documents are delivered only inside a document exchange).
+    session.claimTxid = ev.txid || session.claimTxid;
+    this._appendMessage(`HTLC claim observed for ${session.settlementId}: ${ev.txid}`);
   }
 
   async _handleWalletHtlcRefund (ev) {
     if (!ev || !ev.settlementId) return;
     const session = findSession(this.purchaseSessions, ev.settlementId);
-    if (!session || session.status === 'complete') return;
-    session.status = 'refunded';
+    if (!session || session.status === 'complete' || session.status === 'refunded') return;
     session.refundTxid = ev.txid || session.refundTxid;
-    this._appendMessage(`HTLC refund observed for ${session.settlementId}: ${ev.txid}`);
+    // Seen in a block: it confirmed. Seen in the mempool: `refunding` until
+    // /refund finds it confirmed (or rebuilds one that was dropped or replaced).
+    session.status = ev.height != null ? 'refunded' : 'refunding';
+    this._appendMessage(`HTLC refund observed for ${session.settlementId}: ${ev.txid}${ev.height != null ? ` (block ${ev.height})` : ' (unconfirmed)'}`);
   }
 
   /**
@@ -1569,7 +1740,7 @@ class CLI extends FabricShell {
       if (!session || session.status === 'complete' || session.status === 'refunded') continue;
       const lock = session.htlc && session.htlc.refundLocktimeHeight;
       if (!Number.isFinite(Number(lock))) continue;
-      if (refundLocktimeMature(tip, lock) && !session.refundMatureNotified) {
+      if (Htlc.refundMature(tip, lock) && !session.refundMatureNotified) {
         session.refundMatureNotified = true;
         this._appendMessage(
           `Refund locktime mature for ${session.settlementId} (tip=${tip} ≥ ${lock}). ` +
@@ -1591,24 +1762,21 @@ class CLI extends FabricShell {
     this._appendWarning(msg);
   }
 
-  async _handleBitcoinReady (bitcoin) {
-    this._appendMessage(`Bitcoin ready: ${JSON.stringify(bitcoin)}`);
-    this._appendMessage(`Immediately updating header displays...`);
-    // Immediately update displays when Bitcoin becomes ready
+  async _handleBitcoinReady (_bitcoin) {
+    const height = this.bitcoin && Number(this.bitcoin.height);
+    const where = Number.isFinite(height) ? ` at height ${height}` : '';
+    this._appendMessage(`Bitcoin ready${where}`);
     try {
       await this._syncChainDisplay();
       await this._syncBalance();
-      this._appendMessage(`Header displays updated successfully.`);
     } catch (exception) {
       this._appendError(`Failed to update displays: ${exception.message}`);
     }
   }
 
   async _handleConnectionOpen (msg) {
-    this._appendMessage(`Node emitted "connections:open" event: ${JSON.stringify(msg)}`);
+    const address = (msg && (msg.address || msg.name)) || 'peer';
 
-    // Reset reconnection attempts for this address
-    const address = msg.address || msg.name;
     if (this.reconnectTimers[address]) {
       clearTimeout(this.reconnectTimers[address]);
       delete this.reconnectTimers[address];
@@ -1616,16 +1784,17 @@ class CLI extends FabricShell {
 
     delete this.reconnectAttempts[address];
 
-    // Mark peer as connected
+    let line = `Connected ${address}`;
     for (const id in this.peers) {
       const peer = this.peers[id];
       if (peer.address === address) {
+        if (peer.status === 'disconnected') line = `Reconnected ${address}`;
         peer.status = 'connected';
         delete peer.disconnectedAt;
-        this._appendMessage(`Peer ${address} successfully reconnected`);
         break;
       }
     }
+    this._appendMessage(line);
 
     await this._handleConnection(msg);
 
@@ -1634,22 +1803,33 @@ class CLI extends FabricShell {
   }
 
   async _handleConnectionClose (msg) {
-    this._appendMessage(`Node emitted "connections:close" event: ${JSON.stringify(msg, null, '  ')}`);
+    const address = (msg && (msg.address || msg.name)) || 'peer';
+    if (!this._takeDialOutcome(address)) {
+      let reason = null;
+      if (this._pendingHandshakeTimeout) {
+        this._pendingHandshakeTimeout = false;
+        reason = 'handshake timeout';
+      } else if (this._pendingDialReason) {
+        reason = this._pendingDialReason;
+        this._pendingDialReason = null;
+      }
+      const failed = reason === 'connection refused' || reason === 'timeout';
+      const line = failed
+        ? `Could not connect to ${address} (${reason})`
+        : (reason ? `Disconnected ${address} (${reason})` : `Disconnected ${address}`);
+      if (failed || reason) this._appendWarning(line);
+      else this._appendMessage(line);
+    }
 
-    // Mark peers as disconnected instead of deleting them
     for (const id in this.peers) {
       const peer = this.peers[id];
       if (peer.address === msg.name) {
-        this._appendMessage(`Address matches. Marking peer as disconnected.`);
         peer.status = 'disconnected';
         peer.disconnectedAt = Date.now();
-
-        // Start reconnection process
         this._scheduleReconnect(msg.name);
       }
     }
 
-    // Remove connections but keep peer records
     for (const id in this.connections) {
       const connections = this.connections[id];
       if (connections.address === msg.address) {
@@ -1683,7 +1863,7 @@ class CLI extends FabricShell {
     const attempt = this.reconnectAttempts[address];
     const delay = Math.min(baseDelay * Math.pow(2, attempt - 1), maxDelay);
 
-    this._appendMessage(`Scheduling reconnection to ${address} in ${delay/1000}s (attempt ${attempt})`);
+    this._appendDebug(`Scheduling reconnection to ${address} in ${delay/1000}s (attempt ${attempt})`);
 
     this.reconnectTimers[address] = setTimeout(() => {
       this._attemptReconnect(address);
@@ -1691,7 +1871,7 @@ class CLI extends FabricShell {
   }
 
   _attemptReconnect (address) {
-    this._appendMessage(`Attempting to reconnect to ${address}`);
+    this._appendDebug(`Attempting to reconnect to ${address}`);
 
     // Mark peer as connecting
     for (const id in this.peers) {
@@ -1774,7 +1954,12 @@ class CLI extends FabricShell {
   }
 
   async _handleLightningReady (lightning) {
-    this._appendMessage(`[SERVICES:LIGHTNING] ready: ${JSON.stringify(lightning, null, '  ')}`);
+    const node = lightning && (
+      lightning.node ||
+      (lightning.object && lightning.object.node)
+    );
+    const alias = node && node.alias != null ? String(node.alias).trim() : '';
+    this._appendMessage(alias ? `Lightning ready (${alias})` : 'Lightning ready');
   }
 
   async _handleLightningSync (sync) {
@@ -1880,9 +2065,9 @@ class CLI extends FabricShell {
   }
 
   async _handlePeerFileReceive (ev) {
-    // Indexed frames are handled via documentReceived / documentBlobRejected / awaiting_key.
+    // Indexed frames are handled via documentReceived / documentBlobRejected.
     if (ev && (ev.status === 'need_more' || ev.status === 'complete' ||
-        ev.status === 'reject' || ev.status === 'awaiting_key')) {
+        ev.status === 'reject')) {
       if (ev.status === 'need_more') {
         this._appendMessage(
           `Receiving ${ev.documentId}: blob ${ev.received}/${ev.total} verified…`
@@ -1893,49 +2078,6 @@ class CLI extends FabricShell {
     this._appendMessage('Received file frame (awaiting verification).');
   }
 
-  async _handlePeerDocumentCiphertextReceived (ev) {
-    if (!ev || !ev.documentId) return;
-    for (const session of this.purchaseSessions.values()) {
-      if (session && session.documentId === ev.documentId &&
-          (session.status === 'delivery_pending' || session.status === 'confirmed')) {
-        session.status = 'awaiting_key';
-      }
-      if (session && session.documentId === ev.documentId && session.pendingClaimPreimageHex && this.node) {
-        const opened = this.node.openSealedDeliveryWithPreimage(
-          session.documentId,
-          session.pendingClaimPreimageHex
-        );
-        if (opened.ok) {
-          session.status = 'complete';
-          session.openedFrom = 'wallet_claim_watch';
-          delete session.pendingClaimPreimageHex;
-          this._appendMessage(
-            `Opened ${session.documentId} with stored claim preimage after ciphertext arrived.`
-          );
-        }
-      }
-    }
-    this._appendMessage(
-      `Verified sealed ciphertext for ${ev.documentId} (${ev.buffer && ev.buffer.length} bytes). Awaiting content key…`
-    );
-  }
-
-  async _handlePeerDocumentAwaitingKey (ev) {
-    if (!ev || !ev.documentId) return;
-    this._appendMessage(`Document ${ev.documentId} ciphertext complete — awaiting content-key reveal.`);
-  }
-
-  async _handlePeerDocumentOpened (ev) {
-    if (!ev || !ev.documentId || !ev.buffer) return;
-    for (const session of this.purchaseSessions.values()) {
-      if (session && session.documentId === ev.documentId &&
-          (session.status === 'awaiting_key' || session.status === 'delivery_pending')) {
-        session.status = 'complete';
-      }
-    }
-    await this._handlePeerDocumentReceived(Object.assign({}, ev, { opened: true }));
-  }
-
   async _handlePeerDocumentReceived (ev) {
     if (!ev || !ev.documentId || !ev.buffer) return;
     if (!ev.verified) {
@@ -1943,15 +2085,12 @@ class CLI extends FabricShell {
     }
     const name = ev.documentId;
     const buf = ev.buffer;
-    this.documents[name] = buf;
-    this._state.content.documents[name] = buf.toString('hex');
-    this._syncDocumentToPeer(name, buf.toString('utf8'));
+    this._storeDocument(name, buf);
     const from = (ev.origin && ev.origin.name) || 'peer';
     this._appendMessage(
       `Verified document ${name} (${buf.length} bytes) from ${from}` +
-      (ev.opened ? ' (opened with content key)' : '') +
       (ev.merkleRootHex ? ` merkle=${ev.merkleRootHex.slice(0, 16)}…` : '') +
-      (ev.legacy ? ' (legacy single frame)' : '') +
+      (ev.unindexed ? ' (single unindexed frame)' : '') +
       ' — stored in local inventory.'
     );
   }
@@ -1994,12 +2133,76 @@ class CLI extends FabricShell {
     this._appendError(`[NODE] ${message}`);
   }
 
+  _noteDialOutcome (address) {
+    if (!address) return;
+    if (!this._dialOutcomes) this._dialOutcomes = new Set();
+    this._dialOutcomes.add(String(address));
+  }
+
+  _hasDialOutcome (address) {
+    return !!(address && this._dialOutcomes && this._dialOutcomes.has(String(address)));
+  }
+
+  _takeDialOutcome (address) {
+    if (!this._hasDialOutcome(address)) return false;
+    this._dialOutcomes.delete(String(address));
+    return true;
+  }
+
+  _startupPeerLine (text) {
+    const refused = text.match(/^Suppressing transient outbound socket error \(([^)]+)\) from _connect\(\) to (\S+)\.$/);
+    if (refused) {
+      const address = refused[2];
+      if (this._hasDialOutcome(address)) return false;
+      this._noteDialOutcome(address);
+      const reason = refused[1] === 'ECONNREFUSED' ? 'connection refused' : refused[1];
+      return `Could not connect to ${address} (${reason})`;
+    }
+    if (/^Suppressing transient/.test(text)) {
+      const code = text.match(/\(([^)]+)\)/);
+      this._pendingDialReason = code && code[1] === 'ECONNREFUSED' ? 'connection refused' : (code ? code[1] : 'error');
+      return false;
+    }
+
+    const connectTimeout = text.match(/^Socket timeout: connect (\S+) after /);
+    if (connectTimeout) {
+      if (this._hasDialOutcome(connectTimeout[1])) return false;
+      this._noteDialOutcome(connectTimeout[1]);
+      return `Could not connect to ${connectTimeout[1]} (timeout)`;
+    }
+    if (/^Socket error:/.test(text) && /Socket timeout:/.test(text)) return false;
+
+    const handshake = noiseHandshakeTimeout(text);
+    if (handshake) {
+      const address = handshake.address;
+      if (address) {
+        if (this._hasDialOutcome(address)) return false;
+        this._noteDialOutcome(address);
+        return `Disconnected ${address} (handshake timeout)`;
+      }
+      this._pendingHandshakeTimeout = true;
+      return false;
+    }
+
+    if (/^Networking enabled\./.test(text)) return false;
+    return null;
+  }
+
   async _handlePeerWarning (message) {
-    this._appendWarning(`[NODE] ${message}`);
+    const text = String(message);
+    const line = this._startupPeerLine(text);
+    if (line === false) return this._appendDebug(`[NODE] ${text}`);
+    if (line) return this._appendWarning(line);
+    return this._appendWarning(`[NODE] ${text}`);
   }
 
   async _handlePeerLog (message) {
-    this._appendMessage(`[NODE] ${message}`);
+    const text = String(message);
+    const listen = text.match(/^Now listening on (\S+)/);
+    if (listen) return this._appendMessage(`Listening on ${listen[1]}`);
+    if (/^\[FABRIC:PEER\] Port \d+ was busy/.test(text)) return this._appendWarning(`[NODE] ${text}`);
+    if (text === 'Peer stopping...' || text === 'Peer stopped!') return this._appendMessage(`[NODE] ${text}`);
+    return this._appendDebug(`[NODE] ${text}`);
   }
 
   async _handlePeerChanges (changes) {
@@ -2156,9 +2359,18 @@ class CLI extends FabricShell {
   }
 
   _sendToAllServices (message) {
-    for (const [name, _service] of Object.entries(this.services)) {
-      if (this.settings.services.includes(name)) {
-        service._send(message);
+    for (const [name, service] of Object.entries(this.services)) {
+      if (!this.settings.services.includes(name)) continue;
+      if (!service || typeof service._send !== 'function') continue;
+      try {
+        const result = service._send(message);
+        if (result && typeof result.then === 'function') {
+          void result.catch((error) => {
+            this._appendError(`Service "${name}" could not send message: ${error.message || error}`);
+          });
+        }
+      } catch (error) {
+        this._appendError(`Service "${name}" could not send message: ${error.message || error}`);
       }
     }
   }
@@ -2179,10 +2391,10 @@ class CLI extends FabricShell {
     } else if (head === 'wallet' && sub === 'unlock') {
       self.history.push('/wallet unlock ***');
     } else {
-      self.history.push(data.input);
+      self.history.push(CLI.redactHistoryInput(data.input));
     }
 
-    // Mesh shoutbox: first-class UTF-8 P2P_CHAT_MESSAGE (Hub UI + GoonCitizen).
+    // Mesh shoutbox: first-class UTF-8 P2P_CHAT_MESSAGE.
     if (!self._processInput(data.input)) {
       const text = String(content);
       let message = Message.fromVector(['P2P_CHAT_MESSAGE', text]);
@@ -2266,47 +2478,6 @@ class CLI extends FabricShell {
     this.node.relayFrom(this.node.id, message);
 
     return false;
-  }
-
-  /**
-   * Operator: send `P2P_FLUSH_CHAIN` to Fabric peers whose registry score is strictly greater than
-   * {@link Peer#settings.flushChainMinTrustedScore} (default 800). Peers only honor inbound flush when the
-   * sender's pubkey is listed in {@link Peer#settings.flushChainAuthorizedPubkeys} (configure in Fabric settings JSON).
-   */
-  _handleFlushChainCli (params) {
-    const hex = params[1];
-    if (!hex || !/^[0-9a-fA-F]{64}$/.test(String(hex).trim())) {
-      return this._appendError('Usage: flushchain <snapshotBlockHash-hex-64> [label] — sends P2P_FLUSH_CHAIN to peers with score > flushChainMinTrustedScore; receivers must list authorized signer pubkeys (flushChainAuthorizedPubkeys).');
-    }
-    const snapshotBlockHash = String(hex).trim().toLowerCase();
-    const label = params[2] ? String(params[2]) : undefined;
-    const network = (this.settings.bitcoin && this.settings.bitcoin.network) || this.settings.network;
-    const body = { snapshotBlockHash, network };
-    if (label) body.label = label;
-    const n = this.node.sendFlushChainToTrustedPeers(body);
-    this._appendMessage(`FLUSH_CHAIN sent to ${n} trusted peer connection(s) (score > ${this.node.settings.flushChainMinTrustedScore}).`);
-    return false;
-  }
-
-  async _handlePeerFlushChain (payload) {
-    const object = payload && payload.object;
-    if (!object || !object.snapshotBlockHash) return;
-    if (!this.settings.bitcoin || !this.settings.bitcoin.enable || !this.bitcoin) {
-      return this._appendWarning('[FLUSH_CHAIN] Bitcoin service disabled; not rewinding chain.');
-    }
-    const localNet = this.settings.bitcoin.network || this.settings.network;
-    if (object.network && localNet && object.network !== localNet) {
-      if (this.settings.debug) {
-        this._appendDebug(`[FLUSH_CHAIN] skipped: message network ${object.network} !== local ${localNet}`);
-      }
-      return;
-    }
-    try {
-      const r = await this.bitcoin.flushChainToSnapshot(object.snapshotBlockHash);
-      this._appendMessage(`[FLUSH_CHAIN] bitcoind rewound to snapshot: ${JSON.stringify(r)}`);
-    } catch (err) {
-      this._appendError(`[FLUSH_CHAIN] ${err.message || err}`);
-    }
   }
 
   async spend (to, amount) {
@@ -2670,8 +2841,8 @@ class CLI extends FabricShell {
       const info = await this.bitcoin.getAddressInfo(address);
       const chain = info.chain_stats || {};
       const mempool = info.mempool_stats || {};
-      const funded = (chain.funded_txo_sum || 0) / 1e8;
-      const spent = (chain.spent_txo_sum || 0) / 1e8;
+      const funded = (chain.funded_txo_sum || 0) / SATS_PER_BTC;
+      const spent = (chain.spent_txo_sum || 0) / SATS_PER_BTC;
       const balance = funded - spent;
       const txCount = chain.tx_count != null ? chain.tx_count : 0;
       const lines = [
@@ -2741,11 +2912,12 @@ class CLI extends FabricShell {
       default:
         this._appendMessage(`{bold}Available Services{/bold}: ${JSON.stringify(list, null, '  ')}`);
         break;
-      case 'state':
+      case 'state': {
         const state = this.services[params[2]].state;
         this._appendMessage(`{bold}${params[2]}{/bold}: ${JSON.stringify(state, null, '  ')}`);
 
         break;
+      }
     }
   }
 
@@ -2827,7 +2999,8 @@ class CLI extends FabricShell {
   }
 
   _handleSettingsRequest () {
-    this._appendMessage(`Local Settings: ${JSON.stringify(this.settings, null, '  ')}`);
+    // Settings hold the seed, xprv, passphrase, and RPC passwords: never print them.
+    this._appendMessage(`Local Settings: ${stringifyRedacted(this.settings, '  ')}`);
   }
 
   _handleHelpRequest (params) {
@@ -2852,9 +3025,8 @@ class CLI extends FabricShell {
           `  /publish <id> <rateSats> - Gossip document (+ optional sat ask)\n` +
           `  /inventory [peer] [btc] - Local catalog, or request a peer's inventory\n` +
           `  /offers [id]   - Ranked sale offers (price/latency/score)\n` +
-          `  /buy <id> [seller|auto] [sats] - Open L1 purchase session\n` +
-          `  /confirm <settlementId> <txid> - Verify pay + request delivery\n` +
-          `  /claimwatch <id> [claimTxid] - Open sealed doc from on-chain claim preimage\n` +
+          `  /buy <id> [seller|auto] [maxSats] - Fetch a listed document by exchange (free or paid)\n` +
+          `  /confirm <settlementId> <txid> - Verify an exchange (or legacy) payment\n` +
           `  /refunds [filter] - List outstanding / failed / mature refunds\n` +
           `  /refund <id> [addr] [feeSats] - Buyer refund after HTLC locktime\n` +
           `  /request <id> [peer] [maxSats] - Ask for a document (seller /approve)\n` +
@@ -2877,7 +3049,7 @@ class CLI extends FabricShell {
 
   _processInput (input) {
     if (input.charAt(0) === '/') {
-      const parts = input.substring(1).split(' ');
+      const parts = commandTokens(input);
 
       if (this.commands[parts[0]]) {
         this.commands[parts[0]].apply(this, [ parts ]);
@@ -2996,6 +3168,7 @@ class CLI extends FabricShell {
       // Update height immediately when available
       try {
         const height = await this.bitcoin._makeRPCRequest('getblockcount');
+        this._noteBitcoinTip(height);
         if (this.elements && this.elements['heightValue']) {
           this.elements['heightValue'].setContent(`${height}`);
           if (this.elements['progressStatus']) {
@@ -3368,15 +3541,16 @@ class CLI extends FabricShell {
     });
 
     this.on('identity', async function _registerActor (identity) {
-      if (this.settings.services.includes(name)) {
-        self._appendMessage(`Registering actor on service "${name}": ${JSON.stringify(identity)}`);
+      if (!(self.settings.services && self.settings.services.includes(name))) return;
 
-        try {
-          const registration = await this.services[name]._registerActor(identity);
-          self._appendMessage(`Registered Actor: ${JSON.stringify(registration, null, '  ')}`);
-        } catch (exception) {
-          self._appendError(`Error from service "${name}" during _registerActor: ${exception}`);
-        }
+      try {
+        const registration = await self.services[name]._registerActor(identity);
+        const id = registration && registration.id != null
+          ? String(registration.id)
+          : (identity && identity.id != null ? String(identity.id) : '');
+        self._appendDebug(`Registered actor on "${name}"${id ? `: ${id}` : ''}`);
+      } catch (exception) {
+        self._appendError(`Error from service "${name}" during _registerActor: ${exception}`);
       }
     });
   }
@@ -4146,4 +4320,39 @@ class CLI extends FabricShell {
   }
 }
 
+/**
+ * History text for a submitted line. Private-key arguments on `/challenge`
+ * and `/respond` are replaced so Up-arrow recall cannot restore them.
+ * @param {string} raw
+ * @returns {string}
+ */
+function commandTokens (raw) {
+  const text = String(raw || '').trim();
+  const body = text.charAt(0) === '/' ? text.substring(1) : text;
+  return body.split(/\s+/).filter((part) => part.length > 0);
+}
+
+function redactHistoryInput (raw) {
+  const text = String(raw || '');
+  const slash = text.charAt(0) === '/' ? '/' : '';
+  const tokens = commandTokens(text);
+  const head = String(tokens[0] || '').replace(/^\//, '').toLowerCase();
+  if (head === 'challenge' && tokens.length >= 4) {
+    tokens[3] = '***';
+    return slash + tokens.join(' ');
+  }
+  if (head === 'respond' && tokens.length >= 3) {
+    tokens[2] = '***';
+    return slash + tokens.join(' ');
+  }
+  return text;
+}
+
+CLI.redactHistoryInput = redactHistoryInput;
+
+CLI.loadLocalSettings = loadLocalSettings;
+CLI.oxfordJoin = oxfordJoin;
+
 module.exports = CLI;
+
+CLI.contracts = cliContracts;

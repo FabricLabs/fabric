@@ -1,9 +1,9 @@
 'use strict';
 
 const assert = require('assert');
-const Statechain = require('../functions/sidechainState');
-const contractStatechains = require('../functions/contractStatechains');
-const local = require('../functions/contractSidechainLocal');
+const Statechain = require('../types/chain').sidechain;
+const contractStatechains = require('../types/contract').sidechain;
+const local = require('../types/contract').sidechain.local;
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -48,7 +48,7 @@ describe('@fabric/core/functions/contractSidechainLocal', function () {
     const pub = local.publishContent(root, id, { hello: 1 }, { name: 'Group' });
     assert.strictEqual(pub.state.clock, 1);
     assert.strictEqual(pub.head.stateDigest, Statechain.stateDigest(pub.state));
-    const patches = local.patchesForNamespaceHead({}, id, pub.head);
+    const patches = Statechain.patchesForNamespaceHead({}, id, pub.head);
     assert.strictEqual(patches[0].path, '/namespaces');
   });
 });

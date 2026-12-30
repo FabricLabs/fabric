@@ -11,6 +11,7 @@ There is a lot to cover when building decentralized applications on Fabric, so g
 - [Message types](#message-types-typesmessage)
 - [Architecture](#architecture)
 - [Storage](#storage-typesstore)
+- [Moving `functions/` into Types](#moving-functions-into-types)
 - [Reference links](#reference-links)
 - [Production & release](#production--release)
 - [Core types (reference)](#core-types-reference)
@@ -22,8 +23,8 @@ Read **[VISION.md](VISION.md)** first for what Fabric is building, how **`@fabri
 ## Quick Start
 See also [`QUICKSTART.md`][quickstart-guide] for up-to-date instructions.
 
-0. `nvm use 24.15.0` (install [`nvm`][nvm-official] if needed; matches `.nvmrc` / `package.json` engines)
-0b. Ensure **npm 12+** (`npm -v`). Node 24.15.0 may ship npm 11.x — upgrade with `npm install -g npm@12` (or newer) before installing. **`@fabric/core` keeps npm’s default `allow-git=none`** (no git deps). Only downstream packages that install Fabric from GitHub (Hub / `@fabric/http` / app peers) should set **`.npmrc` `allow-git=all`** for nested commit-SHA fetches — do not add that opt-in here.
+0. `nvm use 26.15.1` (install [`nvm`][nvm-official] if needed; matches `.nvmrc` / `package.json` engines)
+0b. Ensure **npm 12+** (`npm -v`). Node 26.15.1 ships npm 11.x — upgrade with `npm install -g npm@12` (or newer) before installing. **`@fabric/core` keeps npm’s default `allow-git=none`** (no git deps). Only downstream packages that install Fabric from GitHub (Hub / `@fabric/http` / app peers) should set **`.npmrc` `allow-git=all`** for nested commit-SHA fetches — do not add that opt-in here.
 1. From a clone of this repo: `npm install` (or `npm install -g @fabric/core` to put `fabric` on your `PATH`).
 2. (optional) `fabric setup` to view / generate / backup / restore the local master key (`~/.fabric/wallet.json` is password-sealed JSON by default; TTY opens a lightweight TUI with unlock / lock / idle timeout)
 3. (optional) `fabric keygen` to generate a new master key without saving to disk (ephemeral)
@@ -37,13 +38,13 @@ Working from a **git checkout** (not the global package) is best when you are ch
 | `types/` | ES6 **classes** — `Actor`, `Peer`, `Service`, `Store`, `Message`, etc. CommonJS (`require`) throughout. Cross-package homes: **[Types & services layering](#types--services-layering-suite)**. |
 | `services/` | Long-running **integrations** (Bitcoin RPC, Lightning stubs, ZMQ, …) built on `Service`. |
 | `contracts/` | Language snippets, traces, and tooling (e.g. type dependency graph). |
-| `scripts/` | CLI entrypoints, doc helpers (`list-jsdoc-type-files.js`, `remove-legacy-types.sh`). **`functions/fabricMessageCollection.js`** collects / replays AMP `FabricMessageCollection` documents (`functions/fabricMessageCollection.js`). |
+| `scripts/` | CLI entrypoints, doc helpers (`list-jsdoc-type-files.js`, `remove-legacy-types.sh`). |
 | `tests/` | Mocha suites; run with `npm test`. |
 | `settings/` | Default and environment-specific config; `settings/deprecations.js` holds legacy aliases. |
 | `assets/` | **Generated** browser bundles; rebuild with `npm run build` after type changes. |
 
 ## Development workflow
-- **Node:** engines field in `package.json` is authoritative (currently Node 24.15.x).
+- **Node:** engines field in `package.json` is authoritative (currently Node 26.15.1).
 - **Unit tests:** `npm test` — runs Mocha recursively under `tests/`.
 - **Lint:** `npm run lint` / `npm run lint:fix` (Semistandard).
 - **API reference:** `npm run make:api` writes `API.md` from JSDoc (see `scripts/list-jsdoc-type-files.js` for which `types/*.js` files are included).
@@ -61,7 +62,7 @@ Use this repo as a **library** or run the **`fabric`** CLI in environments you c
 
 | Step | Where |
 |------|--------|
-| Node **24.15.0** (see `.nvmrc`), `npm ci`, **`npm run ci`** | [`docs/PRODUCTION.md`](docs/PRODUCTION.md) |
+| Node **26.15.1** (see `.nvmrc`), `npm ci`, **`npm run ci`** | [`docs/PRODUCTION.md`](docs/PRODUCTION.md) |
 | Public leaf API + scoped RC claim | [`PUBLIC_API.md`](PUBLIC_API.md) |
 | Completion / privacy / security matrix | [`docs/PRODUCTION.md`](docs/PRODUCTION.md), [`PRIVACY.md`](PRIVACY.md), [`SECURITY.md`](SECURITY.md), [`AUDIT.md`](AUDIT.md) |
 | Version tag, changelog, Hub & fabric-http bumps | [`docs/PRODUCTION.md`](docs/PRODUCTION.md) (§ Release checklist) |
@@ -75,7 +76,7 @@ These live under `types/*.js` (CommonJS). The **`Fabric`** facade (`types/fabric
 
 **Beacon** (`types/beacon`): L1-tied epoch chain sealing `sidechain` / `contracts` digests (Hub re-exports as `contracts/beacon.js`).
 
-**Sidechain document** (`functions/sidechainState` + `documentRegistrySidechain`): logical `sidechain/STATE` + journal/snapshots/tip restore. Wire updates use typed `SIDECHAIN_STATE_PATCH` fields; RFC6902 JSON is an `@fabric/http` edge transform. See [docs/DISTRIBUTED_EXECUTION.md](docs/DISTRIBUTED_EXECUTION.md). Network-wide field map + Program: [docs/NETWORK_STATE_PROGRAM.md](docs/NETWORK_STATE_PROGRAM.md); wire diagram [`contracts/protocol.dot`](contracts/protocol.dot).
+**Sidechain** (`Chain` of `Block`s, JSON via `document()`, Bitcoin via `toBitcoin()`): logical transitions fold into `sidechain/STATE` as a JSON encoding, with journal/snapshots/tip restore on `Chain.sidechain`. Wire updates use typed `SIDECHAIN_STATE_PATCH` fields; RFC6902 JSON is an `@fabric/http` edge transform. See [docs/DISTRIBUTED_EXECUTION.md](docs/DISTRIBUTED_EXECUTION.md). Network-wide field map + Program: [docs/NETWORK_STATE_PROGRAM.md](docs/NETWORK_STATE_PROGRAM.md); wire diagram [`contracts/protocol.dot`](contracts/protocol.dot).
 
 | Type | Role |
 |------|------|
@@ -310,7 +311,7 @@ console.log('Signature (hex):', signature.toString('hex'));
 
 **`Store`** is the long-term Level-backed storage primitive. Pass an optional **`Codec`** (`types/codec`) in settings to encrypt values at rest; Level uses a `buffer` wire format with Fabric encrypt/decrypt.
 
-Use **`Store.encryptedSettings(settings)`** / **`Store.openEncrypted(settings)`** for defaults that match the former `types/keystore.js` (path `./stores/keystore`, `Codec` from `{ key, mode, version }` / `FABRIC_SEED`). Use additional plain **`Store`** instances for caches or indexes (no codec).
+Use **`Store.encryptedSettings(settings)`** / **`Store.openEncrypted(settings)`** for defaults that match the former `types/keystore.js` (path `./stores/keystore`). The `Codec` key comes from `settings.key` (a `Key` or Key settings), else `settings.seed` / `FABRIC_SEED` (mnemonic, hex seed, or xprv); with none of these it throws, unless `ephemeral: true` asks for a throwaway in-memory key. Values are `Key#encrypt` output (AES-256-GCM, `fgcm1:` prefix). `Store#_setEncrypted` refuses to write without a codec. Use additional plain **`Store`** instances for caches or indexes (no codec).
 
 **`FabricShell`** (browser/CLI shell) is **`types/service.js`** **`Service.FabricShell`**: it wires `Store.openEncrypted`, peer, machine, tips/stash stores, and resources. **`CLI`** extends **`FabricShell`**.
 
@@ -323,11 +324,23 @@ Other **`Store`** subclasses add domain behavior — for example **`Datastore`**
 - Removed standalone modules (unused or superseded): **`aggregator`**, **`consensus`**, **`mempool`**, **`swap`**, **`value`**, **`walker`**. See **`scripts/remove-legacy-types.sh`**.
 - Removed **`types/stash.js`** (legacy `Vector` + localforage); use **`Store`** or app-specific caches instead.
 
+### Moving `functions/` into Types
+Core's `functions/` helpers are folding into the Types that own them. The rules:
+
+- **The Type exposes the helper**, as statics or a static namespace (`Witness.MuSig2`). A helper that already has a `functions/<name>.js` module keeps its code there and the Type requires it (`Key.BIP32` is `functions/bip32`); a new implementation may live in a module beside the Type (`types/wallet/bip86.js`, like `types/bitcoin/`). One module per helper, never a copy plus a re-export.
+- **Code that moved into a Type file** is required from that Type. The old `functions/<name>.js` path is deleted. Per-module `.d.ts` stubs are not shipped; `types/fabric.d.ts` is the package types entry.
+- **Do not leave a re-export.** `./functions/*` exports the files that still live there. A helper that moved onto a Type is imported from that Type.
+- **Unreleased helpers move without a shim.** A `functions/` module added since the last published release has no installed users, so it moves into its Type and the old path is deleted (as `functions/delegation` was).
+- **`Peer` is already over 8,000 lines.** Peer-bound helpers go to smaller homes where they fit (`Message`, `Session`); the rest become `Peer` statics backed by modules in `types/peer/`.
+- **Leaves stay leaves:** `bytes`, `fabricCanonicalJson`, `wireJson`, `_sortKeys`, `truncateMiddle`, `json`, `fabricNativeAccel` (the native loader), `sipa/*` (vendored), and `passport` (its own spec). `oxfordJoin` and `loadLocalSettings` live on `CLI`. Bech32 codec and Fabric payment strings live on `Bech32`. BIP-125, BIP-67, and BIP-371 live on `Policy`. `Key.BIP49` is the nested-SegWit payment helper. Setup's wallet library is the statics on `types/setup`. Bolt12 string and decode helpers are `Lightning.Bolt12` and `Lightning.Bolt12Semantics`. Opcode registry and allow-list are `Machine` statics. Execution-run digests and the program manifest are `Program` statics. Beacon contract genesis is on `Beacon`. Wallet load is `Key.loadIdentityFromWalletFile`. Home env and the Hub admin token are statics on `Environment` (`types/environment/home.js`).
+- **Each step ends with** `npm run ci` green, `npm run check:downstream` passing, and `PUBLIC_API.md` and the CHANGELOG updated.
+
 ## Reference links
 | Link | Description |
 |------|-------------|
 | [QUICKSTART.md][quickstart-guide] | Install and first commands |
 | [docs/CONTRACTS.md](docs/CONTRACTS.md) | Contracts as interfaces; Hub registry (Hub publishes first) |
+| [docs/FEDERATED_SETTLEMENT.md](docs/FEDERATED_SETTLEMENT.md) | Two-way peg, destination lock, privacy / instruments tracks |
 | [docs/CLI.md](docs/CLI.md) | Terminal `/contracts`, refunds, verbosity |
 | [AGENTS.md](AGENTS.md) | Agent services, lifecycle, workers |
 | [SECURITY.md](SECURITY.md) | Disclosure process, release hygiene |
@@ -369,7 +382,7 @@ Canonical map of `types/` and `services/` across **`@fabric/core`**, **`@fabric/
 | Last reviewed | 2026-08-15 |
 | Trees scanned | `types/` + `services/` (Passport: `src/types/`, `src/background/`, `src/crypto/`, `src/utils/`) |
 | Local checkouts | `~/fabric-clean`, `~/fabric-http`, `~/hub.fabric.pub`, `~/fabric-browser-extension`, `~/star-citizen-live` (`~/goon.vc` insight only) |
-| Crypto lift | IdentityCrossSign + identity Schnorr + verify live in `@fabric/core/functions/*` (follow-up after [#183](https://github.com/FabricLabs/fabric/pull/183) merge). HTTP / Hub re-export those leaves; GoonCitizen keeps a browser-safe local copy for the dashboard bundle. |
+| Crypto lift | Delegation frames and identity Schnorr live in `@fabric/core` (`types/delegation`, `functions/fabricIdentitySchnorr`). HTTP / Hub / GoonCitizen / Passport use them directly. |
 | Core `npm test` | 2026-08-14: gossip-network `verifiedPubkey` expect fixed; remaining work is identity lift + OUTSTANDING queue (not this suite fail). |
 
 ---
@@ -427,7 +440,7 @@ Core never `require`s `@fabric/http` or `@fabric/hub`.
 ### Success pattern
 Shared *behavior* that is not a protocol class belongs in **`@fabric/http/functions/*`** (browser-safe when possible) or **`@fabric/core/functions/*`** (crypto / AMP / contract). Downstream packages **re-export** the same function object.
 
-Hub already guards this with `tests/liftedApis.exports.test.js` (allowlist, `httpSharedMode`, device-link Origin helpers, oracle attestation, pubkey, chat normalize). GoonCitizen does the same for several http helpers (`functions/httpSharedMode.js`, `fabricSiteLoginVerify.js`, `fabricDeviceLinkProtocol.js`, …).
+Hub already guards this with `tests/liftedApis.exports.test.js` (allowlist, `httpSharedMode`, device-link Origin helpers, oracle attestation, pubkey, chat normalize). GoonCitizen does the same for several http helpers (`functions/httpSharedMode.js`, `passportRelyingParty.js`, `fabricDeviceLinkProtocol.js`, …).
 
 **Do this:**
 ```js
@@ -452,7 +465,7 @@ module.exports = require('@fabric/http/functions/httpSharedMode');
 | **Router** | core `types/router.js` (chat `!commands`) | http `types/router.js` (path-to-regexp) | name only | rename if touching |
 | **Remote** | core `types/remote.js` (base WS) | http `types/remote.js` **extends** core | healthy subclass | keep |
 | **Resource** | core `types/resource.js` (Store) | http `types/resource.js` **extends** Fabric.Resource | healthy subclass | keep |
-| **Component** | core `types/component.js` (jade stub, broken `super`) | http `types/component.js` (real custom element) | core dead | delete/ignore core stub; UI lives in http |
+| **Component** | core `types/component.js` (dead stub, broken `super`) | http `types/component.js` (real custom element) | core dead | delete/ignore core stub; UI lives in http |
 | **Hub** | **hub** `services/hub.js` (~14k LOC Service) | http `types/hub.js` (Oracle + Express toy) | **naming trap** | deprecate/rename http (`LegacyHttpHub`); never merge |
 | **Queue** | core `types/queue.js` | Hub `types/queue.js` (richer, unused at runtime) | stale fork | Hub runtime uses core Worker; delete or re-export core |
 | **Worker** | core `types/worker.js` | Hub `types/worker.js` | stale fork | hub.js requires **core** Worker |
@@ -467,9 +480,9 @@ module.exports = require('@fabric/http/functions/httpSharedMode');
 #### `@fabric/core` — `types/` (protocol spine)
 **Keep as the public spine** (aligns with PRODUCTION_MARCH + `types/fabric.js` statics): `Actor`, `Service` (+ `FabricShell`), `Store`, `Peer` (+ `Peer.Swarm`), `Message`, `Key`, `Identity`, `Chain`, `Block`, `Contract`, `Federation`, `Collection`, `Resource`, `State`, `Machine`, `Program`, `Circuit`, `Wallet`, `Worker`, `Remote`, `Hash256`, `Entity` (+ `Transition`), `Tree`, `Beacon`, `Filesystem`.
 
-**Services (keep):** `services/bitcoin.js`, `services/lightning.js`. Others (`zmq`, `redis`, `mqtt`, `text`/`txt`, `exchange`, `local`, `turntable`) are integrations — do not reimplement in Hub or GoonCitizen.
+**Services (keep):** `services/bitcoin.js`, `services/lightning.js`. Others (`zmq`, `redis`, `mqtt`, `text`/`txt`, `exchange`, `local`) are integrations — do not reimplement in Hub or GoonCitizen.
 
-**Message collections:** `functions/fabricMessageCollection.js` is the share/replay helper for ordered AMP hex (journals, Discord packs, catch-up). GoonCitizen re-exports it; do not fork a second JSON-as-canonical log. Hub `messages/*.json` stays an activity log.
+**Message collections:** `Block.messages` (`types/block/messages.js`) is the share/replay helper for ordered AMP hex (journals, Discord packs, catch-up). A block carries that log the way it carries Bitcoin transactions: `addMessage`, `messages`, `toMessageCollection`. A `FabricMessageCollection` document's `root` and `merkleRoot` are stored on the block's `data`, so the block id commits to them. `collectionTipId` is the parent for the next frame in that log. Hub `messages/*.json` stays an activity log. **Document lists:** `functions/documentList.js` is the shared compact catalog (`DocumentList`). Apps keep their own pack names and share gates.
 
 **Core stubs / low-value leaves** (do not copy downstream): `types/component.js`, `types/network.js`, `types/observer.js`, `types/transaction.js`. Class-count work: PRODUCTION_MARCH (`Scribe` is already a deprecation alias).
 
@@ -505,8 +518,8 @@ No top-level `types/` or `services/`. Treat as a **client** of core Key/Message 
 | `src/types/key.ts` | **Do not grow.** Incomplete elliptic Key; `toBech32()` is a stub. Target: `@fabric/core/types/key`. |
 | `src/types/identity.ts` | UI `IIdentity` / chain allowlist — not core Identity. Keep local. |
 | `src/background/encryptedDatastore.ts` | chrome.storage AES-GCM — parallel to `Store.openEncrypted`, not a merge candidate. |
-| `src/utils/identityCrossSign.ts` | **Re-export** of `@fabric/core/functions/identityCrossSign`. |
-| `src/utils/fabricSiteLoginSign.ts`, `fabricDeviceLinkSign.ts` | Clients of http — keep as clients. |
+| `src/background/delegation.ts` | A core `Delegation` (`@fabric/core/types/delegation`) on the encrypted datastore — no protocol code of its own. |
+| `src/utils/fabricSiteMessage.ts` | Client of http — keep as a client. |
 | `src/fabric/bitcoinService.ts` | Hub HTTP Bitcoin client — keep. |
 
 #### GoonCitizen — application
@@ -530,8 +543,8 @@ Payoff vs risk for *sharing* an API. Implement only with owner go-ahead; small P
 
 | Rank | Slice | Home | Payoff | Risk | Notes |
 |------|-------|------|--------|------|-------|
-| 1 | **IdentityCrossSign** (+ revoke) canonical strings + Schnorr verify | **core** `functions/identityCrossSign` + `identityCrossSignVerify` + `fabricIdentitySchnorr` | High | Low | **Implemented locally 2026-08-14; not in [#183](https://github.com/FabricLabs/fabric/pull/183).** Downstream re-exports already exist. Pin/link core before those CI jobs. Site-login HTTP stays in http. |
-| 2 | **Site-login + device-link** | **http** (already) | High | Low–med | GC/Passport/Hub must wrap http; do not fork verify. Possession-proof redeem is the security outstanding, not a new type. |
+| 1 | **Delegation** (pairing, grants, requests; replaced IdentityCrossSign and device-link) | **core** `types/delegation` ([docs/DELEGATION.md](docs/DELEGATION.md)) | High | Low | Every participant builds a `Delegation` on its own key and store; do not fork frame code. |
+| 2 | **Passport + delegation transport** | **http** (`passportHttp`, `fabricDelegationHttp`, `fabricDelegationMailbox`, `fabricDelegate`) | High | Low–med | GC/Passport/Hub must wrap http; do not fork verify. |
 | 3 | **Passport Key → core Key** | **core** Key | High (crypto) | Med | Drop elliptic class; keep `IKey` UI state in Passport. |
 | 4 | **Retire Hub Queue/Worker forks** | **core** | Med | Low | Runtime already uses core Worker. |
 | 5 | **httpSharedMode** | **http** (already) | Med | Low | Hub + GC re-export; keep the test that they are the same function. |
@@ -612,7 +625,7 @@ Not a ship list. Owner go-ahead still required. Detail for Core also lives in [O
 - Existing OUTSTANDING items: type-tree keep/remove, `messageHex` laziness, `contractId` → `contractIdentifier`, genesis journal cap, blinded-execution scaffold, third-party review of peer/HTLC.
 
 #### Follow-up Core PR (new files)
-Identity leaves (`functions/identityCrossSign.js`, `fabricIdentitySchnorr.js`, `identityCrossSignVerify.js`) and tests in `tests/fabric.identity.js` are already on #185. Pin or `npm link` core in http / Hub / Passport / GoonCitizen. Sidecar `.d.ts` files were dropped for the GitHub 150-file review cap.
+`functions/fabricIdentitySchnorr.js` and its tests in `tests/fabric.identity.js` are already on #185; the IdentityCrossSign leaves were since replaced by delegation (`types/delegation.js`). Pin or `npm link` core in http / Hub / Passport / GoonCitizen. Sidecar `.d.ts` files were dropped for the GitHub 150-file review cap.
 
 #### Pending tests (not failures)
 - 3× Lightning `_makeRPCRequest` (JSON-RPC line-delimited / error / timeout) — skipped unit stubs.

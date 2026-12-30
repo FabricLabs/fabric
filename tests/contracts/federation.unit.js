@@ -27,8 +27,8 @@ const {
   verifyProposalVote,
   applyGroupChangeAction,
   foldProposals
-} = require('../../functions/groupChangeGovernance');
-const { pubkeyXOnly } = require('../../functions/groupChatSeal');
+} = require('../../types/federation').governance;
+const { pubkeyXOnly } = require('../../types/key');
 
 describe('@fabric/core groupChangeGovernance', function () {
   it('signs and verifies a proposal vote (canonical application string)', function () {

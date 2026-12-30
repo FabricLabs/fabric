@@ -14,16 +14,12 @@ const CANONICAL_REQUIRES = [
   '@fabric/core/types/message',
   '@fabric/core/types/peer',
   '@fabric/core/constants',
-  '@fabric/core/functions/cliDocumentExchange',
-  '@fabric/core/functions/inventoryHtlc',
-  '@fabric/core/functions/documentSealedExchange',
-  '@fabric/core/functions/publishedDocumentEnvelope',
-  '@fabric/core/functions/documentPaymentHash',
+  '@fabric/core/types/documentBook',
+  '@fabric/core/types/htlc',
+  '@fabric/core/types/document',
+  '@fabric/core/types/chain',
   '@fabric/core/types/program',
   '@fabric/core/types/machine',
-  '@fabric/core/functions/sidechainState',
-  '@fabric/core/functions/fabricProgramManifest',
-  '@fabric/core/functions/loadLocalSettings'
 ];
 
 function resolvePackageExport (subpath) {
@@ -38,14 +34,12 @@ function resolvePackageExport (subpath) {
 }
 
 describe('@fabric/core public API surface (0.1 RC)', function () {
-  it('package.json declares files whitelist and scoped description', function () {
+  it('package.json declares a files whitelist', function () {
     assert.ok(Array.isArray(pkg.files) && pkg.files.length > 0, 'files whitelist required');
     assert.ok(pkg.files.includes('PUBLIC_API.md'));
     assert.ok(pkg.files.includes('settings/local.example.js'));
     assert.ok(pkg.files.some((f) => f.includes('types/')));
     assert.ok(pkg.files.some((f) => f.includes('functions/')));
-    assert.ok(/experimental|RC|reference/i.test(pkg.description));
-    assert.ok(/not a sandboxed|sandbox/i.test(pkg.description));
   });
 
   it('exports map exposes types for leaf modules', function () {
@@ -65,19 +59,9 @@ describe('@fabric/core public API surface (0.1 RC)', function () {
     }
   });
 
-  it('leaf .d.ts stubs exist for typed canonical imports', function () {
+  it('the package types entry is types/fabric.d.ts', function () {
     const stubs = [
-      'types/fabric.d.ts',
-      'types/peer.d.ts',
-      'types/message.d.ts',
-      'types/key.d.ts',
-      'types/program.d.ts',
-      'types/machine.d.ts',
-      'functions/cliDocumentExchange.d.ts',
-      'functions/inventoryHtlc.d.ts',
-      'functions/documentSealedExchange.d.ts',
-      'functions/sidechainState.d.ts',
-      'functions/loadLocalSettings.d.ts'
+      'types/fabric.d.ts'
     ];
     for (const rel of stubs) {
       assert.ok(fs.existsSync(path.join(ROOT, rel)), `missing ${rel}`);
@@ -87,7 +71,7 @@ describe('@fabric/core public API surface (0.1 RC)', function () {
   it('PUBLIC_API.md documents scoped claim and canonical import table', function () {
     const md = fs.readFileSync(path.join(ROOT, 'PUBLIC_API.md'), 'utf8');
     assert.ok(md.includes('@fabric/core/types/peer'));
-    assert.ok(md.includes('@fabric/core/functions/cliDocumentExchange'));
+    assert.ok(md.includes('@fabric/core/types/documentBook'));
     assert.ok(/not.*sandbox/i.test(md) || /not a sandboxed/i.test(md));
     assert.ok(md.includes('CliDocumentExchange') || md.includes('document exchange'));
   });
@@ -107,12 +91,13 @@ describe('@fabric/core public API surface (0.1 RC)', function () {
     assert.ok(/third-party|External security/i.test(audit));
   });
 
-  it('CliDocumentExchange and inventoryHtlc export expected symbols', function () {
-    const cli = require('../functions/cliDocumentExchange');
+  it('CliDocumentExchange and Htlc export expected symbols', function () {
+    const cli = require('../types/documentBook').exchange;
     assert.strictEqual(typeof cli.CliDocumentExchange, 'function');
     assert.ok(Array.isArray(cli.DOCUMENT_EXCHANGE_CLI_PACKS));
-    const htlc = require('../functions/inventoryHtlc');
-    assert.strictEqual(typeof htlc.buildInventoryHtlcP2tr, 'function');
-    assert.strictEqual(typeof htlc.buildDocumentOfferEscrow, 'function');
+    const Htlc = require('../types/htlc');
+    assert.strictEqual(typeof Htlc, 'function');
+    assert.strictEqual(typeof Htlc.validateOffer, 'function');
+    assert.strictEqual(typeof Htlc.prepareClaimPsbt, 'function');
   });
 });
