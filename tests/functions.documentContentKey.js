@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const documentContentKey = require('../functions/documentSealedExchange');
+const documentContentKey = require('../types/document');
 
 describe('functions/documentSealedExchange (content key)', function () {
   it('seal and open round-trip', function () {
@@ -14,13 +14,6 @@ describe('functions/documentSealedExchange (content key)', function () {
     assert.strictEqual(
       documentContentKey.paymentHashHexFromKey(sealed.key).length,
       64
-    );
-  });
-
-  it('contentKeyStorePath is stable', function () {
-    assert.strictEqual(
-      documentContentKey.contentKeyStorePath('abc'),
-      'documents/abc.content-key'
     );
   });
 });

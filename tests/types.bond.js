@@ -784,4 +784,30 @@ describe('DocumentBook#ingestFraudProof', function () {
     assert.strictEqual(book.providerStats('seller-a').penalties, 1);
     assert.strictEqual(book.ingestFraudProof({ type: 'FraudProof', kind: 'wrong-bytes', artifacts: {} }).ok, false);
   });
+
+  it('gossips the offender and the penalty transaction without the content preimage', () => {
+    const DocumentBook = require('../types/documentBook');
+    const priv = crypto.randomBytes(32);
+    const pub = Buffer.from(secp256k1.getPublicKey(priv, true)).toString('hex');
+    const rootHex = 'ee'.repeat(32);
+    const book = new DocumentBook();
+    book.ingestInventoryResponse({ origin: 'seller-a', signerPubkeyHex: pub, items: [{ documentId: 'd', blobHashHex: 'aa'.repeat(32), rateSats: 1 }] });
+    const preimage = crypto.randomBytes(32);
+    const paymentHashHex = crypto.createHash('sha256').update(preimage).digest('hex');
+    const offer = Witness.signArtifact({ type: 'DocumentOffer', documentId: 'd', merkleRootHex: rootHex, blobIndex: 0, blobHashHex: 'aa'.repeat(32), paymentHashHex }, priv);
+    const Message = require('../types/message');
+    const Key = require('../types/key');
+    const garbage = Buffer.from('ff', 'hex');
+    const frameHex = Message.fromVector(['P2P_FILE_SEND', JSON.stringify({ name: 'd', body: garbage.toString('base64'), blobIndex: 0, blobTotal: 1, blobHashHex: crypto.createHash('sha256').update(garbage).digest('hex'), merkleRootHex: rootHex, paymentHashHex })]).signWithKey(new Key({ private: priv.toString('hex') })).toBuffer().toString('hex');
+    const proof = new FraudProof({ kind: 'wrong-bytes', artifacts: { offer, claim: { preimageHex: preimage.toString('hex') }, delivery: { frameHex } } }).toBody();
+    const penaltyTxHex = '00'.repeat(32);
+    assert.strictEqual(book.gossipPenalty(proof, {}, '').ok, false);
+    const gossip = book.gossipPenalty(JSON.parse(JSON.stringify(proof)), {}, penaltyTxHex);
+    assert.strictEqual(gossip.ok, true);
+    assert.strictEqual(gossip.announcement.type, 'PenaltyGossip');
+    assert.strictEqual(gossip.announcement.penaltyTxHex, penaltyTxHex);
+    assert.strictEqual(gossip.announcement.offender, gossip.offender);
+    assert.ok(!JSON.stringify(gossip.announcement).includes(preimage.toString('hex')));
+    assert.deepStrictEqual(gossip.penalized, ['seller-a']);
+  });
 });

@@ -2,7 +2,7 @@
 
 const assert = require('assert');
 const Key = require('../types/key');
-const bfs = require('../functions/beaconFederationSigning');
+const bfs = require('../types/beacon');
 const SIGNING_TAGS = require('../types/key').TAGS;
 
 describe('@fabric/core/functions/beaconFederationSigning', function () {

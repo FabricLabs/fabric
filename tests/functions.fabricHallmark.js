@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const fh = require('../functions/fabricHallmark');
+const fh = require('../types/hallmark');
 
 describe('@fabric/core/functions/fabricHallmark', function () {
   const tip = 'ab'.repeat(32);

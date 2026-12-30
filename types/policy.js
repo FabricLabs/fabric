@@ -38,6 +38,7 @@ const { payments, networks, script, Psbt } = bitcoin;
 const psbtutils = require('bitcoinjs-lib/src/psbt/psbtutils');
 const { toBuffer } = require('../functions/bytes');
 const { aggregateXonly } = require('../functions/musig2');
+const { isMainnetNetwork } = require('../constants');
 const Program = require('./program');
 
 /**
@@ -460,8 +461,9 @@ function resolveKeyList (keysRef, keySets, publisher) {
  * @param {string} [opts.publisher] soft-tier key when softMode=publisher
  * @param {number} [opts.csvBlocks=144] degradation window (BIP68 relative)
  * @param {string} [opts.network]
- * @param {string} [opts.softMode='publisher'] `publisher` | `reduced`
- * @param {number} [opts.softThreshold] when softMode=reduced (default ceil(k/2))
+ * @param {string} [opts.softMode] `publisher` or `reduced` (default `reduced` on mainnet, `publisher` elsewhere)
+ * @param {number} [opts.softThreshold] when softMode=reduced (default k on mainnet, ceil(k/2) elsewhere)
+ * @param {boolean} [opts.allowPublisherSoftTier] accept a publisher-only soft tier on mainnet
  * @param {object} [opts.hashlock] optional L1 hashlock leaf (`commitmentHex` / `runCommitmentHex`)
  * @param {object[]} [opts.extraLeaves] additional composable leaves (script / spend / hashlock)
  * @param {string} [opts.internalKeyMode] `musig2` (default when n≥2) | `nums` (legacy script-path-only).
@@ -489,12 +491,28 @@ function synthesizeDefaultLadder (opts = {}) {
   }
   if (!publisher) throw new Error('synthesizeDefaultLadder requires publisher');
 
-  const softMode = String(opts.softMode || 'publisher').toLowerCase();
+  // CSV is relative to each coin, so the soft tier can spend every coin
+  // `csvBlocks` after it confirms. On mainnet the default keeps the full
+  // threshold there, and a publisher-only tier (one key for k-of-n coins)
+  // must be asked for by name.
+  // Judge by the chain the address is built for: any name that
+  // `networkForFabricName` maps to Bitcoin mainnet (an alias such as
+  // `test`, or an unknown name) gets the mainnet rule.
+  const mainnet = isMainnetNetwork(network) || networkForFabricName(network) === networks.bitcoin;
+  const softMode = String(opts.softMode || (mainnet ? 'reduced' : 'publisher')).toLowerCase();
+  const reducedSoft = softMode === 'reduced' || softMode === 'threshold';
+  if (mainnet && !reducedSoft && threshold > 1 && opts.allowPublisherSoftTier !== true) {
+    throw new Error(
+      `synthesizeDefaultLadder: mainnet refuses a publisher-only soft tier for a ${threshold}-of-${sorted.length} vault ` +
+      '(use softMode "reduced", or pass allowPublisherSoftTier: true to accept one-key recovery)'
+    );
+  }
   let softTier;
-  if (softMode === 'reduced' || softMode === 'threshold') {
+  if (reducedSoft) {
+    const defaultSoftThreshold = mainnet ? threshold : Math.max(1, Math.ceil(threshold / 2));
     const softThr = Math.max(
       1,
-      Math.floor(Number(opts.softThreshold) || Math.max(1, Math.ceil(threshold / 2)))
+      Math.floor(Number(opts.softThreshold) || defaultSoftThreshold)
     );
     if (softThr > sorted.length) {
       throw new Error(`softThreshold ${softThr} exceeds unique key count ${sorted.length}`);
@@ -827,9 +845,17 @@ function normalizeHashlockSpec (raw) {
   const id = raw.id != null && String(raw.id).trim()
     ? String(raw.id).trim().slice(0, 128)
     : 'hashlock';
+  let preimageBytes = null;
+  if (raw.preimageBytes != null) {
+    preimageBytes = Number(raw.preimageBytes);
+    if (!Number.isInteger(preimageBytes) || preimageBytes < 1 || preimageBytes > 520) {
+      throw new Error('hashlock.preimageBytes must be an integer from 1 to 520');
+    }
+  }
   return {
     commitmentHex,
     pubkeyHex,
+    preimageBytes,
     after: normalizeLock(raw.after),
     id
   };
@@ -890,9 +916,13 @@ function normalizeExtraLeafSpecs (list) {
 
 /**
  * Hashlock tapscript: SHA256(preimage) == commitment [+ optional CHECKSIG].
+ * With `preimageBytes` the leaf first requires a preimage of exactly that
+ * length (`OP_SIZE <n> OP_EQUALVERIFY`), as payment HTLCs do (32 bytes) so the
+ * same hash can never be claimed with a preimage another system rejects.
  * @param {Object} opts
  * @param {string} opts.commitmentHex
  * @param {(string|null)} [opts.pubkeyHex]
+ * @param {(number|null)} [opts.preimageBytes]
  * @returns {Buffer}
  * @private
  */
@@ -902,11 +932,19 @@ function buildHashlockTapscript (opts = {}) {
     throw new Error('buildHashlockTapscript: commitmentHex must be 32-byte hex');
   }
   const commitment = Buffer.from(commitmentHex, 'hex');
+  const preimageBytes = opts.preimageBytes != null ? Number(opts.preimageBytes) : null;
+  if (preimageBytes != null && (!Number.isInteger(preimageBytes) || preimageBytes < 1 || preimageBytes > 520)) {
+    throw new Error('buildHashlockTapscript: preimageBytes must be an integer from 1 to 520');
+  }
+  const sizeCheck = preimageBytes != null
+    ? [script.OPS.OP_SIZE, script.number.encode(preimageBytes), script.OPS.OP_EQUALVERIFY]
+    : [];
   if (opts.pubkeyHex) {
     const pk = Buffer.from(String(opts.pubkeyHex).trim().toLowerCase(), 'hex');
     const x = toXOnly(pk);
     if (!x) throw new Error('buildHashlockTapscript: invalid pubkeyHex');
     return script.compile([
+      ...sizeCheck,
       script.OPS.OP_SHA256,
       commitment,
       script.OPS.OP_EQUALVERIFY,
@@ -915,6 +953,7 @@ function buildHashlockTapscript (opts = {}) {
     ]);
   }
   return script.compile([
+    ...sizeCheck,
     script.OPS.OP_SHA256,
     commitment,
     script.OPS.OP_EQUAL
@@ -940,10 +979,12 @@ function buildHashlockLeaf (opts = {}) {
     until: null,
     commitmentHex: spec.commitmentHex,
     pubkeyHex: spec.pubkeyHex,
+    preimageBytes: spec.preimageBytes,
     witnessShape: spec.pubkeyHex ? 'preimage+sig' : 'preimage',
     meta: {
       commitmentHex: spec.commitmentHex,
-      pubkeyHex: spec.pubkeyHex
+      pubkeyHex: spec.pubkeyHex,
+      preimageBytes: spec.preimageBytes
     }
   };
 }
@@ -1044,6 +1085,11 @@ function normalizeLeaf (raw = {}) {
   const kind = String((raw && raw.kind) || 'script').toLowerCase();
   if (kind === 'hashlock') {
     if (raw.commitmentHex || raw.runCommitmentHex || raw.paymentHashHex) {
+      // A public view keeps the size check in `meta`: rebuild it too.
+      const metaBytes = raw.meta && raw.meta.preimageBytes;
+      if (raw.preimageBytes == null && metaBytes != null) {
+        return buildHashlockLeaf(Object.assign({}, raw, { preimageBytes: metaBytes }));
+      }
       return buildHashlockLeaf(raw);
     }
     // Rehydrate from compiled hex (wallet UI round-trip).
@@ -1085,6 +1131,7 @@ function leafPublicView (l) {
     keys: l.keys,
     commitmentHex: l.commitmentHex || (l.meta && l.meta.commitmentHex) || null,
     pubkeyHex: l.pubkeyHex || (l.meta && l.meta.pubkeyHex) || null,
+    preimageBytes: l.preimageBytes != null ? l.preimageBytes : ((l.meta && l.meta.preimageBytes) != null ? l.meta.preimageBytes : null),
     witnessShape: l.witnessShape || null,
     meta: l.meta || null
   };
@@ -1638,6 +1685,7 @@ function prepareHashlockWithdrawalPsbt (opts = {}) {
           after: l.after,
           commitmentHex: l.commitmentHex,
           pubkeyHex: l.pubkeyHex,
+          preimageBytes: l.preimageBytes,
           witnessShape: l.witnessShape,
           meta: l.meta
         });
@@ -1691,8 +1739,8 @@ function prepareHashlockWithdrawalPsbt (opts = {}) {
     address: vaultAddress,
     leaves: publicLeaves || leaves.map(leafPublicView),
     signingNotes: witnessShape === 'preimage+sig'
-      ? 'Witness: <schnorr_sig> <preimage32> <script> <controlBlock>. Sign then finalizeHashlockPsbt.'
-      : 'Witness: <preimage32> <script> <controlBlock>. Call finalizeHashlockPsbt with preimage (no co-signer).'
+      ? 'Witness: [schnorr_sig] [preimage32] [script] [controlBlock]. Sign then finalizeHashlockPsbt.'
+      : 'Witness: [preimage32] [script] [controlBlock]. Call finalizeHashlockPsbt with preimage (no co-signer).'
   };
 }
 
@@ -1894,6 +1942,7 @@ function buildFederationVaultFromPolicy (opts = {}) {
       csvBlocks: csvBlocks != null ? csvBlocks : DEFAULT_CSV_BLOCKS,
       softMode,
       softThreshold,
+      allowPublisherSoftTier: opts.allowPublisherSoftTier === true,
       internalKeyMode
     }));
     const t0 = built.leaves.find((l) => l.kind === 'spend' && (l.id === 't0-authority' || l.id === 't0-federation'))
@@ -1901,6 +1950,10 @@ function buildFederationVaultFromPolicy (opts = {}) {
     const soft = built.policy && built.policy.tiers
       ? built.policy.tiers.find((t) => t.id === 't1-soft' || t.id === 't1-publisher')
       : null;
+    // Report the tier actually built (the mainnet default differs from the argument).
+    const builtSoftMode = pks.length > 1
+      ? ((soft && soft.threshold === 1 && Array.isArray(soft.keys) && soft.keys.length === 1) ? 'publisher' : 'reduced')
+      : (softMode && String(softMode).toLowerCase() === 'reduced' ? 'reduced' : 'publisher');
     return {
       address: built.address,
       // Alias aligned with ARC / tracked summaries.
@@ -1912,9 +1965,7 @@ function buildFederationVaultFromPolicy (opts = {}) {
       validators: pks.map((b) => b.toString('hex')),
       validatorsSortedHex: pks.map((b) => b.toString('hex')),
       publisher: String(publisher || pks[0].toString('hex')).toLowerCase(),
-      softMode: softMode
-        ? (String(softMode).toLowerCase() === 'reduced' ? 'reduced' : 'publisher')
-        : 'publisher',
+      softMode: builtSoftMode,
       internalPubkeyHex: built.internalPubkeyHex,
       depositMaturityBlocks: csvBlocks != null ? Number(csvBlocks) : DEFAULT_CSV_BLOCKS,
       csvBlocks: soft && soft.after && soft.after.blocks != null
@@ -1929,9 +1980,11 @@ function buildFederationVaultFromPolicy (opts = {}) {
         csvBlocks: soft && soft.after && soft.after.blocks != null
           ? Number(soft.after.blocks)
           : (csvBlocks != null ? Number(csvBlocks) : DEFAULT_CSV_BLOCKS),
-        softMode: softMode
-          ? (String(softMode).toLowerCase() === 'reduced' ? 'reduced' : 'publisher')
-          : 'publisher',
+        softMode: builtSoftMode,
+        // Keep the opt-in so the summary rebuilds the same vault.
+        ...(opts.allowPublisherSoftTier === true && builtSoftMode === 'publisher' && thr > 1
+          ? { allowPublisherSoftTier: true }
+          : {}),
         network,
         internalKeyMode: built.internalPubkeyHex === TAPROOT_INTERNAL_NUMS.toString('hex')
           ? 'nums'

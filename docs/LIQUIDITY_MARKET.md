@@ -96,8 +96,12 @@ taker                                   maker
 `abort` is allowed only before L1 moves. Illegal transitions throw. `fund`
 records the escrow before it sends and runs at most once; once the send
 returns the swap is `l1Funded` (refundable after the lock) even if no funding
-notice could be built. A Bitcoin adapter's `fundAddress` must reject only when
-nothing was sent.
+notice could be built. A send that fails without `error.notSent` may still have
+moved the coins (an RPC timeout), so the swap stays started: calling `fund` again
+asks the adapter's `findFunding` first, resumes from a send it finds, and sends
+again only when the wallet shows none. An adapter
+without `findFunding` must reject only when nothing was sent. `observeSpend`
+records a claim or refund only with `{ confirmations: 1 }` or more.
 `toJSON({ includeSecrets })` / `fromJSON` persist a swap (the preimage is
 written only with `includeSecrets`).
 
@@ -143,7 +147,8 @@ invoiceExpiresAt + marginSeconds ≤ now + (refundLockHeight − tip) × seconds
 | Bitcoin adapter | Returns |
 |-----------------|---------|
 | `getTipHeight()` | height |
-| `fundAddress(address, sats)` | `{ txid, txHex }` (or `{ txid, vout }`); rejects only when nothing was sent, so `txHex` may be null when the lookup after the send fails |
+| `fundAddress(address, sats)` | `{ txid, txHex }` (or `{ txid, vout }`); `txHex` may be null when the lookup after the send fails. Set `error.notSent = true` on a rejection known to have sent nothing |
+| `findFunding(address, sats)` | optional: `{ txid, txHex? }` for a wallet send to the address, or `null` when the wallet has none; rejects when it cannot tell |
 | `getTransaction(txid)` | `{ txHex, confirmations }` or `null` |
 | `broadcast(txHex)` | txid |
 | `getNewAddress()` | address |

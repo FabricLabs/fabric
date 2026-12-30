@@ -17,7 +17,7 @@ const {
   requiresBinding,
   validateBinding
 } = require('../types/program');
-const { buildExecutionRunOutput } = require('../functions/executionRunBridge');
+const { buildExecutionRunOutput } = require('../types/program');
 const {
   observePayment,
   applyPaymentObservation

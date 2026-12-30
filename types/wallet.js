@@ -1247,7 +1247,7 @@ class Wallet extends Service {
   }
 
   /**
-   * Generate {@link Script} for reclaiming funds commited to a {@link Swap}.
+   * Generate {@link Script} for reclaiming funds committed to a {@link Swap}.
    * @param {*} redeemScript
    */
   async _getRefundInputScript (redeemScript) {
@@ -1515,7 +1515,7 @@ class Wallet extends Service {
   }
 
   static purchaseContentHashHex (documentId, parsed) {
-    return require('../functions/documentPaymentHash').purchaseContentHashHex(documentId, parsed);
+    return require('./document').resolveContentHash.purchaseContentHashHex(documentId, parsed);
   }
 
   /**
@@ -1524,7 +1524,7 @@ class Wallet extends Service {
    * @returns {{ contentHashHex: string, binding: string }}
    */
   static resolveDocumentContentHashHex (opts) {
-    return require('../functions/documentPaymentHash').resolveDocumentContentHashHex(opts);
+    return require('./document').resolveContentHash.resolveDocumentContentHashHex(opts);
   }
 }
 

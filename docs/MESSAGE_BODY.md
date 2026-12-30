@@ -65,8 +65,7 @@ names** in a schema registered for that wire type.
 
 API: `types/message.js` body codec helpers (`Message.encodeBody` /
 `Message.decodeBody` / `Message.getBodySchema`), and `Message.fromFields` /
-`message.toFields()`. Compatibility re-export:
-`require('@fabric/core/functions/messageBodyCodec')` (same helpers).
+`message.toFields()`.
 
 ## JSON belongs in `@fabric/http`
 
@@ -160,7 +159,7 @@ the mapping cannot drift:
 
 | Opcode | Keys with their own field |
 |--------|---------------------------|
-| `P2P_SESSION_OFFER` | `type`, `actor.{id, pubkey, parentPubkey, parentXpub, parentSignature}`, `object.challenge`, `object.maxFrameBytes` (`u32`) |
+| `P2P_SESSION_OFFER` | `type`, `actor.{id, pubkey, parentPubkey, parentXpub, parentSignature}` (`parentXpub` is always `null`; older peers sent it, so it still decodes), `object.challenge`, `object.maxFrameBytes` (`u32`); `object.noiseBinding` `{ local, remote }` (64-hex Noise statics) rides in `extra` |
 | `P2P_SESSION_OPEN` | the same `type` and `actor` keys, `object.{initiator, counterparty, solution}`, `object.maxFrameBytes` |
 | `P2P_INVENTORY_REQUEST` | `kind`, `created`, `offerBtc`, `maxSats`, `buyerRefundPublicKey`, `blobHashHex`, `merkleRootHex`, `inventoryRelayTtl`, `htlcLocktimeBlocks`, `htlcAmountSats` |
 | `P2P_INVENTORY_RESPONSE` | `kind`, `created`, `inventoryId`, `page`, `pages`, `items` (JSON, key order kept) |
@@ -224,12 +223,11 @@ Since 2026-11-05 every frame `Peer` originates uses a field layout:
 | `DOCUMENT_BLOB_QUOTE` | 1001 | `documentId`, `merkleRootHex`, `blobIndex`, `blobHashHex`, `keyHashHex`, `paymentHashHex`, `wrappedKeyHex`, `amountSats`, `expiresAt`, `routeId` |
 | `DOCUMENT_BLOB_BATCH` | 1002 | `documentId`, `merkleRootHex`, `start`, `end`, `paymentHashHex`, `amountSats`, `expiresAt`, `blobs` (JSON key wraps), `routeId` |
 
-The three `DOCUMENT_*` opcodes are new: key reveals, blob quotes and blob
-batches used to ride `GenericMessage` JSON. Their friendly names are the old
-inner types (`DocumentContentKeyReveal`, `DocumentBlobQuote`,
-`DocumentBlobBatch`), and their legacy shape is the same `{ type, object }`
-body, so the handlers did not change. A `GenericMessage` / `P2P_BASE_MESSAGE`
-carrying one of those inner types is now dropped with a warning. A file-send
+The three `DOCUMENT_*` opcodes above are **retired**: key reveals, blob quotes
+and blob batches belonged to the static-hash sale, which document exchanges
+replaced. The opcodes stay reserved and a Peer drops them on receipt, as it
+does a `GenericMessage` / `P2P_BASE_MESSAGE` carrying one of the old inner
+types (`DocumentContentKeyReveal`, `DocumentBlobQuote`, `DocumentBlobBatch`). A file-send
 frame is about a third smaller than its JSON form, so blob prices
 (`HTLC_MINIMUM_SATS` per blob) buy more bytes; per-blob pricing is unchanged.
 
@@ -313,7 +311,8 @@ as of Phase 1.
 | **Raw bytes, by design** (3) | No schema on purpose: UTF-8 text or a raw inner frame. | `P2P_CHAT_MESSAGE` `0x68`, `P2P_PEER_ALIAS` `0x5b`, `P2P_RELAY` `0x43` |
 | **Core sends fields; downstream still JSON** (8, Phase 1) | Core senders use `Message.fromLegacyBody`; every receiver accepts both. Hub, GoonCitizen and goon.vc still send JSON. | `P2P_PING` `0x12`, `P2P_PONG` `0x13`, `P2P_PEER_ANNOUNCE` `0x5c`, `P2P_PEER_GOSSIP` `0x61`, `P2P_PEERING_OFFER` `0x62`, `CONTRACT_PUBLISH` `0x5f`, `CONTRACT_MESSAGE` `0x60`, `SIDECHAIN_STATE_PATCH` `0x3e5` |
 | **Core sends fields** (7, Phase 3) | Keyed layout registered and mapped; core's Peer sends fields, the session handshake included, and reads both. Cores without the layouts are not supported. | `P2P_SESSION_OFFER` `0x5d`, `P2P_SESSION_OPEN` `0x5e`, `P2P_INVENTORY_REQUEST` `0x57`, `P2P_INVENTORY_RESPONSE` `0x58`, `P2P_DOCUMENT_PUBLISH` `0x5a`, `DOCUMENT_PUBLISH` `0x3e6`, `DOCUMENT_REQUEST` `0x3e7` |
-| **Needs a schema** (3) | Registered, no originator, no layout. | `P2P_SESSION_ACK` `0x4200`, `P2P_INSTRUCTION` `0x20`, `P2P_STATE_COMMITTMENT` `0x32` |
+| **Needs a schema** (2) | Registered, no originator, no layout. | `P2P_SESSION_ACK` `0x4200`, `P2P_INSTRUCTION` `0x20` |
+| **Typed fields** | `Filesystem#commit` writes `.fabric/STATE` as hex of `toBuffer()`. | `P2P_STATE_COMMITTMENT` `0x32` |
 | **Core sends fields** (`P2P_FILE_SEND`) | `SCHEMA_P2P_FILE_SEND`. Peer and Hub send fields. Per-blob price stays `HTLC_MINIMUM_SATS` (open question 4, settled). | `P2P_FILE_SEND` `0x59` |
 | **Schema; readers in core** (5, Phase 3, 2026-11-03) | Keyed layout registered; Peer reads both encodings. Core sends `CONTRACT_PROPOSAL` as fields; Hub still sends `BitcoinBlock` and `ContractProposal` as JSON. | `BITCOIN_BLOCK` `0x5208`, `BITCOIN_BLOCK_HASH` `0x526c`, `BITCOIN_TRANSACTION` `0x55f0`, `BITCOIN_TRANSACTION_HASH` `0x5654`, `CONTRACT_PROPOSAL` `0x8a` |
 | **JSON at the edge, by design** (5) | Hub / `@fabric/http` carriers where JSON is the intended body. | `JSON_CALL` `0x3e80`, `JSON_PATCH` `0x400`, `GENERIC_MESSAGE` `0x3aff`, `CHAT_MESSAGE` `0x67`, `P2P_MESSAGE_RECEIPT` `0x44` |
@@ -347,7 +346,7 @@ in [MESSAGE_BODY.md](#legacy-json-objects--fields). In short:
   canonical object.
 - Core's own senders use fields: keepalive ping/pong (fresh nonce per ping),
   `Contract#deploy` / `Contract#commit`, `buildSignedSidechainPatchMessage`.
-- Tests: `tests/types.message.legacyBody.js`, the field-encoded fixture variant in
+- Tests: `tests/fabric.message.js`, the field-encoded fixture variant in
   `tests/fabric.hub.mesh.integration.js`, and the updated sidechain tests.
 
 Verified on 2026-10-24: `npm run ci` in core (2960 passing). GoonCitizen
@@ -430,7 +429,7 @@ terms) survive the round trip. Unlike the Phase 1 types, nothing is dropped.
 Receivers in core accept both encodings: the generic Peer path through
 `LEGACY_BODY_TYPES`, and the `DOCUMENT_PUBLISH` / `DOCUMENT_REQUEST` handlers
 through `tryParseLegacyBody`. Payment hashes and registration keys match
-across encodings (`tests/types.message.legacyBody.js`).
+across encodings (`tests/fabric.message.js`).
 
 **Senders switched in core.** Peer sends all seven with
 `Message.fromLegacyBody`: the session offer and open, inventory requests and
@@ -457,7 +456,7 @@ readers of `bitcoinBlock` use the event's parsed `object`; Hub senders of
 | Inventory | `P2P_INVENTORY_REQUEST`, `P2P_INVENTORY_RESPONSE` (done) | `items` is one JSON string field (offer rows nest proofs and leaves), so the page arithmetic (`DocumentBook.paginateInventoryItems`, which measures JSON) still holds: a page's other fields take about 60 bytes, well under the 256-byte reserve. |
 | Files and documents | `P2P_DOCUMENT_PUBLISH`, `DOCUMENT_PUBLISH`, `DOCUMENT_REQUEST`, `P2P_FILE_SEND` (done) | `DOCUMENT_PUBLISH` carries the content as raw bytes; its purchase hash is rebuilt from the decoded values, so every copy agrees. `P2P_FILE_SEND` is `SCHEMA_P2P_FILE_SEND`; the per-blob price stays `HTLC_MINIMUM_SATS`. |
 | Contracts | `CONTRACT_PROPOSAL` (done) | Keyed layout; `messages` stays one JSON field. |
-| Control | `P2P_INSTRUCTION`, `P2P_STATE_COMMITTMENT` (`P2P_FLUSH_CHAIN` was removed in V1) | The last two have no core originator: a schema, or move them to Phase 4. |
+| Control | `P2P_INSTRUCTION`, `P2P_STATE_COMMITTMENT` (`P2P_FLUSH_CHAIN` was removed in V1) | `P2P_STATE_COMMITTMENT` is the filesystem state message (typed fields). `P2P_INSTRUCTION` still has no layout. |
 | Bitcoin | `BITCOIN_BLOCK`, `BITCOIN_BLOCK_HASH`, `BITCOIN_TRANSACTION`, `BITCOIN_TRANSACTION_HASH` (done) | Keyed layouts; `content` is raw bytes (`hex` kind). Hub's tip gossip keys (`tip`, `height`, `network`, `at`) have fields; `supply` rides in `extra`. |
 
 ### Phase 4 — unregistered names and legacy opcodes (done 2026-11-03)
@@ -467,10 +466,9 @@ No opcodes were added: none of the unregistered names ever reached the wire.
   the `beacon/CHAIN` entry id. Entries now use `epochEntryId` (double-SHA256
   of the epoch's canonical JSON), so ids are deterministic. Stored entries
   keep their ids; chain links only compare ids, so old chains still load.
-- **`COMMIT`**: `Filesystem#commit` emits a plain record
-  `{ type: 'COMMIT', id, state, signatures }`; `id` is the state digest and
-  the signature (when the key can sign) covers it. Every `commit` listener
-  only logs.
+- **`COMMIT`**: `Filesystem#commit` writes a signed `P2P_STATE_COMMITTMENT`
+  frame. `.fabric/STATE` is the hex of `Message#toBuffer()`. The `commit`
+  event is `{ type, id, state }` with `state` that same hex. Listeners only log.
 - **`CONTRACT_GENESIS`**: unchanged. The author-signed frame is stored hex in
   the contract definition (`messages[genesis]`), and its hash is the genesis
   id; it is a stored record, not traffic.
@@ -484,9 +482,10 @@ No opcodes were added: none of the unregistered names ever reached the wire.
   registered opcodes nothing sends or handles. They still decode; Peer counts
   them (`Peer#deprecatedWireTypeCounts()`) and warns on the first of each type
   and every 100th. `P2P_BASE_MESSAGE` and `P2P_CHAIN_SYNC_REQUEST` are still
-  in use and stay off the list. `P2P_SESSION_ACK`, `P2P_INSTRUCTION` and
-  `P2P_STATE_COMMITTMENT` stay registered without a schema until something
-  sends them. Removal waits for a protocol version bump.
+  in use and stay off the list. `P2P_SESSION_ACK` and `P2P_INSTRUCTION`
+  stay registered without a schema until something sends them.
+  `P2P_STATE_COMMITTMENT` has a field layout and is written by
+  `Filesystem#commit`. Removal of the others waits for a protocol version bump.
 
 ### Phase 5 — require fields (done 2026-11-03)
 Enforced now, ahead of the original preconditions, by owner decision: the
@@ -499,7 +498,7 @@ deprecation window was skipped.
 - There is no opt-out: the `acceptJsonBodies` setting is gone, so old JSON
   frames can't be replayed over the wire.
 - Stored frames still replay: `Message.tryParseLegacyBody`,
-  `fabricMessageCollection`, `contractMessageAccumulate` and the queue read
+  `Block.messages`, `contractMessageAccumulate` and the queue read
   JSON frames unchanged. The committed JSON fixture chain
   (`tests/fixtures/application-contract-chain.json`) is now the negative test:
   a Peer registers nothing from it, while the stored chain still folds to the

@@ -11,7 +11,7 @@
  * @fileoverview Blessed setup screen. Wallet library functions are statics on this class.
  */
 
-const { PASSWORD_MIN_LENGTH } = require('../functions/sealedBlob');
+const { PASSWORD_MIN_LENGTH } = require('./key').seal;
 
 const crypto = require('crypto');
 const fs = require('fs');
@@ -22,8 +22,8 @@ const Wallet = require('./wallet');
 const Identity = require('./identity');
 const bip39 = require('../functions/bip39');
 const { tryParsePersistedJson } = require('../functions/wireJson');
-const { isPasswordProtectedDocument } = require('../functions/sealedBlob');
-const { WALLET_FILE_MODE, writePrivateFile } = require('../functions/fabricHomeEnv');
+const { isPasswordProtectedDocument } = require('./key').seal;
+const { WALLET_FILE_MODE, writePrivateFile } = require('./environment');
 
 const SETUP_PATH_MAX_LEN = 4096;
 const SETUP_RESTORE_MAX_BYTES = 1024 * 1024;

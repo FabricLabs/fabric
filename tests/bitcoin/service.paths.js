@@ -109,6 +109,28 @@ describe('@services/bitcoin bitcoind cookie / datadir paths', function () {
     assert.strictEqual(Bitcoin.parentDirNameForCookieProbe('/foo/bar/regtest/.cookie'), 'regtest');
   });
 
+  it('readFreshRpcCookieCredentials ignores a cookie left by the previous process', async function () {
+    const f = path.join(os.tmpdir(), `fabric-cookie-fresh-${process.pid}.cookie`);
+    fs.writeFileSync(f, 'olduser:oldpass', 'utf8');
+    const past = new Date(Date.now() - 60000);
+    fs.utimesSync(f, past, past);
+    try {
+      const since = Date.now();
+      assert.strictEqual(await Bitcoin.readFreshRpcCookieCredentials(f, since), null);
+      const recent = new Date(since - 1000);
+      fs.utimesSync(f, recent, recent);
+      assert.strictEqual(await Bitcoin.readFreshRpcCookieCredentials(f, since), null);
+      const snap = await Bitcoin.snapshotRpcCookie(f);
+      fs.utimesSync(f, new Date(), new Date());
+      assert.strictEqual(await Bitcoin.readFreshRpcCookieCredentials(f, since, snap), null);
+      fs.writeFileSync(f, 'newuser:newpass', 'utf8');
+      const creds = await Bitcoin.readFreshRpcCookieCredentials(f, since - 5000, snap);
+      assert.deepStrictEqual(creds, { username: 'newuser', password: 'newpass' });
+    } finally {
+      try { fs.unlinkSync(f); } catch { /* ignore */ }
+    }
+  });
+
   it('tryReadRpcCookieFileCredentials reads user:password from a .cookie file', async function () {
     const f = path.join(os.tmpdir(), `fabric-cookie-test-${process.pid}.cookie`);
     fs.writeFileSync(f, 'rpcuser:rpcpass', 'utf8');
@@ -121,6 +143,39 @@ describe('@services/bitcoin bitcoind cookie / datadir paths', function () {
       } catch {
         /* ignore */
       }
+    }
+  });
+
+  it('snapshotRpcCookie and readFreshRpcCookieCredentials refuse a missing, unreadable, or racing cookie', async function () {
+    assert.strictEqual(await Bitcoin.snapshotRpcCookie(''), null);
+    assert.strictEqual(await Bitcoin.snapshotRpcCookie('a\0b'), null);
+    assert.strictEqual(await Bitcoin.snapshotRpcCookie(path.join(os.tmpdir(), `missing-cookie-${process.pid}`)), null);
+    const dir = path.join(os.tmpdir(), `fabric-cookie-dir-${process.pid}`);
+    fs.mkdirSync(dir);
+    const plain = path.join(os.tmpdir(), `fabric-cookie-plain-${process.pid}`);
+    try {
+      assert.strictEqual(await Bitcoin.snapshotRpcCookie(dir), null);
+      assert.strictEqual(await Bitcoin.readFreshRpcCookieCredentials(path.join(os.tmpdir(), `missing-cookie-read-${process.pid}`), Date.now()), null);
+      assert.strictEqual(await Bitcoin.readFreshRpcCookieCredentials(dir, Date.now()), null);
+      fs.writeFileSync(plain, 'nocolon');
+      assert.strictEqual(await Bitcoin.readFreshRpcCookieCredentials(plain, Date.now() - 5000), null);
+      fs.writeFileSync(plain, 'user:pass', 'utf8');
+      const realStat = fs.promises.stat;
+      let calls = 0;
+      fs.promises.stat = async function () {
+        const st = await realStat.apply(fs.promises, arguments);
+        calls += 1;
+        if (calls === 2) return { mtimeMs: st.mtimeMs + 10, size: st.size + 1 };
+        return st;
+      };
+      try {
+        assert.strictEqual(await Bitcoin.readFreshRpcCookieCredentials(plain, Date.now() - 5000), null);
+      } finally {
+        fs.promises.stat = realStat;
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      try { fs.unlinkSync(plain); } catch { /* ignore */ }
     }
   });
 });

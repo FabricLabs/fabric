@@ -167,7 +167,7 @@ describe('@fabric/core Peer adversarial hardening', function () {
     for (let i = 0; i < 3; i++) {
       peer._handleGenericMessage({
         type: 'P2P_PEER_ANNOUNCE',
-        object: { host: `10.0.0.${i + 1}`, port: 7777 + i }
+        object: { host: `198.51.100.${i + 1}`, port: 7777 + i }
       }, { name: `o${i}` });
     }
     assert.strictEqual(peer.candidates.length, 2);
@@ -229,18 +229,6 @@ describe('@fabric/core Peer adversarial hardening', function () {
     assert.ok(CHAT_MAX_RELAYS_PER_ORIGIN_PER_MINUTE >= 1);
   });
 
-  it('caps pending sealed deliveries', function () {
-    const peer = offlinePeer({ maxPendingSealedDeliveries: 2 });
-    peer.pendingSealedDeliveries.a = { updated: 1, ciphertext: Buffer.from('a') };
-    peer.pendingSealedDeliveries.b = { updated: 2, ciphertext: Buffer.from('b') };
-    peer.pendingSealedDeliveries.c = { updated: 3, ciphertext: Buffer.from('c') };
-    peer._capPendingSealedDeliveries();
-    assert.strictEqual(Object.keys(peer.pendingSealedDeliveries).length, 2);
-    assert.ok(!peer.pendingSealedDeliveries.a);
-    assert.ok(peer.pendingSealedDeliveries.b);
-    assert.ok(peer.pendingSealedDeliveries.c);
-  });
-
   it('DocumentBlobTransferBook caps pending transfers', function () {
     const book = new DocumentBlobTransferBook({ maxPending: 2, ttlMs: 60_000 });
     book.expectTransfer({ documentId: 'd1', merkleRootHex: 'aa'.repeat(32), total: 2 });
@@ -291,6 +279,39 @@ describe('@fabric/core Peer adversarial hardening', function () {
     assert.ok(htlc);
     assert.ok(/^[0-9a-f]{66}$/.test(htlc.sellerPublicKeyHex));
     assert.strictEqual(htlc.sellerPubkey, htlc.sellerPublicKeyHex);
+  });
+
+  it('_attachHtlcOfferToItem derives the refund lock from the chain tip', function () {
+    let tip = 1000;
+    const peer = offlinePeer({
+      inventoryHtlcLocktimeHeight: 500,
+      inventoryHtlcLockBlocks: 144,
+      tipHeight: () => tip,
+      network: 'regtest'
+    });
+    const buyerHex = new Key().public.encodeCompressed('hex');
+    const offer = () => peer._attachHtlcOfferToItem({ id: 'doc1' }, { buyerRefundPublicKey: buyerHex }, 'ab'.repeat(32), 1000);
+    assert.strictEqual(offer().refundLocktimeHeight, 1144, 'tip + lock blocks, not the fixed height');
+    tip = 2000;
+    assert.strictEqual(offer().refundLocktimeHeight, 2144, 'moves with the tip');
+    peer.settings.inventoryHtlcLockBlocks = 1;
+    assert.strictEqual(offer().refundLocktimeHeight, 2000 + Htlc.minimumLockBlocks(), 'never below the claim minimum');
+  });
+
+  it('_sellerHtlcLock treats a missing tip as unknown, not height 0', function () {
+    for (const missing of [null, undefined, '']) {
+      const regtest = offlinePeer({ inventoryHtlcLocktimeHeight: 500, tipHeight: () => missing, network: 'regtest' });
+      assert.strictEqual(regtest._sellerHtlcLock(), 500, 'falls back to the fixed height');
+      const mainnet = offlinePeer({ inventoryHtlcLocktimeHeight: 900000, tipHeight: () => missing, network: 'mainnet' });
+      assert.strictEqual(mainnet._sellerHtlcLock(), null);
+    }
+  });
+
+  it('_attachHtlcOfferToItem refuses a fixed lock on mainnet', function () {
+    const peer = offlinePeer({ inventoryHtlcLocktimeHeight: 900000, network: 'mainnet' });
+    const buyerHex = new Key().public.encodeCompressed('hex');
+    assert.strictEqual(peer._sellerHtlcLock(), null);
+    assert.strictEqual(peer._attachHtlcOfferToItem({ id: 'doc1' }, { buyerRefundPublicKey: buyerHex }, 'ab'.repeat(32), 1000), null);
   });
 
   it('P2P_RELAY is relay-as-is (foreign AMP author does not pin-ban forwarder)', function () {
@@ -1217,7 +1238,7 @@ describe('@fabric/core RC1 PR-review coverage', function () {
 
   it('no decode name, alias, or gossip row claims retired opcode 0x56', function () {
     const constants = require('../constants');
-    const { GOSSIP_NETWORK_TYPES, lookupGossipType } = require('../functions/gossipNetwork');
+    const { GOSSIP_NETWORK_TYPES, lookupGossipType } = require('../types/network');
     assert.strictEqual(constants.P2P_FLUSH_CHAIN, undefined);
     assert.ok(!Object.values(constants).includes(0x56));
     assert.strictEqual(lookupGossipType(0x56), null);

@@ -14,8 +14,8 @@ const {
   DEFAULT_MAX_ENTRIES,
   ABSOLUTE_MAX_ENTRIES,
   clampMaxEntries
-} = require('../functions/contractMessageQueue');
-const { ingestMessageBuffer } = require('../functions/contractMessageAccumulate');
+} = require('../types/contract').Journal.queue;
+const { ingestMessageBuffer } = require('../types/contract').Journal.accumulate;
 const { signContractMessage } = require('./fixtures/contractMessage');
 
 describe('@fabric/core contractMessageQueue', function () {

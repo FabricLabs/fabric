@@ -28,7 +28,7 @@ const {
   ingestMessageBuffer,
   tipFromDoc,
   loadDoc
-} = require('../functions/contractMessageAccumulate');
+} = require('../types/contract').Journal.accumulate;
 const Message = require('../types/message');
 const {
   resolveSpend,
@@ -57,14 +57,14 @@ const {
   addSignature,
   roundMeetsThreshold,
   messageBufferForPayload
-} = require('../functions/beaconFederationSigning');
-const { NetworkHarness } = require('./simulator/lib/network');
+} = require('../types/beacon');
+const { NetworkHarness } = require('./helpers/network');
 const { waitUntil } = require('./helpers/peer');
 const { isolatedManagedRegtestSettings } = require('./helpers/bitcoinRegtest');
 const {
   createCollection,
   ingest
-} = require('../functions/fabricMessageCollection');
+} = require('../types/block').messages;
 const SIGNING_TAGS = require('../types/key').TAGS;
 const {
   e2eRegtestEnabled,

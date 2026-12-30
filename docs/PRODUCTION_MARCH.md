@@ -61,8 +61,8 @@ Rationale:
 - `Renderer` -> fold into app-layer (`@fabric/http` or Hub), not core runtime.
 - `Stack` + `Script` -> evaluate unification behind `Program`/`Machine` if no distinct production role.
 
-#### Deprecate/Compatibility-only (for this release cycle)
-- `DistributedExecution` (`types/distributedExecution.js`) — thin re-export of canonical JSON / beacon signing / manifest helpers; prefer those modules + `Machine`/`Program` directly. Keep `Fabric.DistributedExecution` alias one release.
+#### Removed
+- `DistributedExecution` (`types/distributedExecution.js`) — the re-export is gone. Use `Machine`, `Program`, `Beacon`, and `functions/fabricCanonicalJson`.
 - `settings/deprecations.js` aliases that only preserve legacy names.
 - Any class only referenced by deprecation mapping + legacy docs, with no product-path usage.
 
@@ -88,8 +88,8 @@ Rationale:
 |-----|--------|
 | **keep** | `Actor`, `Beacon`, `Chain`, `Circuit`, `Collection`, `Contract`, `Entity`, `Federation`, `Hash256`, `Key`, `Machine`, `Message`, `Peer`, `Program`, `Remote`, `Resource`, `Service`, `State`, `Store`, `Wallet`, `Worker`, `Block`, `Tree`, `Filesystem`, `Identity`, `Token`, `Environment` |
 | **consolidate** | `Scribe` (logging → Service helpers), `Reader` (→ Peer/Message ingest; `@deprecated`), `Interface` (→ Resource schema), `Stack`+`Script` (evaluate behind Program/Machine) |
-| **compat** | `DistributedExecution` (thin re-export; prefer leaf helpers + Machine/Program), `Vector`, `Observer`, `Oracle`, `RoundRobin`, `Session`, `Capability` (scaffold), `Channel` |
-| **remove-candidate / not shipped** | `authority`, `component`, `typetree` (excluded from `files[]`; CLI `renderer` moved to `@fabric/http`), plus dormant: `compiler`, `disk`, `datastore`, `transaction`, `history`, `promise`, `queue`, `router`, `setup`, `label`, `ledger`, `logger`, `network`, `node`, `path`, `secret`, `signature`, `validator`, `witness`, `instruction`, `challenge`, `bond`, `bech32` (prefer functions), `codec`, `document`, `ecc*`, `cli` (bin path), `hkdf` |
+| **compat** | `Vector`, `Observer`, `Oracle`, `RoundRobin`, `Session`, `Capability` (scaffold), `Channel` |
+| **remove-candidate / not shipped** | `authority`, `component` (excluded from `files[]`; CLI `renderer` moved to `@fabric/http`; `typetree` is local-only under `.local/`), plus dormant: `compiler`, `disk`, `datastore`, `transaction`, `history`, `promise`, `queue`, `router`, `setup`, `label`, `ledger`, `logger`, `network`, `node`, `path`, `secret`, `signature`, `validator`, `witness`, `instruction`, `challenge`, `bond`, `bech32` (prefer functions), `codec`, `document`, `ecc*`, `cli` (bin path), `hkdf` |
 
 ### Step B: Fast reductions
 

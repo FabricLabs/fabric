@@ -4,8 +4,8 @@ const assert = require('assert');
 const crypto = require('crypto');
 const Beacon = require('../types/beacon');
 const Key = require('../types/key');
-const beaconFederationSigning = require('../functions/beaconFederationSigning');
-const sidechainState = require('../functions/sidechainState');
+const beaconFederationSigning = require('../types/beacon');
+const sidechainState = require('../types/chain').sidechain;
 const SIGNING_TAGS = require('../types/key').TAGS;
 
 function stubBitcoin (opts = {}) {
@@ -161,7 +161,7 @@ describe('@fabric/core/types/beacon', function () {
   });
 
   it('finalizes an already-ready federation round instead of rejecting round not open', async function () {
-    const beaconFederationSigning = require('../functions/beaconFederationSigning');
+    const beaconFederationSigning = require('../types/beacon');
     const k1 = new Key({ private: '3333333333333333333333333333333333333333333333333333333333333333' });
     const beacon = new Beacon({
       regtest: true,
@@ -191,7 +191,7 @@ describe('@fabric/core/types/beacon', function () {
   });
 
   it('rejects a recovered ready round whose witness fails the threshold', async function () {
-    const beaconFederationSigning = require('../functions/beaconFederationSigning');
+    const beaconFederationSigning = require('../types/beacon');
     const beacon = new Beacon({ regtest: true, mineOnStart: false, interval: 0 });
     beacon.fs = memoryFs();
     const payload = { clock: 5, height: 5, blockHash: 'ee'.repeat(32) };
@@ -213,7 +213,7 @@ describe('@fabric/core/types/beacon', function () {
   });
 
   it('rejects a recovered ready round that emptied validators against configured federation keys', async function () {
-    const beaconFederationSigning = require('../functions/beaconFederationSigning');
+    const beaconFederationSigning = require('../types/beacon');
     const k1 = new Key({ private: '5555555555555555555555555555555555555555555555555555555555555555' });
     const beacon = new Beacon({
       regtest: true,
@@ -242,7 +242,7 @@ describe('@fabric/core/types/beacon', function () {
   });
 
   it('retains a ready round when epoch-chain persist fails', async function () {
-    const beaconFederationSigning = require('../functions/beaconFederationSigning');
+    const beaconFederationSigning = require('../types/beacon');
     const k1 = new Key({ private: '4444444444444444444444444444444444444444444444444444444444444444' });
     const beacon = new Beacon({
       regtest: true,
@@ -272,7 +272,7 @@ describe('@fabric/core/types/beacon', function () {
   });
 
   it('does not double-append when the ready round is already on the epoch chain', async function () {
-    const beaconFederationSigning = require('../functions/beaconFederationSigning');
+    const beaconFederationSigning = require('../types/beacon');
     const Chain = require('../types/chain');
     const k1 = new Key({ private: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' });
     const beacon = new Beacon({
@@ -309,7 +309,7 @@ describe('@fabric/core/types/beacon', function () {
   });
 
   it('retains an already-sealed round when epoch-chain persist fails', async function () {
-    const beaconFederationSigning = require('../functions/beaconFederationSigning');
+    const beaconFederationSigning = require('../types/beacon');
     const Chain = require('../types/chain');
     const beacon = new Beacon({ regtest: true, mineOnStart: false, interval: 0 });
     const fs = memoryFs();
@@ -351,7 +351,7 @@ describe('@fabric/core/types/beacon', function () {
   });
 
   it('two validators accumulate Schnorr sigs over the same contracts merkle tip', async function () {
-    const bfs = require('../functions/beaconFederationSigning');
+    const bfs = require('../types/beacon');
     const k1 = new Key({ private: '1111111111111111111111111111111111111111111111111111111111111111' });
     const k2 = new Key({ private: '2222222222222222222222222222222222222222222222222222222222222222' });
     const contractsSnap = {
@@ -505,7 +505,7 @@ describe('@fabric/core/types/beacon', function () {
       federationThreshold: 1
     });
     beacon.fs = memoryFs();
-    const bfs = require('../functions/beaconFederationSigning');
+    const bfs = require('../types/beacon');
     const epoch = { clock: 21, height: 21, blockHash: 'ab'.repeat(32) };
     const digest = bfs.epochCommitmentDigestHex(epoch);
     const adopted = await beacon.adoptFederationSignRequest({
@@ -536,7 +536,7 @@ describe('@fabric/core/types/beacon', function () {
       (await beacon.signPendingFederationRoundAsLocalValidator('deadbeef')).ok,
       false
     );
-    const bfs = require('../functions/beaconFederationSigning');
+    const bfs = require('../types/beacon');
     const payload = { clock: 8, height: 8, blockHash: '99'.repeat(32) };
     const round = bfs.createRound(payload, { validators: [k1.pubkey], threshold: 1 });
     beacon._pendingEpochRounds.set(round.commitmentDigest, round);
@@ -555,7 +555,7 @@ describe('@fabric/core/types/beacon', function () {
       federationThreshold: 1
     });
     beacon.attach({ key: k1, fs: memoryFs() });
-    const bfs = require('../functions/beaconFederationSigning');
+    const bfs = require('../types/beacon');
     const payload = { clock: 9, height: 9, blockHash: '88'.repeat(32) };
     const round = bfs.createRound(payload, {
       validators: [k1.pubkey],
@@ -617,7 +617,7 @@ describe('@fabric/core/types/beacon', function () {
   });
 
   it('recovers a collecting round from filesystem pending store', async function () {
-    const bfs = require('../functions/beaconFederationSigning');
+    const bfs = require('../types/beacon');
     const k1 = new Key({ private: 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd' });
     const fs = memoryFs();
     const beacon = new Beacon({
@@ -662,7 +662,7 @@ describe('@fabric/core/types/beacon', function () {
     noValidators.attach({ followBlocks: true });
     assert.strictEqual(noValidators._shouldFollowBitcoinBlocks(), true);
 
-    const bfs = require('../functions/beaconFederationSigning');
+    const bfs = require('../types/beacon');
     const epoch = { clock: 13, height: 13, blockHash: '66'.repeat(32) };
     const digest = bfs.epochCommitmentDigestHex(epoch);
     const first = await beacon.adoptFederationSignRequest({
@@ -890,7 +890,7 @@ describe('@fabric/core/types/beacon', function () {
     assert.strictEqual(sealed.federationWitness.scheme, 'bls');
     const blsMod = require('../types/witness').BLS;
     const msg = Buffer.from(
-      require('../functions/beaconFederationSigning').signingStringForBeaconEpoch(sealed.payload),
+      require('../types/beacon').signingStringForBeaconEpoch(sealed.payload),
       'utf8'
     );
     assert.strictEqual(
@@ -1127,7 +1127,7 @@ const {
   beaconContractId,
   beaconRedeploySteps,
   normalizeValidatorPubkeys
-} = require('../functions/beaconContractDefinition');
+} = require('../types/beacon');
 const { normalizeGenesis, resolveSpend } = require('../types/contract');
 const { buildFederationVaultFromPolicy, DEFAULT_CSV_BLOCKS } = require('../types/policy');
 
@@ -1176,16 +1176,13 @@ describe('beaconContractDefinition', function () {
       csvBlocks: 144
     });
     const arc = normalizeGenesis(def);
-    for (const network of ['regtest', 'signet', 'mainnet']) {
-      const spend = resolveSpend({
-        genesis: arc,
-        tip: {
-          content: { members: arc.members.signers.map((p) => String(p).replace(/^0[23]/i, '')) },
-          stateDigest: 'aa'.repeat(32),
-          bitcoinBlockHash: 'bb'.repeat(32)
-        },
-        overrides: { network }
-      });
+    const tip = {
+      content: { members: arc.members.signers.map((p) => String(p).replace(/^0[23]/i, '')) },
+      stateDigest: 'aa'.repeat(32),
+      bitcoinBlockHash: 'bb'.repeat(32)
+    };
+    for (const network of ['regtest', 'signet']) {
+      const spend = resolveSpend({ genesis: arc, tip, overrides: { network } });
       const vault = buildFederationVaultFromPolicy({
         validatorPubkeysHex: arc.spendPolicy.validators,
         threshold: 2,
@@ -1195,6 +1192,30 @@ describe('beaconContractDefinition', function () {
       });
       assert.strictEqual(spend.address, vault.address, network);
     }
+    // Mainnet refuses the default (publisher-only) soft tier for a 2-of-2 vault.
+    assert.throws(
+      () => resolveSpend({ genesis: arc, tip, overrides: { network: 'mainnet' } }),
+      /mainnet refuses a publisher-only soft tier/
+    );
+    const reducedArc = normalizeGenesis(beaconContractDefinition({
+      validators: [a.pubkey, b.pubkey],
+      threshold: 2,
+      publisher: a.pubkey,
+      csvBlocks: 144,
+      softMode: 'reduced'
+    }));
+    const mainnetSpend = resolveSpend({ genesis: reducedArc, tip, overrides: { network: 'mainnet' } });
+    const mainnetVault = buildFederationVaultFromPolicy({
+      validatorPubkeysHex: reducedArc.spendPolicy.validators,
+      threshold: 2,
+      networkName: 'mainnet',
+      publisher: a.pubkey,
+      csvBlocks: 144,
+      softMode: 'reduced'
+    });
+    assert.strictEqual(mainnetSpend.address, mainnetVault.address, 'mainnet');
+    assert.strictEqual(mainnetSpend.softMode, 'reduced');
+    assert.strictEqual(mainnetSpend.softTier.threshold, 2, 'mainnet soft tier keeps the full threshold');
   });
 
   it('exposes redeploy steps', function () {
@@ -1215,8 +1236,8 @@ const {
   resetBeaconNetworkStores,
   ensureBeaconNetworkBinding,
   hasBeaconOrSidechainData
-} = require('../functions/beaconNetworkGuard');
-const { SIDECHAIN_STATE_PATH } = require('../functions/sidechainState');
+} = require('../types/beacon').networkGuard;
+const { SIDECHAIN_STATE_PATH } = require('../types/chain').sidechain;
 
 function memoryFsBeaconGuard (seed = {}) {
   const data = Object.assign(Object.create(null), seed);
@@ -1302,5 +1323,61 @@ describe('beaconNetworkGuard', function () {
     fs.writeFile(BEACON_NETWORK_PATH, '{"network":"regtest"}');
     const { cleared } = await resetBeaconNetworkStores(fs);
     assert.ok(cleared.length >= 1);
+  });
+});
+
+describe('Fabric Registry', function () {
+  it('applies a namespace locally when no signers are configured', function () {
+    const beacon = new Beacon({ regtest: false, mineOnStart: false, interval: 0, federationValidators: [] });
+    const result = beacon.acceptNamespace({
+      id: 'bitcoin',
+      digest: 'ab'.repeat(32),
+      interfaces: ['chain'],
+      height: 0
+    });
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.applied, true);
+    assert.strictEqual(beacon.registry().namespaces.bitcoin.digest, 'ab'.repeat(32));
+    assert.deepStrictEqual(beacon.registry().namespaces.bitcoin.interfaces, ['chain']);
+    const rule = beacon.acceptRule({ id: 'subsidy', digest: 'cd'.repeat(32), height: 0 });
+    assert.strictEqual(rule.applied, true);
+    assert.strictEqual(beacon.registry().namespaces.subsidy.digest, 'cd'.repeat(32));
+    assert.ok(beacon.registry().namespaces.subsidy.interfaces.includes(Beacon.PROTOCOL_RULE_INTERFACE));
+    assert.strictEqual(beacon.registry().namespaces.bitcoin.interfaces.includes(Beacon.PROTOCOL_RULE_INTERFACE), false);
+  });
+
+  it('keeps a namespace out until both signers agree', function () {
+    const Chain = require('../types/chain');
+    const k1 = new Key({ private: '71'.repeat(32) });
+    const k2 = new Key({ private: '72'.repeat(32) });
+    const beacon = new Beacon({
+      regtest: false,
+      mineOnStart: false,
+      interval: 0,
+      federationValidators: [k1.pubkey, k2.pubkey],
+      federationThreshold: 2
+    });
+    beacon.key = k1;
+    const empty = Chain.sidechain.stateDigest(beacon._registryState);
+    const proposed = beacon.acceptNamespace({
+      id: 'bitcoin',
+      digest: 'cd'.repeat(32),
+      interfaces: ['chain'],
+      height: 0
+    });
+    assert.strictEqual(proposed.applied, false);
+    assert.strictEqual(beacon.registry().namespaces.bitcoin, undefined);
+    const one = beacon.signRegistry(proposed.id);
+    assert.strictEqual(one.ok, true);
+    assert.strictEqual(one.applied, false);
+    assert.strictEqual(beacon.registry().namespaces.bitcoin, undefined);
+    const proposal = beacon._registryProposals.get(proposed.id);
+    const sig2 = k2.signSchnorr(Buffer.from(proposal.signing, 'utf8'), Beacon.FEDERATION_WITNESS_TAG);
+    const two = beacon.submitRegistrySignature(proposed.id, k2.pubkey, Buffer.from(sig2).toString('hex'));
+    assert.strictEqual(two.applied, true);
+    assert.strictEqual(beacon.registry().namespaces.bitcoin.digest, 'cd'.repeat(32));
+    const epoch = beacon._mergeSidechainIntoEpoch({ clock: 1, height: 1, blockHash: 'aa'.repeat(32) });
+    assert.strictEqual(epoch.contracts.kind, 'FabricRegistry');
+    assert.notStrictEqual(epoch.contracts.stateDigest, empty);
   });
 });
